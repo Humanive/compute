@@ -297,7 +297,7 @@ export async function checkKaggleAccountHealth(
         error: (r.stderr || r.stdout || `exit ${r.code}`).slice(0, 200),
       };
     },
-    { ttlMs: 120_000, staleMs: 600_000, forceRefresh }
+    { ttlMs: 120_000, staleMs: 600_000, forceRefresh, shouldCache: (v) => v.ok !== false }
   );
   return res.value;
 }

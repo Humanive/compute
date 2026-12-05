@@ -574,7 +574,7 @@ export async function getColabAccountStatus(
 
       return { name: account, ok: false, error: lastErr.slice(0, 200) } satisfies ColabAccountInfo;
     },
-    { ttlMs: 60_000, staleMs: 300_000, forceRefresh }
+    { ttlMs: 60_000, staleMs: 300_000, forceRefresh, shouldCache: (v) => v.ok !== false }
   );
   return res.value;
 }

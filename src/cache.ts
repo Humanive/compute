@@ -24,7 +24,8 @@ export class SwrCache {
       ttlMs,
       staleMs = ttlMs * 4,
       forceRefresh = false,
-    }: { ttlMs: number; staleMs?: number; forceRefresh?: boolean }
+      shouldCache = () => true,
+    }: { ttlMs: number; staleMs?: number; forceRefresh?: boolean; shouldCache?: (val: T) => boolean }
   ): Promise<CacheResult<T>> {
     const now = Date.now();
     const existing = this.store.get(key) as CacheEntry<T> | undefined;
@@ -37,23 +38,29 @@ export class SwrCache {
       if (age <= staleMs) {
         // Return stale snapshot immediately and refresh once in background
         if (!this.inflight.has(key)) {
-          this.runFetch(key, fetcher).catch(() => {});
+          this.runFetch(key, fetcher, shouldCache).catch(() => {});
         }
         return { value: existing.value, cached: true, stale: true, age_ms: age };
       }
     }
 
-    const value = await this.runFetch(key, fetcher);
+    const value = await this.runFetch(key, fetcher, shouldCache);
     return { value, cached: false, stale: false, age_ms: 0 };
   }
 
-  private runFetch<T>(key: string, fetcher: () => Promise<T>): Promise<T> {
+  private runFetch<T>(
+    key: string,
+    fetcher: () => Promise<T>,
+    shouldCache: (val: T) => boolean
+  ): Promise<T> {
     const pending = this.inflight.get(key) as Promise<T> | undefined;
     if (pending) return pending;
 
     const p = fetcher()
       .then((val) => {
-        this.store.set(key, { value: val, fetchedAt: Date.now() });
+        if (shouldCache(val)) {
+          this.store.set(key, { value: val, fetchedAt: Date.now() });
+        }
         return val;
       })
       .finally(() => {
