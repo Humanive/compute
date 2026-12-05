@@ -138,14 +138,12 @@ export function App() {
       .call<ComputeListResponse>("GET", "/v1/compute")
       .then((d) => setJobs(d))
       .catch(() => {});
-    if (me.role === "admin") {
-      Promise.all([
-        api.call<{ hosts?: HostItem[] }>("GET", "/v1/hosts"),
-        api.call<{ colab?: ColabAccount[]; kaggle?: KaggleAccount[] }>("GET", "/v1/accounts"),
-      ])
-        .then(([h, a]) => setManageCache({ hosts: h.hosts || [], colab: a.colab || [], kaggle: a.kaggle || [] }))
-        .catch(() => {});
-    }
+    Promise.all([
+      api.call<{ hosts?: HostItem[] }>("GET", "/v1/hosts"),
+      api.call<{ colab?: ColabAccount[]; kaggle?: KaggleAccount[] }>("GET", "/v1/accounts"),
+    ])
+      .then(([h, a]) => setManageCache({ hosts: h.hosts || [], colab: a.colab || [], kaggle: a.kaggle || [] }))
+      .catch(() => {});
   }, [me, api]);
 
   async function handleLogin(e: React.FormEvent) {
@@ -203,7 +201,7 @@ export function App() {
     (jobs?.kaggle?.filter((k) => !/complete|fail|error|cancel/i.test(k.status || "")).length || 0) +
     (jobs?.async_ops?.filter((o) => o.status === "running").length || 0);
 
-  const effectiveTab: Tab = tab === "manage" && !isAdmin ? "resources" : tab;
+  const effectiveTab: Tab = tab;
 
   if (booting) {
     return (
@@ -305,12 +303,10 @@ export function App() {
             <IconFeedback />
             <span className="lbl">反馈</span>
           </a>
-          {isAdmin && (
-            <a href="#/manage" title="管理" aria-current={effectiveTab === "manage" ? "page" : undefined}>
-              <IconManage />
-              <span className="lbl">管理</span>
-            </a>
-          )}
+          <a href="#/manage" title="管理" aria-current={effectiveTab === "manage" ? "page" : undefined}>
+            <IconManage />
+            <span className="lbl">管理</span>
+          </a>
         </nav>
 
         <div className="side-foot">
@@ -357,7 +353,7 @@ export function App() {
           <JobsPage api={api} isAdmin={isAdmin} jobs={jobs} setJobs={setJobs} toast={toast} />
         )}
         {effectiveTab === "feedback" && <FeedbackPage api={api} isAdmin={isAdmin} toast={toast} />}
-        {effectiveTab === "manage" && isAdmin && (
+        {effectiveTab === "manage" && (
           <ManagePage
             api={api}
             me={me}

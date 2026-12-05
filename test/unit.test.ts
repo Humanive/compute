@@ -143,14 +143,17 @@ test("resource ownership enforcement and admin-only provider mutation", () => {
     assert.equal(checkOwnership(dir, "colab:legacy", bob).allowed, false);
     assert.equal(checkOwnership(dir, "colab:legacy", owner).allowed, true);
 
-    // Admin-only provider add/remove
+    // Ownership-scoped provider add/remove: members can manage own host, not others'
     const cfg = loadComputeConfig(dir);
-    assert.equal(addSshProvider(cfg, { id: "box1", host: "box1" }, bob).status, 403);
+    assert.equal(addSshProvider(cfg, { id: "bob-box", host: "bob-ssh" }, bob).ok, true);
+    assert.equal(addSshProvider(cfg, { id: "bob-box", host: "bob-ssh", owner: "alice" }, bob).status, 403);
     const added = addSshProvider(cfg, { id: "box1", host: "box1", owner: "owner" }, owner);
     assert.equal(added.ok, true);
-    assert.equal(loadComputeConfig(dir).ssh_hosts.length, 1);
+    assert.equal(addSshProvider(cfg, { id: "box1", host: "hijack" }, bob).status, 403);
+    assert.equal(loadComputeConfig(dir).ssh_hosts.length, 2);
 
     assert.equal(removeSshProvider(cfg, { id: "box1" }, bob).status, 403);
+    assert.equal(removeSshProvider(cfg, { id: "bob-box" }, bob).ok, true);
     assert.equal(removeSshProvider(cfg, { id: "box1" }, owner).ok, true);
     assert.equal(loadComputeConfig(dir).ssh_hosts.length, 0);
   } finally {
@@ -308,13 +311,16 @@ test("provider login endpoints enforce admin role, start Colab PKCE, and save Ka
   try {
     const cfg = loadComputeConfig(dir);
     const bob: Principal = { key_id: "k2", user: "bob", role: "user", allowed_providers: ["*"] };
-    assert.equal((await startColabLogin(cfg, { account: "acc1" }, bob)).status, 403);
+    // Pre-existing admin-owned / unowned account cannot be overwritten by a member
+    fs.mkdirSync(path.join(dir, "accounts", "colab", "admin-acc"), { recursive: true });
+    assert.equal((await startColabLogin(cfg, { account: "admin-acc" }, bob)).status, 403);
     assert.equal(
-      (await completeColabLogin(cfg, { account: "acc1", state: "abcdefghijklmnop", code: "x" }, bob)).status,
+      (await completeColabLogin(cfg, { account: "admin-acc", state: "abcdefghijklmnop", code: "x" }, bob)).status,
       403
     );
+    fs.mkdirSync(path.join(dir, "accounts", "kaggle", "admin-kg"), { recursive: true });
     assert.equal(
-      (await loginKaggleAccount(cfg, { account: "k1", username: "u", key: "k", no_check: true }, bob)).status,
+      (await loginKaggleAccount(cfg, { account: "admin-kg", username: "u", key: "k", no_check: true }, bob)).status,
       403
     );
 
@@ -324,13 +330,21 @@ test("provider login endpoints enforce admin role, start Colab PKCE, and save Ka
     const adminKey = createKey(dir, { user: "owner", role: "admin", allowed_providers: ["*"] });
     const userKey = createKey(dir, { user: "bob", role: "user", allowed_providers: ["*"] });
 
-    // Non-admin HTTP 403 on new /v1/accounts/* route
+    // Member cannot overwrite existing admin account via HTTP
     const denied = await fetch(`${baseUrl}/v1/accounts/colab/login/start`, {
       method: "POST",
       headers: { Authorization: `Bearer ${userKey.token}`, "Content-Type": "application/json" },
-      body: JSON.stringify({ account: "acc1" }),
+      body: JSON.stringify({ account: "admin-acc" }),
     });
     assert.equal(denied.status, 403);
+
+    // Member CAN add their own new Kaggle account
+    const bobKg = await fetch(`${baseUrl}/v1/accounts/kaggle/login`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ account: "bob-kg", username: "bobuser", key: "secret123", no_check: true }),
+    });
+    assert.equal(bobKg.status, 200);
 
     // Admin /v1/hosts add & list (isolated from non-owner)
     const addHost = await fetch(`${baseUrl}/v1/hosts`, {

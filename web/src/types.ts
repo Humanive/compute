@@ -31,6 +31,8 @@ export interface ColabAccount {
   active?: number;
   eligible_gpus?: string[];
   error?: string;
+  owner?: string | null;
+  can_manage?: boolean;
 }
 
 export interface KaggleAccount {
@@ -39,10 +41,14 @@ export interface KaggleAccount {
   ok?: boolean;
   gpu_hours_left?: number | null;
   gpu_hours_total?: number | null;
+  tpu_hours_left?: number | null;
+  tpu_hours_total?: number | null;
   quota_hours_left?: number | null;
   quota_hours_total?: number | null;
   quota?: string;
   error?: string;
+  owner?: string | null;
+  can_manage?: boolean;
 }
 
 export interface ProviderInventory {
@@ -80,7 +86,9 @@ export interface HostItem {
   host: string;
   isolation?: string;
   owner?: string;
+  members?: string[];
   description?: string;
+  can_manage?: boolean;
 }
 
 export interface FeedbackAttachmentPayload {

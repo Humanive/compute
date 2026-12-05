@@ -28,6 +28,8 @@ export function ManagePage({
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
+  const [reloginTarget, setReloginTarget] = useState<{ kind: "colab" | "kaggle"; account: string } | null>(null);
+  const isAdmin = me.role === "admin";
 
   async function load(refresh = false) {
     setError(null);
@@ -72,35 +74,42 @@ export function ManagePage({
   const rows = [
     ...hosts.map((x) => {
       const p = live(x.provider);
+      const ownerLabel = x.members?.length ? `共享 (${x.members.join(", ")})` : x.owner || "—";
       return {
         key: "ssh:" + x.id,
-        k: "ssh",
+        k: "ssh" as const,
         name: x.id,
         detail: `${x.host}${x.description ? ` · ${x.description}` : ""}`,
         ok: p ? p.status === "ready" : null,
         err: p?.error,
-        extra: x.owner || "",
-        rmId: x.id,
+        owner: ownerLabel,
+        extra: "",
+        canManage: x.can_manage ?? isAdmin,
+        rmId: x.id as string | null,
       };
     }),
     ...colab.map((x) => ({
       key: "colab:" + x.name,
-      k: "colab",
+      k: "colab" as const,
       name: x.name,
       detail: `${x.balance_cu ?? x.balance ?? "-"} CU${x.eligible_gpus?.length ? " · " + x.eligible_gpus.join(" / ") : ""}`,
       ok: x.ok !== false,
       err: x.error,
+      owner: x.owner || "管理员",
       extra: x.active ? `${x.active} 会话` : "",
+      canManage: x.can_manage ?? isAdmin,
       rmId: null as string | null,
     })),
     ...kaggle.map((x) => ({
       key: "kaggle:" + x.name,
-      k: "kaggle",
+      k: "kaggle" as const,
       name: x.name,
       detail: x.username || "",
       ok: x.ok !== false,
       err: x.error,
+      owner: x.owner || "管理员",
       extra: "",
+      canManage: x.can_manage ?? isAdmin,
       rmId: null as string | null,
     })),
   ];
@@ -145,7 +154,7 @@ export function ManagePage({
                   <th>名称</th>
                   <th>详情</th>
                   <th>状态</th>
-                  <th />
+                  <th>所有者</th>
                   <th />
                 </tr>
               </thead>
@@ -172,11 +181,23 @@ export function ManagePage({
                         </span>
                       )}
                     </td>
-                    <td className="dim">{r.extra}</td>
+                    <td className="dim">
+                      {r.owner}
+                      {r.extra ? ` · ${r.extra}` : ""}
+                    </td>
                     <td className="right">
-                      {r.rmId && (
+                      {r.canManage && r.rmId && (
                         <button className="btn sm danger" type="button" onClick={() => void removeHost(r.rmId!)}>
                           移除
+                        </button>
+                      )}
+                      {r.canManage && (r.k === "colab" || r.k === "kaggle") && (
+                        <button
+                          className="btn sm ghost"
+                          type="button"
+                          onClick={() => setReloginTarget({ kind: r.k as "colab" | "kaggle", account: r.name })}
+                        >
+                          重新登录
                         </button>
                       )}
                     </td>
@@ -188,15 +209,20 @@ export function ManagePage({
         )}
       </div>
 
-      {showAdd && (
+      {(showAdd || reloginTarget) && (
         <AddDrawer
           api={api}
           me={me}
-          onClose={() => setShowAdd(false)}
+          relogin={reloginTarget}
+          onClose={() => {
+            setShowAdd(false);
+            setReloginTarget(null);
+          }}
           onDone={(msg) => {
             toast(msg);
             invalidateCaches();
             setShowAdd(false);
+            setReloginTarget(null);
             void load(true);
           }}
           toast={toast}
@@ -209,17 +235,19 @@ export function ManagePage({
 function AddDrawer({
   api,
   me,
+  relogin,
   onClose,
   onDone,
   toast,
 }: {
   api: ApiClient;
   me: Principal;
+  relogin: { kind: "colab" | "kaggle"; account: string } | null;
   onClose: () => void;
   onDone: (msg: string) => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
-  const [kind, setKind] = useState<"ssh" | "colab" | "kaggle">("ssh");
+  const [kind, setKind] = useState<"ssh" | "colab" | "kaggle">(relogin?.kind || "ssh");
   const [busy, setBusy] = useState(false);
 
   // SSH fields
@@ -229,13 +257,13 @@ function AddDrawer({
   const [sshOwner, setSshOwner] = useState("");
 
   // Colab fields
-  const [cbName, setCbName] = useState("");
+  const [cbName, setCbName] = useState(relogin?.kind === "colab" ? relogin.account : "");
   const [cbState, setCbState] = useState<string | null>(null);
   const [cbUrl, setCbUrl] = useState<string | null>(null);
   const [cbCode, setCbCode] = useState("");
 
   // Kaggle fields
-  const [kgName, setKgName] = useState("");
+  const [kgName, setKgName] = useState(relogin?.kind === "kaggle" ? relogin.account : "");
   const [kgUser, setKgUser] = useState("");
   const [kgKey, setKgKey] = useState("");
   const [kgDrag, setKgDrag] = useState(false);
@@ -335,26 +363,28 @@ function AddDrawer({
   return (
     <div className="drawer" role="dialog" aria-labelledby="drTitle">
       <header>
-        <h3 id="drTitle">添加资源</h3>
+        <h3 id="drTitle">{relogin ? `重新登录 ${relogin.account}` : "添加资源"}</h3>
         <button className="btn sm ghost" type="button" aria-label="关闭" onClick={onClose}>
           ✕
         </button>
       </header>
       <div className="body form">
-        <div className="seg" role="group" aria-label="类型">
-          <button type="button" aria-pressed={kind === "ssh"} onClick={() => setKind("ssh")}>
-            <span className="g g-live" />
-            SSH 主机
-          </button>
-          <button type="button" aria-pressed={kind === "colab"} onClick={() => setKind("colab")}>
-            <span className="g g-ondemand" />
-            Colab
-          </button>
-          <button type="button" aria-pressed={kind === "kaggle"} onClick={() => setKind("kaggle")}>
-            <span className="g g-batch" />
-            Kaggle
-          </button>
-        </div>
+        {!relogin && (
+          <div className="seg" role="group" aria-label="类型">
+            <button type="button" aria-pressed={kind === "ssh"} onClick={() => setKind("ssh")}>
+              <span className="g g-live" />
+              SSH 主机
+            </button>
+            <button type="button" aria-pressed={kind === "colab"} onClick={() => setKind("colab")}>
+              <span className="g g-ondemand" />
+              Colab
+            </button>
+            <button type="button" aria-pressed={kind === "kaggle"} onClick={() => setKind("kaggle")}>
+              <span className="g g-batch" />
+              Kaggle
+            </button>
+          </div>
+        )}
 
         {kind === "ssh" && (
           <form className="form" onSubmit={(e) => void submitSsh(e)}>

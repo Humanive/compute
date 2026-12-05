@@ -234,6 +234,22 @@ function SshBlock({ p }: { p: ProviderInventory }) {
   );
 }
 
+const COLAB_CU_RATES: Array<{ card: string; spec: string; cuPerHour: number }> = [
+  { card: "T4", spec: "15 GB VRAM", cuPerHour: 1.96 },
+  { card: "L4", spec: "22.5 GB VRAM", cuPerHour: 4.82 },
+  { card: "G4", spec: "24 GB VRAM", cuPerHour: 5.5 },
+  { card: "A100", spec: "40 GB VRAM", cuPerHour: 11.8 },
+  { card: "A100-80G", spec: "80 GB High-RAM", cuPerHour: 15.0 },
+  { card: "H100", spec: "80 GB VRAM", cuPerHour: 20.0 },
+  { card: "TPU v5e-1", spec: "TPU", cuPerHour: 3.2 },
+];
+
+function formatHours(cu: number, rate: number): string {
+  if (!cu || cu <= 0) return "0 h";
+  const h = cu / rate;
+  return h >= 100 ? `~${Math.round(h)} h` : `~${h.toFixed(1)} h`;
+}
+
 function ColabBlock({
   p,
   isAdmin,
@@ -243,12 +259,35 @@ function ColabBlock({
   isAdmin: boolean;
   onNavigate: (tab: string) => void;
 }) {
+  const [showHours, setShowHours] = useState(false);
+  const [selectedAcct, setSelectedAcct] = useState<string>("__all__");
   const accts = p.accounts || [];
+  const totalCu = accts.reduce((sum, a) => sum + Math.max(0, Number(a.balance_cu ?? a.balance ?? 0)), 0);
+  const activeCu =
+    selectedAcct === "__all__"
+      ? totalCu
+      : Math.max(
+          0,
+          Number(
+            accts.find((a) => a.name === selectedAcct)?.balance_cu ??
+              accts.find((a) => a.name === selectedAcct)?.balance ??
+              0
+          )
+        );
   const sessBy: Record<string, Array<{ session: string; card?: string }>> = {};
   (p.active_sessions || []).forEach((s) => {
     const key = s.account || "";
     (sessBy[key] ||= []).push(s);
   });
+
+  useEffect(() => {
+    if (!showHours) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowHours(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showHours]);
 
   return (
     <div className="block">
@@ -257,7 +296,21 @@ function ColabBlock({
           <span className="g g-ondemand" />
           Colab
         </h3>
-        <span className="sub">{accts.length} 个账号</span>
+        <div className="acts" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {accts.length > 0 && (
+            <button
+              className="btn ghost sm"
+              type="button"
+              onClick={() => {
+                setSelectedAcct("__all__");
+                setShowHours(true);
+              }}
+            >
+              折算时长
+            </button>
+          )}
+          <span className="sub">{accts.length} 个账号</span>
+        </div>
       </header>
       {accts.length === 0 ? (
         <div className="body">
@@ -293,9 +346,18 @@ function ColabBlock({
                     <td className="acct">{a.name}</td>
                     <td className="big">
                       {cu != null ? (
-                        <>
+                        <button
+                          type="button"
+                          className="link"
+                          style={{ color: "inherit", fontFamily: "var(--mono)", fontSize: "inherit" }}
+                          title="点击查看各卡型折算时长"
+                          onClick={() => {
+                            setSelectedAcct(a.name);
+                            setShowHours(true);
+                          }}
+                        >
                           {Number(cu).toFixed(1)} <span>CU</span>
-                        </>
+                        </button>
                       ) : (
                         <span className="hint">—</span>
                       )}
@@ -319,6 +381,78 @@ function ColabBlock({
               })}
             </tbody>
           </table>
+        </div>
+      )}
+
+      {showHours && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="cuModalTitle"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setShowHours(false);
+          }}
+        >
+          <div className="modal">
+            <header>
+              <h3 id="cuModalTitle">
+                <span className="g g-ondemand" />
+                Colab 算力折算时长
+              </h3>
+              <button className="btn sm ghost" type="button" aria-label="关闭" onClick={() => setShowHours(false)}>
+                ✕
+              </button>
+            </header>
+            <div className="body">
+              <div className="seg" role="group" aria-label="选择账号" style={{ flexWrap: "wrap" }}>
+                <button
+                  type="button"
+                  aria-pressed={selectedAcct === "__all__"}
+                  onClick={() => setSelectedAcct("__all__")}
+                >
+                  全部合计 ({totalCu.toFixed(1)} CU)
+                </button>
+                {accts
+                  .filter((a) => Number(a.balance_cu ?? a.balance ?? 0) > 0)
+                  .map((a) => (
+                    <button
+                      key={a.name}
+                      type="button"
+                      aria-pressed={selectedAcct === a.name}
+                      onClick={() => setSelectedAcct(a.name)}
+                    >
+                      {a.name} ({Number(a.balance_cu ?? a.balance ?? 0).toFixed(1)})
+                    </button>
+                  ))}
+              </div>
+              <div className="tbl-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>卡型</th>
+                      <th>规格</th>
+                      <th className="num">约 CU / h</th>
+                      <th className="num">约可用时长</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {COLAB_CU_RATES.map((r) => (
+                      <tr key={r.card}>
+                        <td className="nm">{r.card}</td>
+                        <td className="dim">{r.spec}</td>
+                        <td className="num dim">~{r.cuPerHour}</td>
+                        <td className="num">
+                          <b>{formatHours(activeCu, r.cuPerHour)}</b>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <span className="hint">按 Colab 常见消耗速率估算，实际速率会随 Google 动态计费略有浮动。</span>
+            </div>
+          </div>
         </div>
       )}
     </div>
@@ -370,36 +504,60 @@ function KaggleBlock({
             <thead>
               <tr>
                 <th>账号</th>
-                <th>用户名 / 配额</th>
-                <th />
+                <th>GPU 时长</th>
+                <th>TPU 时长</th>
                 <th className="right">任务</th>
               </tr>
             </thead>
             <tbody>
               {accts.map((a) => {
-                const h = kaggleHours(a);
-                const pct = h ? Math.max(0, Math.min(100, (h.left / h.total) * 100)) : 0;
+                const gh = kaggleHours(a);
+                const th =
+                  a.tpu_hours_left != null && a.tpu_hours_total
+                    ? { left: Number(a.tpu_hours_left), total: Number(a.tpu_hours_total) }
+                    : null;
+                const gPct = gh ? Math.max(0, Math.min(100, (gh.left / gh.total) * 100)) : 0;
+                const tPct = th ? Math.max(0, Math.min(100, (th.left / th.total) * 100)) : 0;
                 return (
                   <tr key={a.name}>
-                    <td className="acct">{a.name}</td>
-                    <td className="big">
-                      {h ? (
-                        <>
-                          {h.left}h <span>/ {h.total}h</span>
-                        </>
-                      ) : a.username ? (
-                        <span className="dim mono" style={{ fontSize: 14 }}>
+                    <td className="acct">
+                      {a.name}
+                      {a.username && (
+                        <div className="hint mono" style={{ fontSize: 12 }}>
                           {a.username}
-                        </span>
-                      ) : (
-                        <span className="hint">—</span>
+                        </div>
                       )}
                     </td>
                     <td>
-                      {h && (
-                        <div className="meter">
-                          <i style={{ width: `${pct}%` }} />
+                      {gh ? (
+                        <div style={{ display: "grid", gap: 4 }}>
+                          <span className="mono">
+                            <b>{gh.left}h</b> <span className="hint">/ {gh.total}h</span>
+                          </span>
+                          <div className="meter">
+                            <i style={{ width: `${gPct}%` }} />
+                          </div>
                         </div>
+                      ) : (
+                        <span className="mono dim" title="Kaggle 公开 API 暂不返回实时剩余小时，每周免费额度 30h">
+                          30h <span className="hint">/ 周</span>
+                        </span>
+                      )}
+                    </td>
+                    <td>
+                      {th ? (
+                        <div style={{ display: "grid", gap: 4 }}>
+                          <span className="mono">
+                            <b>{th.left}h</b> <span className="hint">/ {th.total}h</span>
+                          </span>
+                          <div className="meter">
+                            <i style={{ width: `${tPct}%` }} />
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="mono dim" title="Kaggle 公开 API 暂不返回实时剩余小时，每周免费额度 20h">
+                          20h <span className="hint">/ 周</span>
+                        </span>
                       )}
                     </td>
                     <td className="right">

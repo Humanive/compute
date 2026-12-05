@@ -355,13 +355,44 @@ function wrapWithWorkdir(command: string, workdir: string | null): string {
   return `mkdir -p ${q} && cd ${q} && ${command}`;
 }
 
+function canManagePoolAccount(
+  stateDir: string,
+  kind: "colab" | "kaggle",
+  account: string,
+  principal: Principal
+): { allowed: true; existingOwner: string | null } | { allowed: false; status: number; error: string } {
+  const ownerMap = loadOwnership(stateDir);
+  const rec = ownerMap[`account:${kind}:${account}`];
+  const existingOwner = rec?.owner || null;
+  if (principal.role === "admin") {
+    return { allowed: true, existingOwner };
+  }
+  const acctDir = path.join(stateDir, "accounts", kind, account);
+  const existsOnDisk = fs.existsSync(acctDir);
+  if (!existsOnDisk) {
+    return { allowed: true, existingOwner: null };
+  }
+  if (existingOwner === principal.user) {
+    return { allowed: true, existingOwner };
+  }
+  return {
+    allowed: false,
+    status: 403,
+    error: `Account '${account}' is owned by ${existingOwner || "admin"}; members can only manage their own accounts`,
+  };
+}
+
 export function addSshProvider(
   cfg: ComputeConfig,
   { id, host, description = "", owner = "", user_map = null, workspace_root = "" }: AddSshProviderInput,
   principal: Principal | null | undefined
 ): ActionResponse {
-  if (!principal || principal.role !== "admin") {
-    return { ok: false, status: 403, error: "Admin role required to add compute providers" };
+  if (!principal) {
+    return { ok: false, status: 401, error: "Authentication required" };
+  }
+  const isAdmin = principal.role === "admin";
+  if (!isAdmin && (user_map || workspace_root || (owner && owner !== principal.user))) {
+    return { ok: false, status: 403, error: "Only admins can configure user_map, workspace_root, or another owner" };
   }
   if (!/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(id || "")) {
     return { ok: false, status: 400, error: "Invalid provider id (use letters, digits, -, _)" };
@@ -383,17 +414,25 @@ export function addSshProvider(
     } catch {}
   }
 
-  const effectiveOwner = owner || principal.user;
+  const hosts = Array.isArray(fileCfg.ssh_hosts) ? fileCfg.ssh_hosts : [];
+  const existing = hosts.find((h) => (typeof h === "string" ? h : h?.id) === id);
+  if (!isAdmin && existing) {
+    const exObj = typeof existing === "string" ? null : existing;
+    if (!exObj || exObj.owner !== principal.user || exObj.user_map) {
+      return { ok: false, status: 403, error: `SSH host '${id}' is managed by another user or shared` };
+    }
+  }
+
+  const effectiveOwner = isAdmin ? owner || principal.user : principal.user;
   const entry: SshHostConfig = {
     id,
     host,
     owner: effectiveOwner,
     ...(description ? { description } : {}),
-    ...(workspace_root ? { workspace_root } : {}),
-    ...(user_map && typeof user_map === "object" ? { user_map } : {}),
+    ...(isAdmin && workspace_root ? { workspace_root } : {}),
+    ...(isAdmin && user_map && typeof user_map === "object" ? { user_map } : {}),
   };
 
-  const hosts = Array.isArray(fileCfg.ssh_hosts) ? fileCfg.ssh_hosts : [];
   const filtered = hosts.filter((h) => (typeof h === "string" ? h : h?.id) !== id);
   filtered.push(entry);
   fileCfg.ssh_hosts = filtered;
@@ -409,8 +448,8 @@ export function removeSshProvider(
   { id }: RemoveSshProviderInput,
   principal: Principal | null | undefined
 ): ActionResponse {
-  if (!principal || principal.role !== "admin") {
-    return { ok: false, status: 403, error: "Admin role required to remove compute providers" };
+  if (!principal) {
+    return { ok: false, status: 401, error: "Authentication required" };
   }
   const p = cfg.config_path;
   if (!fs.existsSync(p)) return { ok: false, status: 404, error: `Config file ${p} does not exist` };
@@ -422,28 +461,39 @@ export function removeSshProvider(
     return { ok: false, status: 500, error: "Invalid providers.json" };
   }
   const hosts = Array.isArray(fileCfg.ssh_hosts) ? fileCfg.ssh_hosts : [];
-  const next = hosts.filter((h) => (typeof h === "string" ? h : h?.id) !== id);
-  if (next.length === hosts.length) {
+  const target = hosts.find((h) => (typeof h === "string" ? h : h?.id) === id);
+  if (!target) {
     return { ok: false, status: 404, error: `SSH provider '${id}' not found in providers.json` };
   }
-  fileCfg.ssh_hosts = next;
+  if (principal.role !== "admin") {
+    const tObj = typeof target === "string" ? null : target;
+    if (!tObj || tObj.owner !== principal.user || tObj.user_map) {
+      return { ok: false, status: 403, error: `Only the owner or an admin can remove SSH host '${id}'` };
+    }
+  }
+  fileCfg.ssh_hosts = hosts.filter((h) => (typeof h === "string" ? h : h?.id) !== id);
   const tmp = `${p}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, p);
   return { ok: true, removed: `ssh:${id}` };
 }
 
-// --- Admin-only Account Login, Import & Listing ---
+// --- Account Login, Import & Listing (ownership-scoped for members, full for admins) ---
 
 export async function startColabLogin(
   cfg: ComputeConfig,
   { account }: ColabLoginStartInput,
   principal: Principal | null | undefined
 ): Promise<ActionResponse> {
-  if (!principal || principal.role !== "admin") {
-    return { ok: false, status: 403, error: "Admin role required to login Colab accounts" };
+  if (!principal) {
+    return { ok: false, status: 401, error: "Authentication required" };
+  }
+  if (!isProviderAllowed(principal, "colab")) {
+    return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'colab'.` };
   }
   if (!cfg.colab_enabled) return { ok: false, status: 400, error: "Colab provider is disabled" };
+  const perm = canManagePoolAccount(cfg.state_dir, "colab", account, principal);
+  if (!perm.allowed) return { ok: false, status: perm.status, error: perm.error };
   try {
     return await startColabOAuth(cfg.state_dir, account, { colabBin: cfg.colab_bin });
   } catch (err) {
@@ -456,12 +506,21 @@ export async function completeColabLogin(
   { account, state, code }: ColabLoginCompleteInput,
   principal: Principal | null | undefined
 ): Promise<ActionResponse> {
-  if (!principal || principal.role !== "admin") {
-    return { ok: false, status: 403, error: "Admin role required to complete Colab login" };
+  if (!principal) {
+    return { ok: false, status: 401, error: "Authentication required" };
+  }
+  if (!isProviderAllowed(principal, "colab")) {
+    return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'colab'.` };
   }
   if (!cfg.colab_enabled) return { ok: false, status: 400, error: "Colab provider is disabled" };
+  const perm = canManagePoolAccount(cfg.state_dir, "colab", account, principal);
+  if (!perm.allowed) return { ok: false, status: perm.status, error: perm.error };
   try {
-    return await completeColabOAuth(cfg.state_dir, account, state, code, { colabBin: cfg.colab_bin });
+    const res = await completeColabOAuth(cfg.state_dir, account, state, code, { colabBin: cfg.colab_bin });
+    if (res.ok && !perm.existingOwner) {
+      recordOwnership(cfg.state_dir, `account:colab:${account}`, principal.user, { kind: "colab" });
+    }
+    return res;
   } catch (err) {
     return { ok: false, status: 400, error: redactSecrets(err instanceof Error ? err.message : String(err)) };
   }
@@ -472,16 +531,24 @@ export async function loginKaggleAccount(
   { account, username, key, token, kaggle_json, no_check = false }: KaggleLoginInput,
   principal: Principal | null | undefined
 ): Promise<ActionResponse> {
-  if (!principal || principal.role !== "admin") {
-    return { ok: false, status: 403, error: "Admin role required to add Kaggle accounts" };
+  if (!principal) {
+    return { ok: false, status: 401, error: "Authentication required" };
+  }
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'kaggle'.` };
   }
   if (!cfg.kaggle_enabled) return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  const perm = canManagePoolAccount(cfg.state_dir, "kaggle", account, principal);
+  if (!perm.allowed) return { ok: false, status: perm.status, error: perm.error };
 
   const saved = saveKaggleCredentials(cfg.state_dir, { account, username, key, token, kaggle_json });
   if (!saved.ok) return saved;
+  if (!perm.existingOwner) {
+    recordOwnership(cfg.state_dir, `account:kaggle:${account}`, principal.user, { kind: "kaggle" });
+  }
 
   if (no_check) {
-    return { ok: true, account, username: saved.username, creds_saved: true };
+    return { ok: true, account, username: saved.username, creds_saved: true, owner: perm.existingOwner || principal.user };
   }
   const health = await checkKaggleAccountHealth(cfg.state_dir, account, { kaggleBin: cfg.kaggle_bin });
   return {
@@ -489,6 +556,7 @@ export async function loginKaggleAccount(
     account,
     username: health.username || saved.username,
     creds_saved: true,
+    owner: perm.existingOwner || principal.user,
     ...(health.error ? { error: health.error } : {}),
   };
 }
@@ -527,14 +595,27 @@ export async function listPoolAccounts(
       : Promise.resolve({ accounts: [] }),
   ]);
 
+  const ownerMap = loadOwnership(cfg.state_dir);
+  const isAdmin = principal.role === "admin";
+  const enrich = <T extends { name: string }>(kind: "colab" | "kaggle", list: T[]) =>
+    list.map((a) => {
+      const owner = ownerMap[`account:${kind}:${a.name}`]?.owner || null;
+      return {
+        ...a,
+        owner,
+        can_manage: isAdmin || owner === principal.user,
+      };
+    });
+
   return {
     ok: true,
-    colab: colabDoc.accounts,
-    kaggle: kaggleDoc.accounts,
+    colab: enrich("colab", colabDoc.accounts),
+    kaggle: enrich("kaggle", kaggleDoc.accounts),
   };
 }
 
 export function listSshHosts(cfg: ComputeConfig, principal: Principal): ActionResponse {
+  const isAdmin = principal.role === "admin";
   const hosts = [];
   for (const entry of cfg.ssh_hosts) {
     const resolved = resolveSshTarget(entry, principal);
@@ -546,7 +627,9 @@ export function listSshHosts(cfg: ComputeConfig, principal: Principal): ActionRe
       isolation: resolved.isolation,
       ...(resolved.workdir ? { workdir: resolved.workdir } : {}),
       ...(entry.owner ? { owner: entry.owner } : {}),
+      ...(entry.user_map ? { members: Object.keys(entry.user_map) } : {}),
       ...(entry.description ? { description: entry.description } : {}),
+      can_manage: isAdmin || (entry.owner === principal.user && !entry.user_map),
     });
   }
   return { ok: true, hosts };
