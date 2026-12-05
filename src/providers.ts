@@ -518,7 +518,7 @@ export async function listPoolAccounts(
     colabAllowed
       ? colabDoctor(cfg.state_dir, {
           colabBin: cfg.colab_bin,
-          relayHosts: cfg.colab_relay_hosts,
+          relayHosts: [],
           forceRefresh,
         })
       : Promise.resolve({ accounts: [], routes: [] }),

@@ -17,17 +17,26 @@ export function createApiClient(base: string, key: string, demo: boolean): ApiCl
         return (await demoHandle(method, path, body)) as T;
       }
       let r: Response;
+      const ctrl = new AbortController();
+      const timeoutMs = method === "GET" ? 20_000 : 120_000;
+      const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
       try {
         r = await fetch(cleanBase + path, {
           method,
+          signal: ctrl.signal,
           headers: {
             Authorization: "Bearer " + key,
             ...(body ? { "Content-Type": "application/json" } : {}),
           },
           body: body ? JSON.stringify(body) : undefined,
         });
-      } catch {
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") {
+          throw new Error(`请求超时（${Math.round(timeoutMs / 1000)}s）：${path}`);
+        }
         throw new Error("连不上 gateway：" + (cleanBase || location.origin));
+      } finally {
+        window.clearTimeout(timer);
       }
       let j: Record<string, unknown> | null = null;
       try {

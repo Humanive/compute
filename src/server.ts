@@ -573,6 +573,7 @@ export function warmGatewayCaches(stateDir: string): void {
     allowed_providers: ["*"],
   };
   discoverResources(cfg, sysPrincipal, { forceRefresh: true }).catch(() => {});
+  listPoolAccounts(cfg, sysPrincipal, { forceRefresh: true }).catch(() => {});
 }
 
 export function createComputeServer({

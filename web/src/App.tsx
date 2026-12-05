@@ -16,7 +16,7 @@ import { JobsPage } from "./pages/JobsPage";
 import { ManagePage } from "./pages/ManagePage";
 import { ResourcesPage } from "./pages/ResourcesPage";
 import { initSketchLayer } from "./sketch";
-import { store, type ComputeListResponse, type Principal, type ResourcesResponse } from "./types";
+import { store, type ColabAccount, type ComputeListResponse, type HostItem, type KaggleAccount, type Principal, type ResourcesResponse } from "./types";
 
 type Theme = "paper" | "dark" | "sketch";
 type Tab = "resources" | "jobs" | "feedback" | "manage";
@@ -54,9 +54,14 @@ export function App() {
   const [loginErr, setLoginErr] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
 
-  // cached data
+  // cached data across tab switches (0ms instant switch)
   const [inv, setInv] = useState<ResourcesResponse | null>(null);
   const [jobs, setJobs] = useState<ComputeListResponse | null>(null);
+  const [manageCache, setManageCache] = useState<{
+    hosts: HostItem[];
+    colab: ColabAccount[];
+    kaggle: KaggleAccount[];
+  } | null>(null);
 
   // toast
   const [toastState, setToastState] = useState<{ msg: string; bad: boolean } | null>(null);
@@ -126,13 +131,21 @@ export function App() {
     }
   }, []);
 
-  // background job count refresh once logged in
+  // background pre-warm on login so every tab switches in 0ms
   useEffect(() => {
     if (!me) return;
     api
       .call<ComputeListResponse>("GET", "/v1/compute")
       .then((d) => setJobs(d))
       .catch(() => {});
+    if (me.role === "admin") {
+      Promise.all([
+        api.call<{ hosts?: HostItem[] }>("GET", "/v1/hosts"),
+        api.call<{ colab?: ColabAccount[]; kaggle?: KaggleAccount[] }>("GET", "/v1/accounts"),
+      ])
+        .then(([h, a]) => setManageCache({ hosts: h.hosts || [], colab: a.colab || [], kaggle: a.kaggle || [] }))
+        .catch(() => {});
+    }
   }, [me, api]);
 
   async function handleLogin(e: React.FormEvent) {
@@ -167,6 +180,7 @@ export function App() {
     setMe(DEMO_ME);
     setInv(null);
     setJobs(null);
+    setManageCache(null);
     if (!window.location.hash || window.location.hash === "#") {
       window.location.hash = "#/resources";
     }
@@ -179,6 +193,7 @@ export function App() {
     setDemo(false);
     setInv(null);
     setJobs(null);
+    setManageCache(null);
     setLoginErr(null);
     window.location.hash = "";
   }
@@ -347,9 +362,12 @@ export function App() {
             api={api}
             me={me}
             inv={inv}
+            cache={manageCache}
+            setCache={setManageCache}
             invalidateCaches={() => {
               setInv(null);
               setJobs(null);
+              setManageCache(null);
             }}
             toast={toast}
           />

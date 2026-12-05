@@ -8,26 +8,30 @@ export function ManagePage({
   api,
   me,
   inv,
+  cache,
+  setCache,
   invalidateCaches,
   toast,
 }: {
   api: ApiClient;
   me: Principal;
   inv: ResourcesResponse | null;
+  cache: { hosts: HostItem[]; colab: ColabAccount[]; kaggle: KaggleAccount[] } | null;
+  setCache: (v: { hosts: HostItem[]; colab: ColabAccount[]; kaggle: KaggleAccount[] }) => void;
   invalidateCaches: () => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
-  const [hosts, setHosts] = useState<HostItem[]>([]);
-  const [colab, setColab] = useState<ColabAccount[]>([]);
-  const [kaggle, setKaggle] = useState<KaggleAccount[]>([]);
-  const [loading, setLoading] = useState(true);
+  const hosts = cache?.hosts || [];
+  const colab = cache?.colab || [];
+  const kaggle = cache?.kaggle || [];
+  const [loading, setLoading] = useState(!cache);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
 
   async function load(refresh = false) {
     setError(null);
-    if (refresh) setRefreshing(true);
+    if (refresh || cache) setRefreshing(true);
     else setLoading(true);
     try {
       const [h, a] = await Promise.all([
@@ -37,9 +41,7 @@ export function ManagePage({
           "/v1/accounts" + (refresh ? "?refresh=1" : "")
         ),
       ]);
-      setHosts(h.hosts || []);
-      setColab(a.colab || []);
-      setKaggle(a.kaggle || []);
+      setCache({ hosts: h.hosts || [], colab: a.colab || [], kaggle: a.kaggle || [] });
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -49,7 +51,7 @@ export function ManagePage({
   }
 
   useEffect(() => {
-    void load(false);
+    if (!cache) void load(false);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
 
