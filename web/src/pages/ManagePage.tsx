@@ -236,6 +236,24 @@ function AddDrawer({
   const [kgName, setKgName] = useState("");
   const [kgUser, setKgUser] = useState("");
   const [kgKey, setKgKey] = useState("");
+  const [kgDrag, setKgDrag] = useState(false);
+
+  async function importKaggleJson(file: File) {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as { username?: string; key?: string };
+      if (!parsed.username || !parsed.key) {
+        toast("kaggle.json 缺少 username 或 key 字段", true);
+        return;
+      }
+      setKgUser(parsed.username);
+      setKgKey(parsed.key);
+      if (!kgName.trim()) setKgName(parsed.username.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 24) || "main");
+      toast("已从 kaggle.json 自动填充凭据");
+    } catch {
+      toast("无法解析 kaggle.json，请确认文件内容是合法 JSON", true);
+    }
+  }
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -396,6 +414,43 @@ function AddDrawer({
 
         {kind === "kaggle" && (
           <form className="form" onSubmit={(e) => void submitKaggle(e)}>
+            <div className="actrow">
+              <a
+                className="btn ghost sm"
+                href="https://www.kaggle.com/settings/account"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                打开 Kaggle API 设置页 ↗
+              </a>
+              <span className="hint">点击 Create New Token 下载 kaggle.json</span>
+            </div>
+            <label
+              className={`dropzone${kgDrag ? " over" : ""}`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setKgDrag(true);
+              }}
+              onDragLeave={() => setKgDrag(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setKgDrag(false);
+                const f = e.dataTransfer.files?.[0];
+                if (f) void importKaggleJson(f);
+              }}
+            >
+              <input
+                type="file"
+                accept=".json,application/json"
+                hidden
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void importKaggleJson(f);
+                  e.target.value = "";
+                }}
+              />
+              点击选择或拖拽 <code>kaggle.json</code> 到此处自动填充
+            </label>
             <label className="f">
               名称
               <input className="in" required pattern="[A-Za-z0-9_-]+" value={kgName} onChange={(e) => setKgName(e.target.value)} placeholder="main" />
