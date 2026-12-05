@@ -1,8 +1,8 @@
 # `compute`
 
-A minimal, standalone **Compute Gateway** for personal research and coding agents — unifying **SSH GPU servers**, **Google Colab** ([`colab-pool`](https://github.com/junjiezhou1122/colab-pool)), and **Kaggle** ([`kaggle-pool`](https://github.com/junjiezhou1122/kaggle-pool)) behind one CLI, HTTP API, and optional MCP endpoint.
+A minimal, standalone **Compute Gateway** for personal research and coding agents — unifying **SSH GPU servers**, **Google Colab**, and **Kaggle** behind one CLI, HTTP API, and optional MCP endpoint.
 
-Strict TypeScript, **zero external runtime dependencies** (Node.js >= 20 built-ins only).
+Single TypeScript repo, **zero external runtime dependencies** (Node.js >= 20 built-ins only; talks directly to official `ssh`, `colab`, and `kaggle` CLIs).
 
 ---
 
@@ -70,6 +70,7 @@ compute host ls
 # Colab & Kaggle pool accounts (admin only)
 compute account login colab ultra1
 compute account login kaggle main --file ~/.kaggle/kaggle.json
+compute account import colab ultra1   # or import existing local token.json / kaggle.json
 compute account ls
 ```
 

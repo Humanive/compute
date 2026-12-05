@@ -8,13 +8,15 @@
 // - Live Kaggle T4x2 submit + status + cross-user 403 isolation
 // - Secret redaction on live command output
 
-import { execFile, execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { createKey } from "../src/auth.js";
+import { colabStop, importColabAccount } from "../src/backends/colab.js";
+import { importKaggleAccount } from "../src/backends/kaggle.js";
 import { createComputeServer } from "../src/server.js";
 import type { MatchResult, ResourceInventory } from "../src/types.js";
 
@@ -100,20 +102,12 @@ async function main(): Promise<void> {
   }
 
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "compute-e2e-"));
-  const colabPoolHome = path.join(stateDir, "colab-pool");
-  const kagglePoolHome = path.join(stateDir, "kaggle-pool");
-  process.env.COLAB_POOL_HOME = colabPoolHome;
-  process.env.KAGGLE_POOL_HOME = kagglePoolHome;
 
-  // Import existing authorized personal accounts into isolated test pool homes
-  execFileSync("colab-pool", ["account", "import", colabAccount], {
-    env: { ...process.env, COLAB_POOL_HOME: colabPoolHome },
-    stdio: "pipe",
-  });
-  execFileSync("kaggle-pool", ["account", "import", kaggleAccount], {
-    env: { ...process.env, KAGGLE_POOL_HOME: kagglePoolHome },
-    stdio: "pipe",
-  });
+  // Import existing authorized personal accounts directly into isolated compute stateDir
+  const cImp = importColabAccount(stateDir, colabAccount);
+  if (!cImp.ok) throw new Error(`Colab import failed: ${String(cImp.error)}`);
+  const kImp = importKaggleAccount(stateDir, kaggleAccount);
+  if (!kImp.ok) throw new Error(`Kaggle import failed: ${String(kImp.error)}`);
 
   const server = createComputeServer({ stateDir });
   const results: Array<{ name: string; ok: boolean; detail: string }> = [];
@@ -380,7 +374,7 @@ async function main(): Promise<void> {
     console.log(`\nALL ${results.length}/${results.length} ISOLATED E2E CHECKS PASSED.`);
   } finally {
     if (colabSession) {
-      await execFileAsync("colab-pool", ["stop", colabSession]).catch(() => {});
+      await colabStop(stateDir, colabSession).catch(() => {});
     }
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(stateDir, { recursive: true, force: true });

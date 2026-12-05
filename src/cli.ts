@@ -37,6 +37,7 @@ Accounts (Colab & Kaggle pools):
   compute account ls [--json]
   compute account login colab <name> [--state <st> --code <code>]
   compute account login kaggle <name> [--file <kaggle.json>] [--username <user>] [--no-check]
+  compute account import <colab|kaggle> <name> [--file <path>]
 
 Gateway & Auth:
   compute providers
@@ -570,7 +571,20 @@ async function main(): Promise<void> {
         out = await runAccountLogin(pos[1], pos[2], flags);
         break;
       }
-      throw new Error("Usage: compute account <ls|login> ...");
+      if (sub === "import") {
+        const kind = pos[1];
+        const account = pos[2];
+        if ((kind !== "colab" && kind !== "kaggle") || !account) {
+          throw new Error("Usage: compute account import <colab|kaggle> <name> [--file <path>]");
+        }
+        out = await apiRequest("POST", "/v1/accounts/import", {
+          kind,
+          account,
+          ...(strFlag(flags, "file") ? { source_path: strFlag(flags, "file") } : {}),
+        });
+        break;
+      }
+      throw new Error("Usage: compute account <ls|login|import> ...");
     }
     // Backward-compatible alias for `host` + `account login`
     case "provider": {

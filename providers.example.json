@@ -22,6 +22,5 @@
   ],
   "colab_enabled": true,
   "kaggle_enabled": true,
-  "colab_pool_bin": "colab-pool",
-  "kaggle_pool_bin": "kaggle-pool"
+  "colab_relay_hosts": []
 }

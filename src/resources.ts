@@ -9,13 +9,13 @@
 // - Preserve interactive vs batch execution semantics and all caller authorization boundaries.
 
 import { isProviderAllowed } from "./auth.js";
+import { colabDoctor, colabPs } from "./backends/colab.js";
+import { kaggleDoctor, kagglePs } from "./backends/kaggle.js";
 import { loadOwnership, resolveSshTarget, runCmd } from "./providers.js";
 import type {
-  ColabAccountInfo,
   ColabCatalogEntry,
   ColabCatalogItem,
   ColabResourceProvider,
-  ColabRouteInfo,
   ComputeConfig,
   GpuDevice,
   GpuDeviceState,
@@ -211,29 +211,19 @@ export async function discoverResources(
   // 2. Colab pool (if enabled & authorized)
   const colabTask: Promise<ColabResourceProvider | null> = (async () => {
     if (!cfg.colab_enabled || !isProviderAllowed(principal, "colab")) return null;
-    const [docRes, psRes] = await Promise.all([
-      runCmd(cfg.colab_pool_bin, ["doctor", "--json"], { timeoutMs: 25_000 }),
-      runCmd(cfg.colab_pool_bin, ["ps", "--json"], { timeoutMs: 20_000 }),
-    ]);
+    const doc = await colabDoctor(cfg.state_dir, {
+      colabBin: cfg.colab_bin,
+      relayHosts: cfg.colab_relay_hosts,
+    });
     const ts = new Date().toISOString();
-    let doc: { accounts?: ColabAccountInfo[]; routes?: ColabRouteInfo[] } | null = null;
-    try {
-      doc = JSON.parse(docRes.stdout) as { accounts?: ColabAccountInfo[]; routes?: ColabRouteInfo[] };
-    } catch {}
-    let activeSessions: Array<Record<string, unknown> & { owner: string | null }> = [];
-    if (psRes.ok) {
-      try {
-        const raw = JSON.parse(psRes.stdout) as Array<Record<string, unknown>>;
-        activeSessions = raw
-          .map((it) => ({
-            ...it,
-            owner: ownMap[`colab:${String(it.session ?? "")}`]?.owner || null,
-          }))
-          .filter((it) => principal.role === "admin" || it.owner === principal.user);
-      } catch {}
-    }
+    const activeSessions = colabPs(cfg.state_dir)
+      .map((it) => ({
+        ...it,
+        owner: ownMap[`colab:${String(it.session ?? "")}`]?.owner || null,
+      }))
+      .filter((it) => principal.role === "admin" || it.owner === principal.user);
 
-    const accounts = Array.isArray(doc?.accounts) ? doc.accounts : [];
+    const accounts = doc.accounts;
     const healthyAccounts = accounts.filter((a) => a.ok !== false && !a.error);
     const hasPaidBalance = healthyAccounts.some((a) => Number(a.balance_cu ?? a.balance ?? 0) > 0);
     const hasAnyHealthy = healthyAccounts.length > 0;
@@ -266,45 +256,31 @@ export async function discoverResources(
       type: "colab-pool",
       mode: "interactive",
       isolation: "per_session_vm",
-      status: docRes.ok && doc ? (hasAnyHealthy ? "ready" : "no_healthy_accounts") : "unavailable",
+      status: hasAnyHealthy ? "ready" : "no_healthy_accounts",
       availability: "on_demand_unconfirmed",
       observed_at: ts,
       caveat:
         "Account CU balances and active sessions are live; actual Google Colab GPU/TPU pool capacity is only confirmed at acquire time.",
       accounts,
-      routes: doc?.routes || [],
+      routes: doc.routes,
       active_sessions: activeSessions,
       catalog,
-      ...(docRes.ok ? {} : { error: (docRes.stderr || docRes.stdout).slice(0, 240) }),
     };
   })();
 
   // 3. Kaggle pool (if enabled & authorized)
   const kaggleTask: Promise<KaggleResourceProvider | null> = (async () => {
     if (!cfg.kaggle_enabled || !isProviderAllowed(principal, "kaggle")) return null;
-    const [docRes, psRes] = await Promise.all([
-      runCmd(cfg.kaggle_pool_bin, ["doctor", "--json"], { timeoutMs: 20_000 }),
-      runCmd(cfg.kaggle_pool_bin, ["ps", "--no-refresh", "--json"], { timeoutMs: 15_000 }),
-    ]);
+    const doc = await kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin });
     const ts = new Date().toISOString();
-    let doc: { accounts?: KaggleAccountInfo[] } | null = null;
-    try {
-      doc = JSON.parse(docRes.stdout) as { accounts?: KaggleAccountInfo[] };
-    } catch {}
-    let activeJobs: Array<Record<string, unknown> & { owner: string | null }> = [];
-    if (psRes.ok) {
-      try {
-        const raw = JSON.parse(psRes.stdout) as Array<Record<string, unknown>>;
-        activeJobs = raw
-          .map((it) => ({
-            ...it,
-            owner: ownMap[`kaggle:${String(it.job_id ?? "")}`]?.owner || null,
-          }))
-          .filter((it) => principal.role === "admin" || it.owner === principal.user);
-      } catch {}
-    }
+    const activeJobs = kagglePs(cfg.state_dir)
+      .map((it) => ({
+        ...it,
+        owner: ownMap[`kaggle:${it.job_id}`]?.owner || null,
+      }))
+      .filter((it) => principal.role === "admin" || it.owner === principal.user);
 
-    const accounts: KaggleAccountInfo[] = (Array.isArray(doc?.accounts) ? doc.accounts : []).map((a) => ({
+    const accounts: KaggleAccountInfo[] = doc.accounts.map((a) => ({
       ...a,
       quota: "unconfirmed (weekly GPU/TPU quota is not exposed by Kaggle CLI)",
     }));
@@ -321,7 +297,7 @@ export async function discoverResources(
       type: "kaggle-pool",
       mode: "batch",
       isolation: "per_job_container",
-      status: docRes.ok && doc ? (hasHealthy ? "ready" : "no_healthy_accounts") : "unavailable",
+      status: hasHealthy ? "ready" : "no_healthy_accounts",
       availability: "batch_on_demand",
       observed_at: ts,
       caveat:
@@ -329,7 +305,6 @@ export async function discoverResources(
       accounts,
       active_jobs: activeJobs,
       catalog,
-      ...(docRes.ok ? {} : { error: (docRes.stderr || docRes.stdout).slice(0, 240) }),
     };
   })();
 

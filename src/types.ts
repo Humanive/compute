@@ -68,8 +68,9 @@ export interface ComputeConfig {
   ssh_hosts: SshHostConfig[];
   colab_enabled: boolean;
   kaggle_enabled: boolean;
-  colab_pool_bin: string;
-  kaggle_pool_bin: string;
+  colab_bin: string;
+  kaggle_bin: string;
+  colab_relay_hosts: string[];
 }
 
 export type ResolvedSshTarget =
@@ -106,6 +107,12 @@ export interface KaggleLoginInput {
   token?: string;
   kaggle_json?: Record<string, unknown>;
   no_check?: boolean;
+}
+
+export interface AccountImportInput {
+  kind: "colab" | "kaggle";
+  account: string;
+  source_path?: string;
 }
 
 // --- Ownership & Subprocess Execution ---

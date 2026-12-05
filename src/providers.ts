@@ -1,5 +1,5 @@
-// Compute provider adapters for SSH GPU servers, Colab (via colab-pool),
-// and Kaggle (via kaggle-pool).
+// Unified compute provider layer for SSH GPU servers, native Colab backend,
+// and native Kaggle backend.
 //
 // Security & isolation guarantees:
 // - Server-side principal identity (from authenticated Bearer token, never client input)
@@ -16,7 +16,30 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { isProviderAllowed } from "./auth.js";
+import {
+  colabDoctor,
+  colabExec,
+  colabGrab,
+  colabPs,
+  colabStatus,
+  colabStop,
+  completeColabOAuth,
+  importColabAccount,
+  startColabOAuth,
+} from "./backends/colab.js";
+import {
+  checkKaggleAccountHealth,
+  importKaggleAccount,
+  kaggleDoctor,
+  kaggleLogs,
+  kagglePs,
+  kagglePull,
+  kaggleStatus,
+  kaggleSubmit,
+  saveKaggleCredentials,
+} from "./backends/kaggle.js";
 import type {
+  AccountImportInput,
   AcquireInput,
   ActionResponse,
   ActiveComputeList,
@@ -24,13 +47,10 @@ import type {
   AsyncOpStarted,
   AsyncOpState,
   CmdResult,
-  ColabAccountInfo,
   ColabLoginCompleteInput,
   ColabLoginStartInput,
-  ColabRouteInfo,
   ComputeConfig,
   ExecInput,
-  KaggleAccountInfo,
   KaggleLoginInput,
   LogsInput,
   OwnershipCheckResult,
@@ -142,7 +162,6 @@ export function checkOwnership(
     return { allowed: false, status: 401, error: "Authentication required" };
   }
   if (!rec) {
-    // Unowned pre-existing pool resource: only admin may touch it.
     if (principal.role === "admin") return { allowed: true, owner: null };
     return {
       allowed: false,
@@ -209,64 +228,13 @@ export async function runCmd(
   }
 }
 
-export function runCmdWithStdin(
-  cmd: string,
-  args: string[],
-  stdinText: string,
-  { timeoutMs = 45_000, env = {} }: { timeoutMs?: number; env?: Record<string, string> } = {}
-): Promise<CmdResult> {
-  return new Promise((resolve) => {
-    const child = spawn(cmd, args, {
-      env: baseEnv(env),
-      stdio: ["pipe", "pipe", "pipe"],
-    });
-    let stdout = "";
-    let stderr = "";
-    let settled = false;
-    const finish = (res: CmdResult) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(res);
-    };
-    const timer = setTimeout(() => {
-      child.kill("SIGKILL");
-      finish({
-        ok: false,
-        code: 124,
-        stdout: redactSecrets(stdout.trim()),
-        stderr: redactSecrets((stderr || "Command timed out").trim()),
-      });
-    }, timeoutMs);
-
-    child.stdout.on("data", (d: Buffer) => {
-      if (stdout.length < 2 * 1024 * 1024) stdout += d.toString("utf8");
-    });
-    child.stderr.on("data", (d: Buffer) => {
-      if (stderr.length < 2 * 1024 * 1024) stderr += d.toString("utf8");
-    });
-    child.on("error", (err) => {
-      finish({ ok: false, code: 1, stdout: "", stderr: redactSecrets(err.message) });
-    });
-    child.on("close", (code) => {
-      finish({
-        ok: code === 0,
-        code: typeof code === "number" ? code : 1,
-        stdout: redactSecrets(stdout.trim()),
-        stderr: redactSecrets(stderr.trim()),
-      });
-    });
-    child.stdin.on("error", () => {});
-    child.stdin.end(stdinText, "utf8");
-  });
-}
-
 interface ProvidersFileShape {
   ssh_hosts?: Array<string | SshHostConfig>;
   colab_enabled?: boolean;
   kaggle_enabled?: boolean;
-  colab_pool_bin?: string;
-  kaggle_pool_bin?: string;
+  colab_bin?: string;
+  kaggle_bin?: string;
+  colab_relay_hosts?: string[];
 }
 
 export function loadComputeConfig(stateDir: string): ComputeConfig {
@@ -295,17 +263,14 @@ export function loadComputeConfig(stateDir: string): ComputeConfig {
     ssh_hosts: [...hostMap.values()],
     colab_enabled: fileCfg.colab_enabled ?? true,
     kaggle_enabled: fileCfg.kaggle_enabled ?? true,
-    colab_pool_bin: fileCfg.colab_pool_bin || process.env.COLAB_POOL_BIN || "colab-pool",
-    kaggle_pool_bin: fileCfg.kaggle_pool_bin || process.env.KAGGLE_POOL_BIN || "kaggle-pool",
+    colab_bin: fileCfg.colab_bin || process.env.COLAB_BIN || "",
+    kaggle_bin: fileCfg.kaggle_bin || process.env.KAGGLE_BIN || "",
+    colab_relay_hosts: Array.isArray(fileCfg.colab_relay_hosts)
+      ? fileCfg.colab_relay_hosts.map(String).filter(Boolean)
+      : [],
   };
 }
 
-// Resolve an SSH provider for a specific authenticated principal.
-// Enforces actual execution isolation:
-// 1) Provider allowlist on the principal's key.
-// 2) If user_map[principal.user] is defined, use that user's dedicated SSH host/alias & workdir.
-// 3) Otherwise, require single-owner match (entry.owner === principal.user), or admin if unowned.
-//    Non-owners are NEVER given arbitrary access to a shared SSH account.
 export function resolveSshTarget(entry: SshHostConfig, principal: Principal): ResolvedSshTarget {
   const providerId = `ssh:${entry.id}`;
   if (!isProviderAllowed(principal, providerId)) {
@@ -342,7 +307,6 @@ export function resolveSshTarget(entry: SshHostConfig, principal: Principal): Re
     };
   }
 
-  // No explicit owner and no user_map: only admin may use the default SSH host.
   if (principal.role === "admin") {
     const workdir = entry.workspace_root
       ? path.posix.join(entry.workspace_root, principal.user)
@@ -445,7 +409,7 @@ export function removeSshProvider(
   return { ok: true, removed: `ssh:${id}` };
 }
 
-const VALID_ACCOUNT_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+// --- Admin-only Account Login, Import & Listing ---
 
 export async function startColabLogin(
   cfg: ComputeConfig,
@@ -455,20 +419,11 @@ export async function startColabLogin(
   if (!principal || principal.role !== "admin") {
     return { ok: false, status: 403, error: "Admin role required to login Colab accounts" };
   }
-  if (!cfg.colab_enabled) {
-    return { ok: false, status: 400, error: "Colab provider is disabled" };
-  }
-  if (!VALID_ACCOUNT_RE.test(account || "")) {
-    return { ok: false, status: 400, error: "Invalid account name (use letters, digits, -, _)" };
-  }
-  const r = await runCmd(cfg.colab_pool_bin, ["account", "login", account, "--start", "--json"], {
-    timeoutMs: 25_000,
-  });
+  if (!cfg.colab_enabled) return { ok: false, status: 400, error: "Colab provider is disabled" };
   try {
-    const parsed = JSON.parse(r.stdout) as ActionResponse;
-    return parsed.ok === false ? { ...parsed, status: 400 } : parsed;
-  } catch {
-    return { ok: false, status: 500, error: r.stderr || r.stdout || "Failed to start Colab OAuth login" };
+    return await startColabOAuth(cfg.state_dir, account, { colabBin: cfg.colab_bin });
+  } catch (err) {
+    return { ok: false, status: 500, error: redactSecrets(err instanceof Error ? err.message : String(err)) };
   }
 }
 
@@ -480,31 +435,11 @@ export async function completeColabLogin(
   if (!principal || principal.role !== "admin") {
     return { ok: false, status: 403, error: "Admin role required to complete Colab login" };
   }
-  if (!cfg.colab_enabled) {
-    return { ok: false, status: 400, error: "Colab provider is disabled" };
-  }
-  if (!VALID_ACCOUNT_RE.test(account || "")) {
-    return { ok: false, status: 400, error: "Invalid account name" };
-  }
-  if (!state || !/^[A-Za-z0-9_-]{16,128}$/.test(state)) {
-    return { ok: false, status: 400, error: "Invalid OAuth state token" };
-  }
-  if (!code || !code.trim()) {
-    return { ok: false, status: 400, error: "Authorization code is required" };
-  }
-
-  // Pass code over stdin so it never appears in process argv
-  const r = await runCmdWithStdin(
-    cfg.colab_pool_bin,
-    ["account", "login", account, "--complete", "--state", state, "--code-stdin", "--json"],
-    `${code.trim()}\n`,
-    { timeoutMs: 35_000 }
-  );
+  if (!cfg.colab_enabled) return { ok: false, status: 400, error: "Colab provider is disabled" };
   try {
-    const parsed = JSON.parse(r.stdout) as ActionResponse;
-    return parsed.ok === false ? { ...parsed, status: 400 } : parsed;
-  } catch {
-    return { ok: false, status: 400, error: r.stderr || r.stdout || "Failed to complete Colab OAuth login" };
+    return await completeColabOAuth(cfg.state_dir, account, state, code, { colabBin: cfg.colab_bin });
+  } catch (err) {
+    return { ok: false, status: 400, error: redactSecrets(err instanceof Error ? err.message : String(err)) };
   }
 }
 
@@ -516,38 +451,35 @@ export async function loginKaggleAccount(
   if (!principal || principal.role !== "admin") {
     return { ok: false, status: 403, error: "Admin role required to add Kaggle accounts" };
   }
-  if (!cfg.kaggle_enabled) {
-    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
-  }
-  if (!VALID_ACCOUNT_RE.test(account || "")) {
-    return { ok: false, status: 400, error: "Invalid account name (use letters, digits, -, _)" };
-  }
+  if (!cfg.kaggle_enabled) return { ok: false, status: 400, error: "Kaggle provider is disabled" };
 
-  const payload =
-    kaggle_json && typeof kaggle_json === "object"
-      ? kaggle_json
-      : {
-          ...(username ? { username } : {}),
-          ...(key ? { key } : {}),
-          ...(token ? { token } : {}),
-        };
-  if (!payload.key && !payload.token) {
-    return { ok: false, status: 400, error: "Kaggle credentials require 'key' (with 'username') or 'token'" };
-  }
+  const saved = saveKaggleCredentials(cfg.state_dir, { account, username, key, token, kaggle_json });
+  if (!saved.ok) return saved;
 
-  const args = ["account", "add", account, "--payload-stdin", "--json"];
-  if (no_check) args.push("--no-check");
-
-  // Pass credentials over stdin so secrets never appear in process argv
-  const r = await runCmdWithStdin(cfg.kaggle_pool_bin, args, JSON.stringify(payload), {
-    timeoutMs: 30_000,
-  });
-  try {
-    const parsed = JSON.parse(r.stdout) as ActionResponse;
-    return parsed.ok === false ? { ...parsed, status: 400 } : parsed;
-  } catch {
-    return { ok: false, status: 400, error: r.stderr || r.stdout || "Failed to add Kaggle account" };
+  if (no_check) {
+    return { ok: true, account, username: saved.username, creds_saved: true };
   }
+  const health = await checkKaggleAccountHealth(cfg.state_dir, account, { kaggleBin: cfg.kaggle_bin });
+  return {
+    ok: health.ok !== false,
+    account,
+    username: health.username || saved.username,
+    creds_saved: true,
+    ...(health.error ? { error: health.error } : {}),
+  };
+}
+
+export function importPoolAccount(
+  cfg: ComputeConfig,
+  { kind, account, source_path = "" }: AccountImportInput,
+  principal: Principal | null | undefined
+): ActionResponse {
+  if (!principal || principal.role !== "admin") {
+    return { ok: false, status: 403, error: "Admin role required to import pool accounts" };
+  }
+  if (kind === "colab") return importColabAccount(cfg.state_dir, account, source_path);
+  if (kind === "kaggle") return importKaggleAccount(cfg.state_dir, account, source_path);
+  return { ok: false, status: 400, error: `Unsupported account kind '${String(kind)}'` };
 }
 
 export async function listPoolAccounts(
@@ -557,35 +489,19 @@ export async function listPoolAccounts(
   const colabAllowed = cfg.colab_enabled && isProviderAllowed(principal, "colab");
   const kaggleAllowed = cfg.kaggle_enabled && isProviderAllowed(principal, "kaggle");
 
-  const [colabRes, kaggleRes] = await Promise.all([
+  const [colabDoc, kaggleDoc] = await Promise.all([
     colabAllowed
-      ? runCmd(cfg.colab_pool_bin, ["doctor", "--json"], { timeoutMs: 25_000 })
-      : Promise.resolve(null),
+      ? colabDoctor(cfg.state_dir, { colabBin: cfg.colab_bin, relayHosts: cfg.colab_relay_hosts })
+      : Promise.resolve({ accounts: [], routes: [] }),
     kaggleAllowed
-      ? runCmd(cfg.kaggle_pool_bin, ["doctor", "--json"], { timeoutMs: 20_000 })
-      : Promise.resolve(null),
+      ? kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin })
+      : Promise.resolve({ accounts: [] }),
   ]);
-
-  let colab: ColabAccountInfo[] = [];
-  if (colabRes?.ok) {
-    try {
-      const doc = JSON.parse(colabRes.stdout) as { accounts?: ColabAccountInfo[] };
-      colab = Array.isArray(doc.accounts) ? doc.accounts : [];
-    } catch {}
-  }
-
-  let kaggle: KaggleAccountInfo[] = [];
-  if (kaggleRes?.ok) {
-    try {
-      const doc = JSON.parse(kaggleRes.stdout) as { accounts?: KaggleAccountInfo[] };
-      kaggle = Array.isArray(doc.accounts) ? doc.accounts : [];
-    } catch {}
-  }
 
   return {
     ok: true,
-    colab: colabAllowed ? colab : [],
-    kaggle: kaggleAllowed ? kaggle : [],
+    colab: colabDoc.accounts,
+    kaggle: kaggleDoc.accounts,
   };
 }
 
@@ -607,19 +523,25 @@ export function listSshHosts(cfg: ComputeConfig, principal: Principal): ActionRe
   return { ok: true, hosts };
 }
 
-interface StartAsyncOpParams {
-  kind: string;
-  provider: string;
-  owner: string | null;
-  cmd: string;
-  args: string[];
-  extraMeta?: Record<string, unknown>;
-  onDoneRecordResource?: ((parsed: Record<string, unknown>) => string | null) | null;
-}
+// --- Async Operations ---
 
-function startAsyncOp(
+function startAsyncTask(
   stateDir: string,
-  { kind, provider, owner, cmd, args, extraMeta = {}, onDoneRecordResource = null }: StartAsyncOpParams
+  {
+    kind,
+    provider,
+    owner,
+    extraMeta = {},
+    task,
+    onDoneRecordResource = null,
+  }: {
+    kind: string;
+    provider: string;
+    owner: string | null;
+    extraMeta?: Record<string, unknown>;
+    task: () => Promise<ActionResponse>;
+    onDoneRecordResource?: ((res: ActionResponse) => string | null) | null;
+  }
 ): AsyncOpStarted {
   const opId = `op-${crypto.randomBytes(6).toString("hex")}`;
   const opFile = path.join(opsDir(stateDir), `${opId}.json`);
@@ -637,60 +559,34 @@ function startAsyncOp(
   fs.writeFileSync(opFile, JSON.stringify(initial, null, 2), { mode: 0o600 });
   if (owner) recordOwnership(stateDir, `op:${opId}`, owner, { kind, provider });
 
-  const child = spawn(cmd, args, {
-    env: baseEnv(),
-    stdio: ["ignore", "pipe", "pipe"],
-  });
+  task()
+    .then((res) => {
+      const ok = res.ok !== false;
+      const doneState: AsyncOpState = {
+        ...initial,
+        status: ok ? "completed" : "failed",
+        finished_at: new Date().toISOString(),
+        result: JSON.parse(redactSecrets(JSON.stringify(res))) as unknown,
+      };
+      const tmp = `${opFile}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(doneState, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, opFile);
 
-  let stdout = "";
-  let stderr = "";
-  child.stdout.on("data", (d: Buffer) => {
-    if (stdout.length < 2 * 1024 * 1024) stdout += d.toString("utf8");
-  });
-  child.stderr.on("data", (d: Buffer) => {
-    if (stderr.length < 2 * 1024 * 1024) stderr += d.toString("utf8");
-  });
-
-  child.on("close", (code) => {
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      const val: unknown = JSON.parse(stdout.trim());
-      if (val && typeof val === "object") parsed = val as Record<string, unknown>;
-    } catch {}
-    const ok = code === 0 && (parsed ? parsed.ok !== false : true);
-    const doneState: AsyncOpState = {
-      ...initial,
-      status: ok ? "completed" : "failed",
-      exit_code: code,
-      finished_at: new Date().toISOString(),
-      result: parsed
-        ? (JSON.parse(redactSecrets(JSON.stringify(parsed))) as unknown)
-        : {
-            ok,
-            code,
-            stdout: redactSecrets(stdout.trim().slice(-8000)),
-            stderr: redactSecrets(stderr.trim().slice(-4000)),
-          },
-    };
-    const tmp = `${opFile}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(doneState, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, opFile);
-
-    if (ok && owner && onDoneRecordResource && parsed) {
-      const key = onDoneRecordResource(parsed);
-      if (key) recordOwnership(stateDir, key, owner, { provider, op_id: opId });
-    }
-  });
-
-  child.on("error", (err) => {
-    const doneState: AsyncOpState = {
-      ...initial,
-      status: "failed",
-      finished_at: new Date().toISOString(),
-      result: { ok: false, error: redactSecrets(err.message) },
-    };
-    fs.writeFileSync(opFile, JSON.stringify(doneState, null, 2), { mode: 0o600 });
-  });
+      if (ok && owner && onDoneRecordResource) {
+        const key = onDoneRecordResource(res);
+        if (key) recordOwnership(stateDir, key, owner, { provider, op_id: opId });
+      }
+    })
+    .catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      const doneState: AsyncOpState = {
+        ...initial,
+        status: "failed",
+        finished_at: new Date().toISOString(),
+        result: { ok: false, error: redactSecrets(msg) },
+      };
+      fs.writeFileSync(opFile, JSON.stringify(doneState, null, 2), { mode: 0o600 });
+    });
 
   return {
     ok: true,
@@ -701,6 +597,53 @@ function startAsyncOp(
     owner: owner || null,
     poll_with: `compute status ${opId}`,
   };
+}
+
+function startAsyncSubprocess(
+  stateDir: string,
+  {
+    kind,
+    provider,
+    owner,
+    cmd,
+    args,
+    extraMeta = {},
+  }: {
+    kind: string;
+    provider: string;
+    owner: string | null;
+    cmd: string;
+    args: string[];
+    extraMeta?: Record<string, unknown>;
+  }
+): AsyncOpStarted {
+  return startAsyncTask(stateDir, {
+    kind,
+    provider,
+    owner,
+    extraMeta,
+    task: () =>
+      new Promise<ActionResponse>((resolve) => {
+        const child = spawn(cmd, args, { env: baseEnv(), stdio: ["ignore", "pipe", "pipe"] });
+        let stdout = "";
+        let stderr = "";
+        child.stdout.on("data", (d: Buffer) => {
+          if (stdout.length < 2 * 1024 * 1024) stdout += d.toString("utf8");
+        });
+        child.stderr.on("data", (d: Buffer) => {
+          if (stderr.length < 2 * 1024 * 1024) stderr += d.toString("utf8");
+        });
+        child.on("error", (err) => resolve({ ok: false, error: redactSecrets(err.message) }));
+        child.on("close", (code) =>
+          resolve({
+            ok: code === 0,
+            code: typeof code === "number" ? code : 1,
+            stdout: redactSecrets(stdout.trim().slice(-8000)),
+            stderr: redactSecrets(stderr.trim().slice(-4000)),
+          })
+        );
+      }),
+  });
 }
 
 export function getAsyncOpStatus(
@@ -725,6 +668,8 @@ export function getAsyncOpStatus(
     return { ok: false, status: 500, error: `Could not read op state: ${msg}` };
   }
 }
+
+// --- Provider Discovery & Active Compute ---
 
 export async function discoverProviders(
   cfg: ComputeConfig,
@@ -760,34 +705,31 @@ export async function discoverProviders(
   }
 
   if (cfg.colab_enabled && isProviderAllowed(principal, "colab")) {
-    const r = await runCmd(cfg.colab_pool_bin, ["doctor", "--json"], { timeoutMs: 25_000 });
-    let detail: { accounts?: ColabAccountInfo[]; routes?: ColabRouteInfo[] } | null = null;
-    try {
-      detail = JSON.parse(r.stdout) as { accounts?: ColabAccountInfo[]; routes?: ColabRouteInfo[] };
-    } catch {}
+    const doc = await colabDoctor(cfg.state_dir, {
+      colabBin: cfg.colab_bin,
+      relayHosts: cfg.colab_relay_hosts,
+    });
+    const hasHealthy = doc.accounts.some((a) => a.ok !== false && !a.error);
     providers.push({
       provider: "colab",
       type: "colab-pool",
-      status: r.ok && detail ? "ready" : "unavailable",
-      accounts: detail?.accounts || [],
-      routes: detail?.routes || [],
-      error: r.ok ? null : (r.stderr || r.stdout).slice(0, 200),
+      status: hasHealthy ? "ready" : "no_healthy_accounts",
+      accounts: doc.accounts,
+      routes: doc.routes,
+      error: null,
     });
   }
 
   if (cfg.kaggle_enabled && isProviderAllowed(principal, "kaggle")) {
-    const r = await runCmd(cfg.kaggle_pool_bin, ["doctor", "--json"], { timeoutMs: 20_000 });
-    let detail: { accounts?: KaggleAccountInfo[] } | null = null;
-    try {
-      detail = JSON.parse(r.stdout) as { accounts?: KaggleAccountInfo[] };
-    } catch {}
+    const doc = await kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin });
+    const hasHealthy = doc.accounts.some((a) => a.ok !== false && !a.error);
     providers.push({
       provider: "kaggle",
       type: "kaggle-pool",
-      status: r.ok && detail ? "ready" : "unavailable",
-      accounts: detail?.accounts || [],
+      status: hasHealthy ? "ready" : "no_healthy_accounts",
+      accounts: doc.accounts,
       accelerators: ["T4x2", "TPUv5e8", "CPU"],
-      error: r.ok ? null : (r.stderr || r.stdout).slice(0, 200),
+      error: null,
     });
   }
 
@@ -814,35 +756,21 @@ export async function listActiveCompute(
   }
 
   if (cfg.colab_enabled && isProviderAllowed(principal, "colab")) {
-    const r = await runCmd(cfg.colab_pool_bin, ["ps", "--json"], { timeoutMs: 20_000 });
-    if (r.ok) {
-      try {
-        const items = JSON.parse(r.stdout) as Array<Record<string, unknown>>;
-        out.colab = items
-          .map((it) => ({
-            ...it,
-            owner: ownMap[`colab:${String(it.session ?? "")}`]?.owner || null,
-          }))
-          .filter((it) => principal.role === "admin" || it.owner === principal.user);
-      } catch {}
-    }
+    out.colab = colabPs(cfg.state_dir)
+      .map((it) => ({
+        ...it,
+        owner: ownMap[`colab:${String(it.session ?? "")}`]?.owner || null,
+      }))
+      .filter((it) => principal.role === "admin" || it.owner === principal.user);
   }
 
   if (cfg.kaggle_enabled && isProviderAllowed(principal, "kaggle")) {
-    const r = await runCmd(cfg.kaggle_pool_bin, ["ps", "--no-refresh", "--json"], {
-      timeoutMs: 15_000,
-    });
-    if (r.ok) {
-      try {
-        const items = JSON.parse(r.stdout) as Array<Record<string, unknown>>;
-        out.kaggle = items
-          .map((it) => ({
-            ...it,
-            owner: ownMap[`kaggle:${String(it.job_id ?? "")}`]?.owner || null,
-          }))
-          .filter((it) => principal.role === "admin" || it.owner === principal.user);
-      } catch {}
-    }
+    out.kaggle = kagglePs(cfg.state_dir)
+      .map((it) => ({
+        ...it,
+        owner: ownMap[`kaggle:${it.job_id}`]?.owner || null,
+      }))
+      .filter((it) => principal.role === "admin" || it.owner === principal.user);
   }
 
   const dir = opsDir(cfg.state_dir);
@@ -868,6 +796,8 @@ export async function listActiveCompute(
   return out;
 }
 
+// --- Acquire, Exec, Status, Logs, Pull, Release ---
+
 export async function acquireCompute(
   cfg: ComputeConfig,
   { provider = "colab", card = "T4", session, probe = false, async_mode = null }: AcquireInput,
@@ -883,43 +813,42 @@ export async function acquireCompute(
 
   if (provider === "colab") {
     if (!cfg.colab_enabled) return { ok: false, status: 400, error: "Colab provider is disabled" };
-    const args = ["grab", card, "--json"];
-    if (session) args.push("-s", session);
-    if (probe) args.push("--probe");
-
     const slowCards = new Set(["A100", "A100-80G", "A100-HM", "H100", "G4", "V6E1", "T4-HM"]);
     const useAsync =
       async_mode !== null && async_mode !== undefined
         ? Boolean(async_mode)
         : slowCards.has(String(card).toUpperCase());
 
+    const runGrab = () =>
+      colabGrab(cfg.state_dir, {
+        card,
+        session: session || "",
+        probe,
+        colabBin: cfg.colab_bin,
+        relayHosts: cfg.colab_relay_hosts,
+      });
+
     if (useAsync) {
-      const started = startAsyncOp(cfg.state_dir, {
+      const started = startAsyncTask(cfg.state_dir, {
         kind: "acquire",
         provider: "colab",
         owner: principal.user,
-        cmd: cfg.colab_pool_bin,
-        args,
         extraMeta: { card, session: session || null },
-        onDoneRecordResource: (parsed) =>
-          typeof parsed.session === "string" && !parsed.stopped ? `colab:${parsed.session}` : null,
+        task: runGrab,
+        onDoneRecordResource: (res) =>
+          typeof res.session === "string" && !res.stopped ? `colab:${res.session}` : null,
       });
       return { ...started };
     }
 
-    const r = await runCmd(cfg.colab_pool_bin, args, { timeoutMs: 120_000 });
-    try {
-      const parsed = JSON.parse(r.stdout) as ActionResponse & { session?: string; stopped?: boolean };
-      if (parsed.ok && parsed.session && !parsed.stopped) {
-        recordOwnership(cfg.state_dir, `colab:${parsed.session}`, principal.user, {
-          provider: "colab",
-          card,
-        });
-      }
-      return parsed;
-    } catch {
-      return { ok: r.ok, stdout: r.stdout.slice(-1000), stderr: r.stderr.slice(-1000) };
+    const res = await runGrab();
+    if (res.ok && typeof res.session === "string" && !res.stopped) {
+      recordOwnership(cfg.state_dir, `colab:${res.session}`, principal.user, {
+        provider: "colab",
+        card,
+      });
     }
+    return res;
   }
 
   if (provider.startsWith("ssh:")) {
@@ -952,7 +881,7 @@ export async function acquireCompute(
 
 export async function execCompute(
   cfg: ComputeConfig,
-  { provider, target, command, card = "t4x2", wait = false, async_mode = false, timeout_sec = 120 }: ExecInput,
+  { provider, target, command, card = "t4x2", async_mode = false, timeout_sec = 120 }: ExecInput,
   principal: Principal
 ): Promise<ActionResponse> {
   if (!provider || !command) {
@@ -971,7 +900,7 @@ export async function execCompute(
     const wrappedCmd = wrapWithWorkdir(command, resolved.workdir);
     const sshArgs = ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", resolved.host, wrappedCmd];
     if (async_mode) {
-      const started = startAsyncOp(cfg.state_dir, {
+      const started = startAsyncSubprocess(cfg.state_dir, {
         kind: "exec",
         provider: `ssh:${id}`,
         owner: principal.user,
@@ -995,22 +924,27 @@ export async function execCompute(
     const own = checkOwnership(cfg.state_dir, `colab:${target}`, principal);
     if (!own.allowed) return { ok: false, status: own.status, error: own.error };
 
-    const colabArgs = ["exec", target, "--sh", command];
+    const timeoutMs = Math.max(5, Math.min(600, Number(timeout_sec) || 120)) * 1000;
+    const runTask = async (): Promise<ActionResponse> => {
+      const r = await colabExec(cfg.state_dir, target, command, { colabBin: cfg.colab_bin, timeoutMs });
+      return {
+        ...r,
+        stdout: redactSecrets(r.stdout),
+        stderr: redactSecrets(r.stderr),
+      };
+    };
+
     if (async_mode) {
-      const started = startAsyncOp(cfg.state_dir, {
+      const started = startAsyncTask(cfg.state_dir, {
         kind: "exec",
         provider: "colab",
         owner: principal.user,
-        cmd: cfg.colab_pool_bin,
-        args: colabArgs,
         extraMeta: { target },
+        task: runTask,
       });
       return { ...started };
     }
-    const res = await runCmd(cfg.colab_pool_bin, colabArgs, {
-      timeoutMs: Math.max(5, Math.min(600, Number(timeout_sec) || 120)) * 1000,
-    });
-    return { ...res };
+    return await runTask();
   }
 
   if (provider === "kaggle") {
@@ -1018,38 +952,19 @@ export async function execCompute(
       return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'kaggle'.` };
     }
     if (!cfg.kaggle_enabled) return { ok: false, status: 400, error: "Kaggle provider is disabled" };
-    const args = ["run", "--sh", command, "--accel", card, "--json"];
-    if (target) args.push("-n", target);
-    if (wait || async_mode) {
-      args.push("--wait", "--poll", "10");
-      const started = startAsyncOp(cfg.state_dir, {
-        kind: "exec",
+    const res = await kaggleSubmit(cfg.state_dir, {
+      command,
+      card,
+      name: target || "",
+      kaggleBin: cfg.kaggle_bin,
+    });
+    if (res.ok && typeof res.job_id === "string") {
+      recordOwnership(cfg.state_dir, `kaggle:${res.job_id}`, principal.user, {
         provider: "kaggle",
-        owner: principal.user,
-        cmd: cfg.kaggle_pool_bin,
-        args,
-        extraMeta: { card, target: target || null },
-        onDoneRecordResource: (parsed) =>
-          typeof parsed.job_id === "string" ? `kaggle:${parsed.job_id}` : null,
+        kernel_ref: typeof res.kernel_ref === "string" ? res.kernel_ref : undefined,
       });
-      return { ...started };
     }
-    const r = await runCmd(cfg.kaggle_pool_bin, args, { timeoutMs: 60_000 });
-    try {
-      const parsed = JSON.parse(r.stdout) as ActionResponse & {
-        job_id?: string;
-        kernel_ref?: string;
-      };
-      if (parsed.ok && parsed.job_id) {
-        recordOwnership(cfg.state_dir, `kaggle:${parsed.job_id}`, principal.user, {
-          provider: "kaggle",
-          kernel_ref: parsed.kernel_ref,
-        });
-      }
-      return parsed;
-    } catch {
-      return { ok: r.ok, stdout: r.stdout.slice(-1500), stderr: r.stderr.slice(-1500) };
-    }
+    return res;
   }
 
   return { ok: false, status: 400, error: `Unsupported provider '${provider}'` };
@@ -1060,28 +975,16 @@ export async function getComputeStatus(
   { op_id, provider, target }: StatusInput,
   principal: Principal
 ): Promise<ActionResponse> {
-  if (op_id) {
-    return getAsyncOpStatus(cfg.state_dir, op_id, principal);
-  }
+  if (op_id) return getAsyncOpStatus(cfg.state_dir, op_id, principal);
   if (provider === "colab" && target) {
     const own = checkOwnership(cfg.state_dir, `colab:${target}`, principal);
     if (!own.allowed) return { ok: false, status: own.status, error: own.error };
-    const r = await runCmd(cfg.colab_pool_bin, ["status", target, "--json"], { timeoutMs: 35_000 });
-    try {
-      return JSON.parse(r.stdout) as ActionResponse;
-    } catch {
-      return { ok: r.ok, stdout: r.stdout, stderr: r.stderr };
-    }
+    return await colabStatus(cfg.state_dir, target, { colabBin: cfg.colab_bin });
   }
   if (provider === "kaggle" && target) {
     const own = checkOwnership(cfg.state_dir, `kaggle:${target}`, principal);
     if (!own.allowed) return { ok: false, status: own.status, error: own.error };
-    const r = await runCmd(cfg.kaggle_pool_bin, ["status", target, "--json"], { timeoutMs: 25_000 });
-    try {
-      return JSON.parse(r.stdout) as ActionResponse;
-    } catch {
-      return { ok: r.ok, stdout: r.stdout, stderr: r.stderr };
-    }
+    return await kaggleStatus(cfg.state_dir, target, { kaggleBin: cfg.kaggle_bin });
   }
   return { ok: false, status: 400, error: "Provide op_id, or provider ('colab'|'kaggle') + target" };
 }
@@ -1094,10 +997,11 @@ export async function getComputeLogs(
   if (provider === "kaggle" && target) {
     const own = checkOwnership(cfg.state_dir, `kaggle:${target}`, principal);
     if (!own.allowed) return { ok: false, status: own.status, error: own.error };
-    const res = await runCmd(cfg.kaggle_pool_bin, ["logs", target, "--tail", String(tail)], {
-      timeoutMs: 35_000,
-    });
-    return { ...res };
+    const r = await kaggleLogs(cfg.state_dir, target, { tail, kaggleBin: cfg.kaggle_bin });
+    return {
+      ...r,
+      ...(typeof r.stdout === "string" ? { stdout: redactSecrets(r.stdout) } : {}),
+    };
   }
   return { ok: false, status: 400, error: "logs currently supports provider='kaggle' with target=<job_id>" };
 }
@@ -1111,8 +1015,8 @@ export async function pullComputeOutput(
     const own = checkOwnership(cfg.state_dir, `kaggle:${target}`, principal);
     if (!own.allowed) return { ok: false, status: own.status, error: own.error };
     const dest = path.join(cfg.state_dir, "outputs", target.replace(/[^a-z0-9_-]/gi, "_"));
-    const r = await runCmd(cfg.kaggle_pool_bin, ["pull", target, "-o", dest], { timeoutMs: 60_000 });
-    if (!r.ok) return { ...r };
+    const r = await kagglePull(cfg.state_dir, target, dest, { kaggleBin: cfg.kaggle_bin });
+    if (!r.ok) return { ...r, stdout: redactSecrets(r.stdout), stderr: redactSecrets(r.stderr) };
     const files = fs.existsSync(dest) ? fs.readdirSync(dest) : [];
     const resp: ActionResponse = { ok: true, output_dir: dest, files };
     if (file) {
@@ -1140,7 +1044,7 @@ export async function releaseCompute(
     if (!target) return { ok: false, status: 400, error: "target (Colab session name) is required" };
     const own = checkOwnership(cfg.state_dir, `colab:${target}`, principal);
     if (!own.allowed) return { ok: false, status: own.status, error: own.error };
-    const r = await runCmd(cfg.colab_pool_bin, ["stop", target], { timeoutMs: 30_000 });
+    const r = await colabStop(cfg.state_dir, target, { colabBin: cfg.colab_bin });
     if (r.ok) clearOwnership(cfg.state_dir, `colab:${target}`);
     return { ...r };
   }

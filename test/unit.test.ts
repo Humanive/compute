@@ -6,6 +6,13 @@ import path from "node:path";
 import test from "node:test";
 import { authenticateBearer, createKey, isProviderAllowed, listKeys, revokeKey } from "../src/auth.js";
 import {
+  colabTokenPath,
+  completeColabOAuth,
+  parseColabCard,
+  startColabOAuth,
+} from "../src/backends/colab.js";
+import { parseKaggleAccel } from "../src/backends/kaggle.js";
+import {
   addSshProvider,
   checkOwnership,
   completeColabLogin,
@@ -287,10 +294,6 @@ test("matchResources preserves interactive vs batch semantics, count, VRAM, and 
 
 test("provider login endpoints enforce admin role, start Colab PKCE, and save Kaggle credentials without echoing secrets", async () => {
   const dir = mkTmpDir();
-  const prevColab = process.env.COLAB_POOL_HOME;
-  const prevKaggle = process.env.KAGGLE_POOL_HOME;
-  process.env.COLAB_POOL_HOME = path.join(dir, "colab-pool");
-  process.env.KAGGLE_POOL_HOME = path.join(dir, "kaggle-pool");
   const server = createComputeServer({ stateDir: dir });
 
   try {
@@ -374,10 +377,53 @@ test("provider login endpoints enforce admin role, start Colab PKCE, and save Ka
     assert.equal(acctsRes.status, 200);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (prevColab === undefined) delete process.env.COLAB_POOL_HOME;
-    else process.env.COLAB_POOL_HOME = prevColab;
-    if (prevKaggle === undefined) delete process.env.KAGGLE_POOL_HOME;
-    else process.env.KAGGLE_POOL_HOME = prevKaggle;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("native Colab PKCE complete persists token.json (0600) and card/accel parsers work", async () => {
+  const dir = mkTmpDir();
+  try {
+    assert.equal(parseColabCard("A100-HM").canonical, "A100-80G");
+    assert.equal(parseColabCard("A100-HM").highMem, true);
+    assert.equal(parseKaggleAccel("t4x2").cliValue, "NvidiaTeslaT4");
+    assert.equal(parseKaggleAccel("cpu").enableGpu, false);
+
+    const fakeClient = {
+      client_id: "test-id.apps.googleusercontent.com",
+      client_secret: "test-secret",
+      auth_uri: "https://accounts.google.com/o/oauth2/auth",
+      token_uri: "https://oauth2.googleapis.com/token",
+      redirect_uri: "https://sdk.cloud.google.com/applicationdefaultauthcode.html",
+      scopes: ["openid"],
+    };
+    const started = await startColabOAuth(dir, "ultra2", { clientOverride: fakeClient });
+    assert.equal(started.ok, true);
+    const state = String(started.state);
+
+    const done = await completeColabOAuth(dir, "ultra2", state, "4/fake-code", {
+      clientOverride: fakeClient,
+      skipStatusCheck: true,
+      exchangeFn: async () => ({
+        access_token: "ya29.fake-access",
+        refresh_token: "1//fake-refresh",
+        expires_in: 3600,
+      }),
+    });
+    assert.equal(done.ok, true);
+    assert.equal(done.token_saved, true);
+
+    const tpath = colabTokenPath(dir, "ultra2");
+    assert.equal(fs.existsSync(tpath), true);
+    assert.equal(fs.statSync(tpath).mode & 0o777, 0o600);
+
+    // Single-use state rejected on replay
+    const replay = await completeColabOAuth(dir, "ultra2", state, "4/fake-code", {
+      clientOverride: fakeClient,
+      skipStatusCheck: true,
+    });
+    assert.equal(replay.ok, false);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

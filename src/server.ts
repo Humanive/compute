@@ -12,6 +12,7 @@ import {
   getComputeLogs,
   getComputeStatus,
   getStateDir,
+  importPoolAccount,
   listActiveCompute,
   listPoolAccounts,
   listSshHosts,
@@ -25,6 +26,7 @@ import {
 } from "./providers.js";
 import { discoverResources, matchResources } from "./resources.js";
 import type {
+  AccountImportInput,
   AcquireInput,
   ActionResponse,
   AddSshProviderInput,
@@ -314,6 +316,8 @@ async function dispatchAction(
       return await completeColabLogin(cfg, args as unknown as ColabLoginCompleteInput, principal);
     case "compute_provider_kaggle_login":
       return await loginKaggleAccount(cfg, args as unknown as KaggleLoginInput, principal);
+    case "compute_account_import":
+      return importPoolAccount(cfg, args as unknown as AccountImportInput, principal);
     default:
       return { ok: false, status: 404, error: `Unknown action '${action}'` };
   }
@@ -622,6 +626,13 @@ export function createComputeServer({
       ) {
         const body = await readJsonBody(req);
         const result = await dispatchAction(stateDir, "compute_provider_kaggle_login", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/accounts/import") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_account_import", body, principal);
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
         return;
       }
