@@ -552,6 +552,33 @@ export function listSshHosts(cfg: ComputeConfig, principal: Principal): ActionRe
 
 // --- Async Operations ---
 
+export function reconcileStaleAsyncOps(stateDir: string): number {
+  const dir = opsDir(stateDir);
+  let fixed = 0;
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    const opFile = path.join(dir, name);
+    try {
+      const parsed = JSON.parse(fs.readFileSync(opFile, "utf8")) as AsyncOpState;
+      if (parsed && parsed.status === "running") {
+        const next: AsyncOpState = {
+          ...parsed,
+          status: "failed",
+          finished_at: new Date().toISOString(),
+          result: { ok: false, error: "Interrupted by gateway restart" },
+        };
+        const tmp = `${opFile}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+        fs.renameSync(tmp, opFile);
+        fixed++;
+      }
+    } catch {
+      // skip unreadable op file
+    }
+  }
+  return fixed;
+}
+
 function startAsyncTask(
   stateDir: string,
   {

@@ -23,6 +23,7 @@ import {
   loadComputeConfig,
   loginKaggleAccount,
   pullComputeOutput,
+  reconcileStaleAsyncOps,
   redactSecrets,
   releaseCompute,
   removeSshProvider,
@@ -553,6 +554,7 @@ export function createComputeServer({
   stateDir: overrideStateDir = null,
 }: { stateDir?: string | null } = {}): http.Server {
   const stateDir = getStateDir(overrideStateDir);
+  reconcileStaleAsyncOps(stateDir);
 
   const server = http.createServer(async (req, res) => {
     const startedAt = Date.now();
