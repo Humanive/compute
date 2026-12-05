@@ -1,93 +1,127 @@
-# `compute` — Personal Compute Gateway
+# `compute`
 
-Minimal, standalone Compute Gateway for personal research and coding agents. Provides one simple central entry point (CLI + HTTP REST + optional Streamable HTTP MCP) to discover, add, request, and use authorized compute across **SSH GPU servers**, **Google Colab** (via [`colab-pool`](../colab-pool)), and **Kaggle** (via [`kaggle-pool`](../kaggle-pool)).
+A minimal, standalone **Compute Gateway** for personal research and coding agents — unifying **SSH GPU servers**, **Google Colab** ([`colab-pool`](https://github.com/junjiezhou1122/colab-pool)), and **Kaggle** ([`kaggle-pool`](https://github.com/junjiezhou1122/kaggle-pool)) behind one CLI, HTTP API, and optional MCP endpoint.
 
-Written in strict TypeScript with **zero external runtime dependencies** (Node.js >= 20 built-ins only; `typescript` and `@types/node` are dev-only). Magpie is entirely optional.
+Strict TypeScript, **zero external runtime dependencies** (Node.js >= 20 built-ins only).
 
-## Build & Install
+---
+
+## Motivation
+
+Personal research compute is fragmented across heterogeneous sources: shared lab SSH machines, multiple Colab accounts with compute units, and Kaggle's batch GPU/TPU containers. Every source has its own login flow, status format, failure modes, and lifecycle. Meanwhile, coding agents need a safe, unified way to inspect available GPUs and run jobs without inheriting unrestricted shell access or coupling compute execution to an LLM proxy.
+
+`compute` provides one clean gateway between you (or your agents) and your authorized compute backends.
+
+---
+
+## Gaps Solved
+
+1. **Unified, honest resource discovery (`compute resources` / `compute match`)**
+   - Probes all authorized backends on demand and explicitly distinguishes availability:
+     - `observed_live` (SSH): inspects **every** GPU's model, used/free VRAM, utilization, and active compute processes (never treating `0%` utilization with VRAM held by another process as free).
+     - `on_demand_unconfirmed` (Colab): live account CU balances, eligible GPU tiers, and active sessions, without pretending cloud pool stock is pre-reserved.
+     - `batch_on_demand` (Kaggle): batch accelerators (`T4x2`, `TPUv5e8`, `CPU`) and tracked jobs, kept strictly separate from interactive compute.
+2. **Clean separation of machines, cloud accounts, and daily compute**
+   - `compute host` manages persistent SSH servers (`add`, `ls`, `rm`).
+   - `compute account` manages multi-account cloud pools (`ls`, headless PKCE OAuth `login colab`, isolated `login kaggle`).
+   - Top-level verbs (`resources`, `match`, `request`, `exec`, `ps`, `status`, `logs`, `pull`, `release`) handle daily work without caring which backend sits underneath.
+3. **Default-deny security & real execution isolation**
+   - Dedicated Bearer tokens (`cgw_...`) stored only as **SHA-256 hashes** (`0600`).
+   - Server-side principal identity and per-user ownership checks on Colab VMs, Kaggle jobs, and async operations (`403` on cross-user access).
+   - **No arbitrary shared SSH accounts**: SSH hosts default to `single_owner` or explicit per-user `user_map` isolation.
+   - Automatic secret redaction (`cgw_...`, `Bearer ...`, provider tokens) across stdout, stderr, and persisted op state.
+4. **Human + Agent parity without vendor lock-in**
+   - One server exposes REST (`/v1/*`) for the CLI and Streamable HTTP MCP (`POST /mcp`) for Claude Code, Codex, Cursor, or Magpie Library — with no hardcoded 60s plugin timeout and no external gateway required.
+
+---
+
+## Usage
+
+### 1. Build & Install
 
 ```bash
 git clone https://github.com/Humanive/compute.git
 cd compute
 npm install
-npm run typecheck
 npm run build
-
-# Optional: link `compute` onto your PATH
-npm link
+npm link   # optional: puts `compute` on PATH
 ```
 
-## Quick Start
+### 2. Start Gateway & Authenticate
 
 ```bash
-# 1. Create your admin key (stored hashed as SHA-256 in ~/.config/compute/keys.json)
-node ./dist/src/cli.js key create owner --role admin --providers '*'
+# Create an admin key (token printed once; only SHA-256 hash is saved)
+compute key create owner --role admin --providers '*'
 
-# 2. Start the gateway (defaults to 127.0.0.1:8787)
-node ./dist/src/cli.js serve --host 127.0.0.1 --port 8787
+# Start the gateway (bind loopback or Tailscale; place behind HTTPS for remote access)
+compute serve --host 127.0.0.1 --port 8787
 
-# 3. Point your CLI at the gateway (or export COMPUTE_URL / COMPUTE_KEY)
-node ./dist/src/cli.js login http://127.0.0.1:8787 cgw_<token>
+# Save client credentials locally (or export COMPUTE_URL / COMPUTE_KEY)
+compute login http://127.0.0.1:8787 cgw_<token>
 ```
 
-## Daily Usage
+### 3. Add Hosts & Accounts
 
 ```bash
-# 1. Manage SSH GPU servers (hosts)
-# See providers.example.json for an example config file.
+# SSH GPU server (hot-reloads providers.json; see providers.example.json)
 compute host add gpu-box my-gpu-server --owner owner --desc "Lab GPU server"
 compute host ls
 
-# 2. Manage Colab & Kaggle pool accounts (admin only)
-compute account ls
-compute account login colab ultra2
+# Colab & Kaggle pool accounts (admin only)
+compute account login colab ultra1
 compute account login kaggle main --file ~/.kaggle/kaggle.json
+compute account ls
+```
 
-# 3. Unified live resource inventory & matching
-compute resources          # human-readable table (all SSH GPUs, VRAM/procs, Colab CU/catalog, Kaggle batch)
-compute resources --json   # structured JSON for scripts/agents
+### 4. Discover, Match & Run Compute
+
+```bash
+# Unified live view across SSH, Colab, and Kaggle
+compute resources
+compute resources --json
+
+# Match by GPU / VRAM / count while preserving interactive vs batch semantics
 compute match --vram-gb 20 --mode interactive
 compute match --gpu T4 --count 2 --mode batch
 compute request --gpu 3090 --vram-gb 20 --dry-run
 
-# 4. Run compute (SSH / Colab / Kaggle)
+# SSH execution
 compute exec ssh:gpu-box "nvidia-smi --query-gpu=name --format=csv,noheader"
 
+# Colab interactive session lifecycle
 compute request T4 -s work1
 compute exec colab "nvidia-smi" -t work1
 compute release work1
 
+# Kaggle batch job lifecycle
 compute exec kaggle "nvidia-smi > /kaggle/working/gpu.txt" --card t4x2
 compute status kaggle <job_id>
 compute logs <job_id>
 compute pull <job_id> --file gpu.txt
 ```
 
-## Tests
+### 5. Optional Agent MCP Registration
 
 ```bash
-npm run typecheck   # strict tsc --noEmit
-npm test            # build + unit tests (node --test)
-COMPUTE_E2E_SSH_HOST=my-gpu-server \
-COMPUTE_E2E_COLAB_ACCOUNT=my-colab \
-COMPUTE_E2E_KAGGLE_ACCOUNT=my-kaggle \
-npm run test:e2e    # build + isolated live E2E (SSH + Colab + Kaggle + multi-client isolation)
-```
-
-## Optional MCP Registration (Claude Code, Codex, or Magpie Library)
-
-The gateway exposes Streamable HTTP MCP at `POST /mcp` using the same Bearer token and ACLs:
-
-```bash
-# Optional: register in Magpie's Library for agent discovery (zero plugin coupling)
+# Example: register in Magpie Library (or any Streamable HTTP MCP client)
 magpie library mcp add compute http://127.0.0.1:8787/mcp \
   header="Authorization=Bearer cgw_<token>" \
   call-timeout=300
 ```
 
-## Security & Isolation Boundaries
+---
 
-- **Default-deny auth**: Every endpoint except `/healthz` requires `Authorization: Bearer cgw_...`. Tokens are stored only as SHA-256 hashes (`0600`).
-- **Server-side identity & ownership**: Leases (Colab VMs), batch jobs (Kaggle containers), and async ops record `owner` from the authenticated token. Non-owners receive `403`.
-- **No arbitrary shared SSH accounts**: SSH providers default to single-owner (`owner`) or explicit per-user `user_map` (separate SSH login aliases/workdirs). Non-owner keys are rejected with `403`.
-- **Secret redaction**: Gateway tokens (`cgw_...`), `Bearer ...`, `sk-magpie-...`, Google/GitHub/Kaggle tokens are redacted from outputs and persisted async op results.
+## Verification
+
+```bash
+npm run typecheck   # strict tsc --noEmit
+npm test            # build + unit tests
+COMPUTE_E2E_SSH_HOST=my-gpu-server \
+COMPUTE_E2E_COLAB_ACCOUNT=my-colab \
+COMPUTE_E2E_KAGGLE_ACCOUNT=my-kaggle \
+npm run test:e2e    # isolated live E2E (SSH + Colab + Kaggle + multi-client isolation)
+```
+
+## Scope
+
+Built as personal research infrastructure — intentionally omits cluster scheduling, billing, and multi-tenant SaaS complexity.
