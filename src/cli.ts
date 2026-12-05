@@ -40,13 +40,18 @@ Accounts (Colab & Kaggle pools):
   compute account import <colab|kaggle> <name> [--file <path>]
 
 Gateway & Auth:
+  compute login [--url <url>] [--key <token>]   (interactive if omitted; verifies connection)
+  compute config                                (show current gateway URL and login status)
+  compute logout                                (remove saved local client credentials)
   compute providers
-  compute login <url> <token>
   compute whoami
   compute serve [--host 127.0.0.1] [--port 8787] [--state-dir <dir>]
   compute key create <user> [--role admin|user] [--providers *|colab,kaggle,ssh:gpu-box] [--label "..."]
   compute key list
   compute key revoke <key_id>
+
+Global Client Flags (override saved login for any command):
+  --url <gateway_url>   --key <cgw_token>
 `);
 }
 
@@ -103,7 +108,7 @@ function clientConfigPath(): string {
   return process.env.COMPUTE_CLIENT_CONFIG || path.join(os.homedir(), ".config", "compute", "client.json");
 }
 
-function loadClientConfig(): { url: string; key: string } {
+function loadClientConfig(flags: Record<string, FlagValue> = {}): { url: string; key: string; source: string } {
   let saved: { url?: string; key?: string } = {};
   const p = clientConfigPath();
   if (fs.existsSync(p)) {
@@ -112,19 +117,25 @@ function loadClientConfig(): { url: string; key: string } {
       if (parsed && typeof parsed === "object") saved = parsed as { url?: string; key?: string };
     } catch {}
   }
-  const url = (process.env.COMPUTE_URL || saved.url || "").replace(/\/+$/, "");
-  const key = process.env.COMPUTE_KEY || saved.key || "";
-  return { url, key };
+  const flagUrl = strFlag(flags, "url");
+  const flagKey = strFlag(flags, "key");
+  const url = (flagUrl || process.env.COMPUTE_URL || saved.url || "").replace(/\/+$/, "");
+  const key = flagKey || process.env.COMPUTE_KEY || saved.key || "";
+  const source = flagUrl || flagKey ? "flags" : process.env.COMPUTE_URL || process.env.COMPUTE_KEY ? "env" : p;
+  return { url, key, source };
 }
 
 async function apiRequest<T = ActionResponse>(
   method: string,
   route: string,
-  body: Record<string, unknown> | null = null
+  body: Record<string, unknown> | null = null,
+  overrides: { url?: string; key?: string; flags?: Record<string, FlagValue> } = {}
 ): Promise<T> {
-  const { url, key } = loadClientConfig();
-  if (!url) throw new Error("COMPUTE_URL is not set (run `compute login <url> <token>` or export COMPUTE_URL)");
-  if (!key) throw new Error("COMPUTE_KEY is not set (run `compute login <url> <token>` or export COMPUTE_KEY)");
+  const loaded = loadClientConfig(overrides.flags || {});
+  const url = (overrides.url || loaded.url || "").replace(/\/+$/, "");
+  const key = overrides.key || loaded.key || "";
+  if (!url) throw new Error("Gateway URL is not set (run `compute login`, pass --url, or export COMPUTE_URL)");
+  if (!key) throw new Error("Gateway token is not set (run `compute login`, pass --key, or export COMPUTE_KEY)");
 
   const res = await fetch(`${url}${route}`, {
     method,
@@ -277,12 +288,13 @@ async function runAccountLogin(
         account,
         state: stateArg,
         code: codeArg,
-      });
+      }, { flags });
     }
     const started = await apiRequest<{ ok: boolean; auth_url?: string; state?: string }>(
       "POST",
       "/v1/accounts/colab/login/start",
-      { account }
+      { account },
+      { flags }
     );
     if (!started.ok || !started.auth_url || !started.state) return started;
     console.error(`\nVisit this URL in any browser to authorize Colab account '${account}':\n`);
@@ -299,7 +311,7 @@ async function runAccountLogin(
       account,
       state: started.state,
       code,
-    });
+    }, { flags });
   }
   if (kind === "kaggle") {
     if (!account) {
@@ -320,7 +332,7 @@ async function runAccountLogin(
         rl.close();
       }
     }
-    return await apiRequest("POST", "/v1/accounts/kaggle/login", body);
+    return await apiRequest("POST", "/v1/accounts/kaggle/login", body, { flags });
   }
   throw new Error("Usage: compute account login <colab|kaggle> <name> ...");
 }
@@ -395,29 +407,96 @@ async function main(): Promise<void> {
     throw new Error("Usage: compute key <create|list|revoke> ...");
   }
 
-  // --- Client Login ---
+  // --- Client Login / Config / Logout ---
   if (cmd === "login") {
-    const [url, token] = pos;
-    if (!url || !token) throw new Error("Usage: compute login <url> <token>");
+    let url = strFlag(flags, "url") || pos[0] || "";
+    let token = strFlag(flags, "key") || strFlag(flags, "token") || pos[1] || "";
+
+    if (!url || !token) {
+      const current = loadClientConfig();
+      const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+      try {
+        if (!url) {
+          const hint = current.url ? ` [${current.url}]` : " [e.g. https://compute.junjie.qzz.io]";
+          const ans = (await rl.question(`Gateway URL${hint}: `)).trim();
+          url = ans || current.url || "";
+        }
+        if (!token) {
+          token = (await rl.question("Gateway Token (cgw_...): ")).trim();
+        }
+      } finally {
+        rl.close();
+      }
+    }
+
+    url = url.replace(/\/+$/, "");
+    if (!url || !token) throw new Error("Both Gateway URL and Token are required");
+
+    // Verify connection & credentials before saving (unless --no-verify)
+    let verified: { principal?: { user?: string; role?: string; allowed_providers?: string[] } } | null = null;
+    if (!flags["no-verify"]) {
+      verified = await apiRequest("GET", "/v1/me", null, { url, key: token });
+    }
+
     const p = clientConfigPath();
     fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(p, JSON.stringify({ url: url.replace(/\/+$/, ""), key: token }, null, 2), { mode: 0o600 });
-    console.log(JSON.stringify({ ok: true, saved_to: p, url: url.replace(/\/+$/, "") }, null, 2));
+    fs.writeFileSync(p, JSON.stringify({ url, key: token }, null, 2), { mode: 0o600 });
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          url,
+          saved_to: p,
+          ...(verified?.principal ? { principal: verified.principal } : {}),
+        },
+        null,
+        2
+      )
+    );
     return;
   }
+
+  if (cmd === "config") {
+    const cfg = loadClientConfig(flags);
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          url: cfg.url || null,
+          has_key: Boolean(cfg.key),
+          source: cfg.source,
+          config_path: clientConfigPath(),
+        },
+        null,
+        2
+      )
+    );
+    return;
+  }
+
+  if (cmd === "logout") {
+    const p = clientConfigPath();
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+    console.log(JSON.stringify({ ok: true, removed: p }, null, 2));
+    return;
+  }
+
+  // Pass --url / --key overrides into all remote requests
+  const req = <T = ActionResponse>(method: string, route: string, body: Record<string, unknown> | null = null) =>
+    apiRequest<T>(method, route, body, { flags });
 
   // --- Remote Client Commands ---
   let out: unknown;
   switch (cmd) {
     case "whoami":
-      out = await apiRequest("GET", "/v1/me");
+      out = await req("GET", "/v1/me");
       break;
     case "providers":
-      out = await apiRequest("GET", flags.refresh ? "/v1/providers?refresh=1" : "/v1/providers");
+      out = await req("GET", flags.refresh ? "/v1/providers?refresh=1" : "/v1/providers");
       break;
     case "resources":
     case "res": {
-      const data = await apiRequest<ResourceInventory>(
+      const data = await req<ResourceInventory>(
         "GET",
         flags.refresh ? "/v1/resources?refresh=1" : "/v1/resources"
       );
@@ -432,12 +511,12 @@ async function main(): Promise<void> {
         ...(strFlag(flags, "mode") ? { mode: strFlag(flags, "mode") } : {}),
         ...(flags["include-partial"] ? { include_partially_occupied: true } : {}),
       };
-      out = await apiRequest("POST", "/v1/match", body);
+      out = await req("POST", "/v1/match", body);
       break;
     }
     case "ps":
     case "list":
-      out = await apiRequest("GET", "/v1/compute");
+      out = await req("GET", "/v1/compute");
       break;
     case "request":
     case "grab": {
@@ -467,7 +546,7 @@ async function main(): Promise<void> {
       if (flags.probe) body.probe = true;
       if (flags.sync) body.async_mode = false;
       if (flags.async) body.async_mode = true;
-      out = await apiRequest("POST", "/v1/acquire", body);
+      out = await req("POST", "/v1/acquire", body);
       break;
     }
     case "exec": {
@@ -481,7 +560,7 @@ async function main(): Promise<void> {
       if (flags.async) body.async_mode = true;
       if (flags.wait) body.wait = true;
       if (strFlag(flags, "timeout")) body.timeout_sec = Number(strFlag(flags, "timeout"));
-      out = await apiRequest("POST", "/v1/exec", body);
+      out = await req("POST", "/v1/exec", body);
       break;
     }
     case "status": {
@@ -494,7 +573,7 @@ async function main(): Promise<void> {
       } else {
         throw new Error("Usage: compute status <op_id | provider target>");
       }
-      out = await apiRequest("GET", `/v1/status?${qs.toString()}`);
+      out = await req("GET", `/v1/status?${qs.toString()}`);
       break;
     }
     case "logs": {
@@ -504,7 +583,7 @@ async function main(): Promise<void> {
         target: pos[0],
         tail: String(strFlag(flags, "tail") || 50),
       });
-      out = await apiRequest("GET", `/v1/logs?${qs.toString()}`);
+      out = await req("GET", `/v1/logs?${qs.toString()}`);
       break;
     }
     case "pull": {
@@ -515,13 +594,13 @@ async function main(): Promise<void> {
         target: pos[0],
         ...(fileFlag ? { file: fileFlag } : {}),
       };
-      out = await apiRequest("POST", "/v1/pull", body);
+      out = await req("POST", "/v1/pull", body);
       break;
     }
     case "release":
     case "stop": {
       if (!pos[0]) throw new Error("Usage: compute release <session> [--provider colab]");
-      out = await apiRequest("POST", "/v1/release", {
+      out = await req("POST", "/v1/release", {
         provider: strFlag(flags, "provider") || "colab",
         target: pos[0],
       });
@@ -531,7 +610,7 @@ async function main(): Promise<void> {
     case "hosts": {
       const sub = pos[0] || "ls";
       if (sub === "ls" || sub === "list") {
-        const data = await apiRequest<{ hosts?: Array<{ id: string; host: string; isolation?: string; owner?: string; description?: string }> }>("GET", "/v1/hosts");
+        const data = await req<{ hosts?: Array<{ id: string; host: string; isolation?: string; owner?: string; description?: string }> }>("GET", "/v1/hosts");
         out = flags.json ? data : formatHostsTable(data);
         break;
       }
@@ -549,13 +628,13 @@ async function main(): Promise<void> {
             ? { workspace_root: strFlag(flags, "workspace-root") }
             : {}),
         };
-        out = await apiRequest("POST", "/v1/hosts", body);
+        out = await req("POST", "/v1/hosts", body);
         break;
       }
       if (sub === "rm" || sub === "remove") {
         const id = pos[1];
         if (!id) throw new Error("Usage: compute host rm <id>");
-        out = await apiRequest("DELETE", `/v1/hosts/${encodeURIComponent(id)}`);
+        out = await req("DELETE", `/v1/hosts/${encodeURIComponent(id)}`);
         break;
       }
       throw new Error("Usage: compute host <ls|add|rm> ...");
@@ -564,7 +643,7 @@ async function main(): Promise<void> {
     case "accounts": {
       const sub = pos[0] || "ls";
       if (sub === "ls" || sub === "list") {
-        const data = await apiRequest<{
+        const data = await req<{
           colab?: Array<{ name?: string; balance_cu?: number; balance?: number; active?: number; eligible_gpus?: string[]; error?: string | null }>;
           kaggle?: Array<{ name?: string; username?: string; ok?: boolean; error?: string | null }>;
         }>("GET", flags.refresh ? "/v1/accounts?refresh=1" : "/v1/accounts");
@@ -581,7 +660,7 @@ async function main(): Promise<void> {
         if ((kind !== "colab" && kind !== "kaggle") || !account) {
           throw new Error("Usage: compute account import <colab|kaggle> <name> [--file <path>]");
         }
-        out = await apiRequest("POST", "/v1/accounts/import", {
+        out = await req("POST", "/v1/accounts/import", {
           kind,
           account,
           ...(strFlag(flags, "file") ? { source_path: strFlag(flags, "file") } : {}),
@@ -607,13 +686,13 @@ async function main(): Promise<void> {
             ? { workspace_root: strFlag(flags, "workspace-root") }
             : {}),
         };
-        out = await apiRequest("POST", "/v1/hosts", body);
+        out = await req("POST", "/v1/hosts", body);
         break;
       }
       if (sub === "rm" || sub === "remove") {
         const id = pos[1];
         if (!id) throw new Error("Usage: compute host rm <id>");
-        out = await apiRequest("DELETE", `/v1/hosts/${encodeURIComponent(id)}`);
+        out = await req("DELETE", `/v1/hosts/${encodeURIComponent(id)}`);
         break;
       }
       if (sub === "login") {
