@@ -51,6 +51,7 @@ const CONF: Array<[string, SketchConf]> = [
   [".drawer .term", { kind: "none" }],
   [".term", solid("#fff")],
   [".login-form", solid("#fff")],
+  [".modal", solid("#fff")],
   [".drawer", solid("#fff")],
   [".block", solid("#fff")],
 ];
