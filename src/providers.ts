@@ -1197,9 +1197,42 @@ export async function uploadCompute(
   return { ok: false, status: 400, error: `Upload currently supports 'ssh:<id>' and 'colab' (got '${provider}')` };
 }
 
+const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
+const MAX_FEEDBACK_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_FEEDBACK_IMAGES = 4;
+
+async function uploadFeedbackImageToGithub(
+  repo: string,
+  ghToken: string,
+  safeName: string,
+  contentBase64: string,
+  branch = "feedback-assets"
+): Promise<string | null> {
+  const stamp = new Date().toISOString().slice(0, 10);
+  const rand = crypto.randomBytes(4).toString("hex");
+  const repoPath = `assets/${stamp}-${rand}-${safeName}`;
+  const res = await fetch(`https://api.github.com/repos/${repo}/contents/${repoPath}`, {
+    method: "PUT",
+    headers: {
+      Authorization: `Bearer ${ghToken}`,
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "compute-gateway",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      message: `Add feedback image ${safeName}`,
+      content: contentBase64,
+      branch,
+    }),
+  });
+  if (!res.ok) return null;
+  return `https://github.com/${repo}/blob/${branch}/${repoPath}?raw=true`;
+}
+
 export async function submitFeedback(
   cfg: ComputeConfig,
-  { title, body = "", category = "feedback", context = "" }: FeedbackInput,
+  { title, body = "", category = "feedback", context = "", attachments = [] }: FeedbackInput,
   principal: Principal
 ): Promise<ActionResponse> {
   const cleanTitle = redactSecrets(String(title || "").trim()).slice(0, 180);
@@ -1212,6 +1245,50 @@ export async function submitFeedback(
   const cleanBody = redactSecrets(String(body || "").trim()).slice(0, 8000);
   const cleanContext = redactSecrets(String(context || "").trim()).slice(0, 4000);
 
+  // Validate optional image attachments
+  const validAttachments: Array<{ safeName: string; buf: Buffer; b64: string }> = [];
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    if (attachments.length > MAX_FEEDBACK_IMAGES) {
+      return { ok: false, status: 400, error: `At most ${MAX_FEEDBACK_IMAGES} images allowed per feedback` };
+    }
+    for (const att of attachments) {
+      const base = path.basename(String(att?.filename || "")).replace(/[^a-z0-9._-]/gi, "_");
+      const ext = path.extname(base).toLowerCase();
+      if (!ALLOWED_IMAGE_EXTS.has(ext)) {
+        return {
+          ok: false,
+          status: 400,
+          error: `Unsupported image type '${ext || base}'. Allowed: png, jpg, jpeg, gif, webp`,
+        };
+      }
+      const b64 = String(att?.content_base64 || "").replace(/\s+/g, "");
+      const buf = Buffer.from(b64, "base64");
+      if (buf.length === 0 || buf.length > MAX_FEEDBACK_IMAGE_BYTES) {
+        return { ok: false, status: 400, error: `Image '${base}' must be between 1 B and 5 MB` };
+      }
+      validAttachments.push({ safeName: base, buf, b64: buf.toString("base64") });
+    }
+  }
+
+  const ghToken = process.env.COMPUTE_FEEDBACK_GITHUB_TOKEN || "";
+  const repo = process.env.COMPUTE_FEEDBACK_REPO || "Humanive/compute";
+  const assetsBranch = process.env.COMPUTE_FEEDBACK_ASSETS_BRANCH || "feedback-assets";
+
+  // Save copies locally in stateDir/feedback-attachments (0600)
+  const uploadedUrls: Array<{ name: string; url: string }> = [];
+  if (validAttachments.length > 0) {
+    const attDir = path.join(cfg.state_dir, "feedback-attachments");
+    fs.mkdirSync(attDir, { recursive: true, mode: 0o700 });
+    for (const att of validAttachments) {
+      const localName = `${Date.now()}-${crypto.randomBytes(3).toString("hex")}-${att.safeName}`;
+      fs.writeFileSync(path.join(attDir, localName), att.buf, { mode: 0o600 });
+      if (ghToken) {
+        const url = await uploadFeedbackImageToGithub(repo, ghToken, att.safeName, att.b64, assetsBranch);
+        if (url) uploadedUrls.push({ name: att.safeName, url });
+      }
+    }
+  }
+
   const issueTitle = `[${cleanCategory}] ${cleanTitle}`;
   const sections = [
     cleanBody || cleanTitle,
@@ -1221,6 +1298,12 @@ export async function submitFeedback(
     `- **Category**: \`${cleanCategory}\``,
     `- **Timestamp**: ${new Date().toISOString()}`,
   ];
+  if (uploadedUrls.length > 0) {
+    sections.push("", "### Attachments");
+    for (const u of uploadedUrls) {
+      sections.push(`![${u.name}](${u.url})`);
+    }
+  }
   if (cleanContext) {
     sections.push("", "### Context", "```text", cleanContext, "```");
   }
@@ -1236,17 +1319,17 @@ export async function submitFeedback(
       category: cleanCategory,
       title: cleanTitle,
       body: cleanBody,
+      attachments: validAttachments.map((a) => a.safeName),
     }) + "\n",
     { mode: 0o600 }
   );
 
-  const ghToken = process.env.COMPUTE_FEEDBACK_GITHUB_TOKEN || "";
-  const repo = process.env.COMPUTE_FEEDBACK_REPO || "Humanive/compute";
   if (!ghToken) {
     return {
       ok: true,
       saved_locally: true,
       github_created: false,
+      attachments_saved: validAttachments.length,
       repo,
       note: "Saved locally to feedback.jsonl. Set COMPUTE_FEEDBACK_GITHUB_TOKEN on the gateway to auto-create GitHub issues.",
     };
@@ -1270,7 +1353,6 @@ export async function submitFeedback(
     });
     const text = await res.text();
     if (!res.ok) {
-      // Retry without labels in case label doesn't exist yet on repo
       if (res.status === 422) {
         const res2 = await fetch(`https://api.github.com/repos/${repo}/issues`, {
           method: "POST",
@@ -1293,6 +1375,7 @@ export async function submitFeedback(
             repo,
             issue_number: j2.number,
             issue_url: j2.html_url,
+            images_uploaded: uploadedUrls.length,
           };
         }
       }
@@ -1311,6 +1394,7 @@ export async function submitFeedback(
       repo,
       issue_number: j.number,
       issue_url: j.html_url,
+      images_uploaded: uploadedUrls.length,
     };
   } catch (err) {
     return {

@@ -616,7 +616,7 @@ export function createComputeServer({
       }
 
       if (req.method === "POST" && pathname === "/v1/feedback") {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, MAX_UPLOAD_BODY_BYTES);
         const result = await dispatchAction(stateDir, "compute_feedback", body, principal);
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
         return;

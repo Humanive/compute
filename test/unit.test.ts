@@ -485,6 +485,30 @@ test("submitFeedback redacts secrets and records sanitized feedback locally when
     assert.equal(logContent.includes("cgw_0123"), false);
     assert.equal(logContent.includes("supersecret987654321"), false);
     assert.equal(logContent.includes("[REDACTED]"), true);
+
+    // Reject unsupported attachment extension
+    const badAtt = await submitFeedback(
+      cfg,
+      {
+        title: "Bad file",
+        attachments: [{ filename: "evil.exe", content_base64: Buffer.from("abc").toString("base64") }],
+      },
+      alice
+    );
+    assert.equal(badAtt.ok, false);
+    assert.equal(badAtt.status, 400);
+
+    // Accept valid png attachment locally
+    const okAtt = await submitFeedback(
+      cfg,
+      {
+        title: "With screenshot",
+        attachments: [{ filename: "shot.png", content_base64: Buffer.from("fake-png-bytes").toString("base64") }],
+      },
+      alice
+    );
+    assert.equal(okAtt.ok, true);
+    assert.equal(okAtt.attachments_saved, 1);
   } finally {
     if (prevTok !== undefined) process.env.COMPUTE_FEEDBACK_GITHUB_TOKEN = prevTok;
     fs.rmSync(dir, { recursive: true, force: true });

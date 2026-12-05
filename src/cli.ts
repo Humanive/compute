@@ -31,7 +31,7 @@ Daily Compute:
   compute logs <job_id> [--tail N]
   compute pull <job_id> [--file name]
   compute release <session> [--provider colab]
-  compute feedback <title...> [--body "..."] [--type bug|feature|gap|feedback] [--context "..."]
+  compute feedback <title...> [--body "..."] [--type bug|feature|gap|feedback] [--image <path>[,path2]] [--context "..."]
 
 Hosts (SSH GPU servers):
   compute host ls [--json]
@@ -788,13 +788,29 @@ async function main(): Promise<void> {
     case "feedback": {
       const title = pos.join(" ").trim();
       if (!title) {
-        throw new Error('Usage: compute feedback "<title>" [--body "..."] [--type bug|feature|gap|feedback]');
+        throw new Error(
+          'Usage: compute feedback "<title>" [--body "..."] [--type bug|feature|gap|feedback] [--image ./err.png]'
+        );
+      }
+      const imageArg = strFlag(flags, "image");
+      const attachments: Array<{ filename: string; content_base64: string }> = [];
+      if (imageArg) {
+        for (const rawPath of imageArg.split(",").map((s) => s.trim()).filter(Boolean)) {
+          const abs = path.resolve(expandHome(rawPath));
+          if (!fs.existsSync(abs)) throw new Error(`Image file not found: ${abs}`);
+          const buf = fs.readFileSync(abs);
+          if (buf.length > 5 * 1024 * 1024) {
+            throw new Error(`Image '${path.basename(abs)}' exceeds 5 MB limit`);
+          }
+          attachments.push({ filename: path.basename(abs), content_base64: buf.toString("base64") });
+        }
       }
       const body: Record<string, unknown> = {
         title,
         ...(strFlag(flags, "body") ? { body: strFlag(flags, "body") } : {}),
         ...(strFlag(flags, "type") ? { category: strFlag(flags, "type") } : {}),
         ...(strFlag(flags, "context") ? { context: strFlag(flags, "context") } : {}),
+        ...(attachments.length > 0 ? { attachments } : {}),
       };
       out = await req("POST", "/v1/feedback", body);
       break;
