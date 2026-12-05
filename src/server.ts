@@ -150,10 +150,30 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       type: "object",
       properties: {
         provider: { type: "string", description: "'colab' (default), 'ssh:<id>', or 'kaggle'" },
-        card: { type: "string", description: "Accelerator for Colab (e.g. T4, L4, A100, H100)" },
+        card: { type: "string", description: "Accelerator for Colab (e.g. T4, L4, A100, H100; comma-separated fallback list allowed)" },
         session: { type: "string", description: "Optional session name" },
         probe: { type: "boolean", description: "Probe and auto-release immediately" },
         async_mode: { type: "boolean", description: "Run acquire in background and return op_id" },
+        fast_fallback: {
+          type: "boolean",
+          description: "Fail fast on HTTP 503/timeouts (0 internal retries, shorter request timeout) to rotate accounts/routes and fallback cards faster",
+        },
+        fallback_cards: {
+          type: "string",
+          description: "Optional comma-separated fallback Colab cards (e.g. 'L4,T4') tried in order if the primary card fails",
+        },
+        retries: {
+          type: "number",
+          description: "Optional per-route Colab assign retry count (0-5; defaults to 2, or 0 with fast_fallback)",
+        },
+        retry_backoff_sec: {
+          type: "number",
+          description: "Optional retry backoff base seconds for Colab assign (0-30; defaults to 5, or 1 with fast_fallback)",
+        },
+        request_timeout_sec: {
+          type: "number",
+          description: "Optional per-request HTTP timeout in seconds for Colab assign (5-120; defaults to 45, or 20 with fast_fallback)",
+        },
       },
       additionalProperties: false,
     },
@@ -321,6 +341,11 @@ async function handleAcquireOrMatch(
         session: args.session,
         probe: Boolean(args.probe),
         async_mode: args.async_mode ?? null,
+        fast_fallback: args.fast_fallback,
+        fallback_cards: args.fallback_cards,
+        retries: args.retries,
+        retry_backoff_sec: args.retry_backoff_sec,
+        request_timeout_sec: args.request_timeout_sec,
       },
       principal
     );

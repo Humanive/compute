@@ -19,7 +19,14 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { gatewayCache } from "../cache.js";
-import type { ActionResponse, CmdResult, ColabAccountInfo, ColabRouteInfo } from "../types.js";
+import type {
+  ActionResponse,
+  AsyncOpProgress,
+  CmdResult,
+  ColabAccountInfo,
+  ColabAttemptRecord,
+  ColabRouteInfo,
+} from "../types.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -67,6 +74,113 @@ export function parseColabCard(raw: string): ColabCardSpec {
     throw new Error(`Unknown Colab card '${raw}'. Supported: H100, A100-80G, A100, G4, L4, T4-HM, T4, V6E1, V5E1, CPU`);
   }
   return spec;
+}
+
+export function resolveColabGrabCards(
+  card = "T4",
+  fallbackCards?: string[] | string
+): ColabCardSpec[] {
+  const rawList: string[] = [];
+  for (const part of String(card || "T4").split(",")) {
+    const trimmed = part.trim();
+    if (trimmed) rawList.push(trimmed);
+  }
+  if (Array.isArray(fallbackCards)) {
+    for (const part of fallbackCards) {
+      for (const sub of String(part || "").split(",")) {
+        const trimmed = sub.trim();
+        if (trimmed) rawList.push(trimmed);
+      }
+    }
+  } else if (typeof fallbackCards === "string" && fallbackCards.trim()) {
+    for (const part of fallbackCards.split(",")) {
+      const trimmed = part.trim();
+      if (trimmed) rawList.push(trimmed);
+    }
+  }
+  if (rawList.length === 0) rawList.push("T4");
+
+  const specs: ColabCardSpec[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawList) {
+    const spec = parseColabCard(raw);
+    if (!seen.has(spec.canonical)) {
+      seen.add(spec.canonical);
+      specs.push(spec);
+    }
+  }
+  return specs;
+}
+
+export interface ColabRetryPolicy {
+  fastFallback: boolean;
+  retries: number;
+  backoff: number;
+  timeout: number;
+}
+
+export function resolveColabRetryPolicy({
+  fastFallback = false,
+  retries,
+  backoff,
+  timeout,
+}: {
+  fastFallback?: boolean;
+  retries?: number;
+  backoff?: number;
+  timeout?: number;
+} = {}): ColabRetryPolicy {
+  const defaultRetries = fastFallback ? 0 : 2;
+  const defaultBackoff = fastFallback ? 1 : 5;
+  const defaultTimeout = fastFallback ? 20 : 45;
+
+  const clampInt = (v: number | undefined, fallback: number, min: number, max: number): number => {
+    if (v === undefined || v === null || !Number.isFinite(Number(v))) return fallback;
+    return Math.max(min, Math.min(max, Math.round(Number(v))));
+  };
+
+  return {
+    fastFallback: Boolean(fastFallback),
+    retries: clampInt(retries, defaultRetries, 0, 5),
+    backoff: clampInt(backoff, defaultBackoff, 0, 30),
+    timeout: clampInt(timeout, defaultTimeout, 5, 120),
+  };
+}
+
+export function extractHttpStatus(text: string): number | null {
+  if (!text) return null;
+  const combined =
+    /\b(?:HTTP(?:\/[0-9.]+)?\s+|Response:\s*|status(?:[_\s-]*code)?\s*[:=]\s*)([45]\d{2})\b|\b(400|401|403|404|408|409|412|429|500|502|503|504)\s+(?:Server Error|Client Error|Service Unavailable|Bad Gateway|Gateway Timeout|Too Many Requests|Precondition Failed|Bad Request|Unauthorized|Forbidden|Not Found)\b/gi;
+  let lastStatus: number | null = null;
+  let m: RegExpExecArray | null;
+  while ((m = combined.exec(text)) !== null) {
+    const code = Number(m[1] || m[2]);
+    if (code >= 400 && code <= 599) lastStatus = code;
+  }
+  if (lastStatus !== null) return lastStatus;
+  if (/precondition failed/i.test(text)) return 412;
+  return null;
+}
+
+function readLogDelta(logPath: string, offset: number): { delta: string; nextOffset: number } {
+  if (!fs.existsSync(logPath)) return { delta: "", nextOffset: offset };
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(logPath, "r");
+    const size = fs.fstatSync(fd).size;
+    const start = size < offset ? 0 : offset;
+    const len = Math.max(0, size - start);
+    if (len === 0) return { delta: "", nextOffset: size };
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, start);
+    return { delta: buf.toString("utf8"), nextOffset: size };
+  } catch {
+    return { delta: "", nextOffset: offset };
+  } finally {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
 }
 
 export function cardToColabFlags(card: ColabCardSpec): string[] {
@@ -198,6 +312,142 @@ async function execColab(
       stderr: cleanColabOutput(e.stderr || e.message || ""),
     };
   }
+}
+
+interface ObservedColabResult extends CmdResult {
+  httpStatus: number | null;
+  retriesObserved: number;
+}
+
+async function execColabObserved(
+  colabBin: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  {
+    timeoutMs = 45_000,
+    logPath = "",
+    pollIntervalMs = 500,
+    onObservation,
+  }: {
+    timeoutMs?: number;
+    logPath?: string;
+    pollIntervalMs?: number;
+    onObservation?: (obs: { httpStatus: number | null; retry: number; detail: string | null }) => void;
+  } = {}
+): Promise<ObservedColabResult> {
+  return new Promise((resolve) => {
+    let logOffset = logPath && fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    let lastHttpStatus: number | null = null;
+    let retryCount = 0;
+    let lastDetail: string | null = null;
+    let emittedHttp: number | null = null;
+    let emittedRetry = 0;
+
+    const inspectChunk = (chunkText: string, notify: boolean): void => {
+      if (!chunkText) return;
+      const status = extractHttpStatus(chunkText);
+      if (status !== null) lastHttpStatus = status;
+      const retryMatches = chunkText.match(/retrying in\s+\d+s/gi);
+      if (retryMatches) retryCount += retryMatches.length;
+
+      const cleaned = cleanColabOutput(chunkText);
+      if (cleaned) {
+        const errLine = cleaned
+          .split(/\r?\n/)
+          .reverse()
+          .find((l) => /HTTP\s+[45]\d{2}|Response:\s*[45]\d{2}|retrying in|failed|refused|timed out/i.test(l));
+        if (errLine) lastDetail = errLine.trim().slice(0, 240);
+      }
+
+      if (notify && onObservation && (lastHttpStatus !== emittedHttp || retryCount !== emittedRetry)) {
+        emittedHttp = lastHttpStatus;
+        emittedRetry = retryCount;
+        onObservation({ httpStatus: lastHttpStatus, retry: retryCount, detail: lastDetail });
+      }
+    };
+
+    const pollLog = (notify: boolean): void => {
+      if (!logPath) return;
+      const { delta, nextOffset } = readLogDelta(logPath, logOffset);
+      logOffset = nextOffset;
+      if (delta) inspectChunk(delta, notify);
+    };
+
+    const child = spawn(colabBin, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    const pollTimer =
+      logPath && onObservation
+        ? setInterval(() => pollLog(true), Math.max(100, pollIntervalMs))
+        : null;
+    if (pollTimer) pollTimer.unref();
+
+    const finish = (res: ObservedColabResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeoutTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      resolve(res);
+    };
+
+    const timeoutTimer = setTimeout(() => {
+      try { child.kill("SIGTERM"); } catch {}
+      const killTimer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+      }, 1000);
+      killTimer.unref();
+      pollLog(false);
+      const cleanOut = cleanColabOutput(stdout);
+      const cleanErr = cleanColabOutput(stderr);
+      finish({
+        ok: false,
+        code: 124,
+        stdout: cleanOut,
+        stderr: cleanErr || `Colab command timed out after ${Math.round(timeoutMs / 1000)}s`,
+        httpStatus: lastHttpStatus ?? extractHttpStatus(`${cleanErr}\n${cleanOut}`),
+        retriesObserved: retryCount,
+      });
+    }, timeoutMs);
+
+    child.stdout.on("data", (d: Buffer) => {
+      const s = d.toString("utf8");
+      if (stdout.length < 4 * 1024 * 1024) stdout += s;
+      inspectChunk(s, true);
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      const s = d.toString("utf8");
+      if (stderr.length < 4 * 1024 * 1024) stderr += s;
+      inspectChunk(s, true);
+    });
+    child.on("error", (err) => {
+      pollLog(false);
+      const msg = cleanColabOutput(err.message || "Failed to spawn colab");
+      finish({
+        ok: false,
+        code: 1,
+        stdout: cleanColabOutput(stdout),
+        stderr: msg,
+        httpStatus: lastHttpStatus ?? extractHttpStatus(msg),
+        retriesObserved: retryCount,
+      });
+    });
+    child.on("close", (code) => {
+      pollLog(false);
+      const cleanOut = cleanColabOutput(stdout);
+      const cleanErr = cleanColabOutput(stderr);
+      const finalStatus =
+        code === 0 ? 200 : (lastHttpStatus ?? extractHttpStatus(`${cleanErr}\n${cleanOut}`));
+      finish({
+        ok: code === 0,
+        code: typeof code === "number" ? code : 1,
+        stdout: cleanOut,
+        stderr: cleanErr,
+        httpStatus: finalStatus,
+        retriesObserved: retryCount,
+      });
+    });
+  });
 }
 
 // --- OAuth2 PKCE Headless Login ---
@@ -819,9 +1069,9 @@ async function tryRelayGrabAndAdopt(
   card: ColabCardSpec,
   sessionName: string,
   { retries = 2, backoff = 5, timeout = 45 } = {}
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; httpStatus?: number | null }> {
   const synced = await syncTokenToRelay(stateDir, account, host);
-  if (!synced) return { ok: false, error: `Failed to sync token to relay '${host}'` };
+  if (!synced) return { ok: false, error: `Failed to sync token to relay '${host}'`, httpStatus: null };
 
   const flagsStr = cardToColabFlags(card).map(shellQuote).join(" ");
   const remoteHome = `$HOME/.config/compute/accounts/colab/${shellQuote(account)}`;
@@ -840,14 +1090,14 @@ async function tryRelayGrabAndAdopt(
     );
     // Extract trailing JSON object (sessions.json) from stdout
     const idx = stdout.lastIndexOf("{");
-    if (idx < 0) return { ok: false, error: "Relay did not return sessions.json" };
+    if (idx < 0) return { ok: false, error: "Relay did not return sessions.json", httpStatus: null };
     const remoteJson = JSON.parse(stdout.slice(idx)) as Record<string, unknown>;
     const remoteSessions =
       remoteJson.sessions && typeof remoteJson.sessions === "object"
         ? (remoteJson.sessions as Record<string, unknown>)
         : remoteJson;
     const entry = remoteSessions[sessionName];
-    if (!entry) return { ok: false, error: `Session '${sessionName}' missing in relay sessions.json` };
+    if (!entry) return { ok: false, error: `Session '${sessionName}' missing in relay sessions.json`, httpStatus: null };
 
     // Adopt into local account sessions.json
     const localPath = colabSessionsPath(stateDir, account);
@@ -863,10 +1113,15 @@ async function tryRelayGrabAndAdopt(
         : localDoc;
     targetMap[sessionName] = entry;
     fs.writeFileSync(localPath, JSON.stringify(localDoc, null, 2), { mode: 0o600 });
-    return { ok: true };
+    return { ok: true, httpStatus: 200 };
   } catch (err) {
     const e = err as ExecErr;
-    return { ok: false, error: (e.stderr || e.message || "relay grab failed").slice(0, 240) };
+    const combined = `${e.stderr || ""}\n${e.stdout || ""}\n${e.message || ""}`;
+    return {
+      ok: false,
+      error: (e.stderr || e.message || "relay grab failed").slice(0, 240),
+      httpStatus: extractHttpStatus(combined),
+    };
   }
 }
 
@@ -910,20 +1165,63 @@ export async function colabGrab(
   stateDir: string,
   {
     card = "T4",
+    fallbackCards,
     session = "",
     probe = false,
     colabBin = "",
     relayHosts = [] as string[],
-    retries = 2,
-    backoff = 5,
-    timeout = 45,
+    fastFallback = false,
+    retries,
+    backoff,
+    timeout,
+    onProgress,
+  }: {
+    card?: string;
+    fallbackCards?: string[] | string;
+    session?: string;
+    probe?: boolean;
+    colabBin?: string;
+    relayHosts?: string[];
+    fastFallback?: boolean;
+    retries?: number;
+    backoff?: number;
+    timeout?: number;
+    onProgress?: (progress: AsyncOpProgress) => void;
   } = {}
 ): Promise<ActionResponse> {
-  const cardSpecs = String(card)
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean)
-    .map(parseColabCard);
+  const cardSpecs = resolveColabGrabCards(card, fallbackCards);
+  const policy = resolveColabRetryPolicy({ fastFallback, retries, backoff, timeout });
+  const fallbackCanonical = cardSpecs.slice(1).map((c) => c.canonical);
+  const attempts: ColabAttemptRecord[] = [];
+  let attemptCount = 0;
+  let lastHttpStatus: number | null = null;
+  let lastError: string | null = null;
+  let lastCard: string | null = cardSpecs[0]?.canonical ?? null;
+  let lastAccount: string | null = null;
+  let lastRoute: string | null = null;
+
+  const emitProgress = (
+    phase: string,
+    extra: Partial<Omit<AsyncOpProgress, "phase" | "updated_at" | "attempts">> = {}
+  ): void => {
+    if (!onProgress) return;
+    onProgress({
+      phase,
+      card: extra.card !== undefined ? extra.card : lastCard,
+      account: extra.account !== undefined ? extra.account : lastAccount,
+      route: extra.route !== undefined ? extra.route : lastRoute,
+      attempt: extra.attempt !== undefined ? extra.attempt : attemptCount,
+      ...(extra.retry !== undefined ? { retry: extra.retry } : {}),
+      last_http_status: extra.last_http_status !== undefined ? extra.last_http_status : lastHttpStatus,
+      last_error: extra.last_error !== undefined ? extra.last_error : lastError,
+      fast_fallback: policy.fastFallback,
+      ...(fallbackCanonical.length > 0 ? { fallback_cards: fallbackCanonical } : {}),
+      updated_at: new Date().toISOString(),
+      attempts: attempts.slice(-20),
+    });
+  };
+
+  emitProgress("checking_accounts", { card: cardSpecs[0]?.canonical ?? null, account: null, route: null, attempt: 0 });
 
   const accounts = await Promise.all(
     listColabAccounts(stateDir).map((a) => getColabAccountStatus(stateDir, a, colabBin))
@@ -933,13 +1231,16 @@ export async function colabGrab(
     .sort((a, b) => Number(b.balance_cu ?? 0) - Number(a.balance_cu ?? 0));
 
   if (healthy.length === 0) {
-    return { ok: false, status: 400, error: "No healthy Colab accounts configured. Run `compute account login colab <name>`." };
+    lastError = "No healthy Colab accounts configured. Run `compute account login colab <name>`.";
+    emitProgress("failed", { account: null, route: null, last_error: lastError });
+    return { ok: false, status: 400, error: lastError };
   }
 
-  const attempts: Array<Record<string, unknown>> = [];
   const bin = findColabBin(colabBin);
 
-  for (const spec of cardSpecs) {
+  for (let cardIdx = 0; cardIdx < cardSpecs.length; cardIdx++) {
+    const spec = cardSpecs[cardIdx];
+    lastCard = spec.canonical;
     const eligible = healthy.filter((a) => {
       if (!spec.requiresPaid) return true;
       if (Number(a.balance_cu ?? 0) <= 0) return false;
@@ -950,52 +1251,173 @@ export async function colabGrab(
     });
 
     if (eligible.length === 0) {
-      attempts.push({ card: spec.canonical, ok: false, error: "No eligible accounts with balance" });
+      lastError = "No eligible accounts with balance";
+      attempts.push({ card: spec.canonical, ok: false, error: lastError });
+      emitProgress(cardIdx + 1 < cardSpecs.length ? "fallback" : "failed", {
+        card: spec.canonical,
+        account: null,
+        route: null,
+        last_error: lastError,
+      });
       continue;
     }
 
-    for (const acct of eligible) {
+    for (let acctIdx = 0; acctIdx < eligible.length; acctIdx++) {
+      const acct = eligible[acctIdx];
+      lastAccount = acct.name;
       const sessName = session || `cgw-${spec.canonical.toLowerCase().replace(/[^a-z0-9]/g, "")}-${Date.now().toString(36).slice(-4)}`;
-      const env = buildColabEnv(stateDir, acct.name, { retries, backoff, timeout });
+      const env = buildColabEnv(stateDir, acct.name, {
+        retries: policy.retries,
+        backoff: policy.backoff,
+        timeout: policy.timeout,
+      });
       const args = ["new", "-s", sessName, ...cardToColabFlags(spec)];
-      const r = await execColab(bin, args, env, ((retries + 1) * (timeout + backoff + 10) + 15) * 1000);
+      const routes: Array<{ label: string; relayHost: string | null }> = [
+        { label: "local", relayHost: null },
+        ...relayHosts.map((host) => ({ label: `relay:${host}`, relayHost: host })),
+      ];
 
+      let acquired = false;
       let routeUsed = "local";
-      let acquired = r.ok;
-      let errMsg = r.stderr || r.stdout;
 
-      if (!acquired && relayHosts.length > 0) {
-        for (const host of relayHosts) {
-          const rel = await tryRelayGrabAndAdopt(stateDir, acct.name, host, spec, sessName, {
-            retries,
-            backoff,
-            timeout,
+      for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
+        const route = routes[routeIdx];
+        routeUsed = route.label;
+        lastRoute = route.label;
+        attemptCount++;
+        const hasMoreTries =
+          routeIdx + 1 < routes.length || acctIdx + 1 < eligible.length || cardIdx + 1 < cardSpecs.length;
+
+        emitProgress("acquiring", {
+          card: spec.canonical,
+          account: acct.name,
+          route: route.label,
+          attempt: attemptCount,
+          retry: 0,
+        });
+
+        let routeOk = false;
+        let routeErr = "";
+        let routeHttpStatus: number | null = null;
+
+        if (!route.relayHost) {
+          const r = await execColabObserved(bin, args, env, {
+            timeoutMs: ((policy.retries + 1) * (policy.timeout + policy.backoff + 10) + 15) * 1000,
+            logPath: colabLogPath(stateDir, acct.name),
+            onObservation: (obs) => {
+              if (obs.httpStatus !== null) lastHttpStatus = obs.httpStatus;
+              if (obs.detail) lastError = obs.detail;
+              emitProgress(obs.retry > 0 ? "retrying" : "acquiring", {
+                card: spec.canonical,
+                account: acct.name,
+                route: route.label,
+                attempt: attemptCount,
+                retry: obs.retry,
+                last_http_status: lastHttpStatus,
+                last_error: lastError,
+              });
+            },
           });
-          if (rel.ok) {
-            acquired = true;
-            routeUsed = `relay:${host}`;
-            break;
-          }
-          errMsg = rel.error || errMsg;
+          routeOk = r.ok;
+          routeErr = r.stderr || r.stdout;
+          routeHttpStatus = r.httpStatus;
+        } else {
+          const rel = await tryRelayGrabAndAdopt(stateDir, acct.name, route.relayHost, spec, sessName, {
+            retries: policy.retries,
+            backoff: policy.backoff,
+            timeout: policy.timeout,
+          });
+          routeOk = rel.ok;
+          routeErr = rel.error || "relay grab failed";
+          routeHttpStatus = rel.httpStatus ?? null;
         }
+
+        if (routeOk) {
+          acquired = true;
+          break;
+        }
+
+        if (routeHttpStatus !== null) lastHttpStatus = routeHttpStatus;
+        lastError = (routeErr || "Colab runtime allocation failed").slice(0, 240);
+        attempts.push({
+          card: spec.canonical,
+          account: acct.name,
+          route: route.label,
+          ok: false,
+          ...(routeHttpStatus !== null ? { http_status: routeHttpStatus } : {}),
+          error: lastError,
+        });
+        emitProgress(hasMoreTries ? "fallback" : "failed", {
+          card: spec.canonical,
+          account: acct.name,
+          route: route.label,
+          attempt: attemptCount,
+          last_http_status: lastHttpStatus,
+          last_error: lastError,
+        });
       }
 
       if (!acquired) {
-        attempts.push({ card: spec.canonical, account: acct.name, route: routeUsed, ok: false, error: errMsg.slice(0, 240) });
         continue;
       }
 
       // Guard against silent hardware downgrades
+      emitProgress("verifying_hardware", {
+        card: spec.canonical,
+        account: acct.name,
+        route: routeUsed,
+        attempt: attemptCount,
+        last_http_status: 200,
+      });
       const hw = await verifyHardwareNotDowngraded(stateDir, acct.name, sessName, spec, bin);
       if (!hw.ok) {
         await execColab(bin, ["stop", "-s", sessName], env, 25_000);
-        attempts.push({ card: spec.canonical, account: acct.name, route: routeUsed, ok: false, error: hw.error });
+        lastError = (hw.error || "Silent hardware downgrade detected").slice(0, 240);
+        attempts.push({
+          card: spec.canonical,
+          account: acct.name,
+          route: routeUsed,
+          ok: false,
+          error: lastError,
+        });
+        const hasMoreAfterDowngrade =
+          acctIdx + 1 < eligible.length || cardIdx + 1 < cardSpecs.length;
+        emitProgress(hasMoreAfterDowngrade ? "fallback" : "failed", {
+          card: spec.canonical,
+          account: acct.name,
+          route: routeUsed,
+          attempt: attemptCount,
+          last_error: lastError,
+        });
         continue;
       }
 
       if (probe) {
+        emitProgress("stopping_probe", {
+          card: spec.canonical,
+          account: acct.name,
+          route: routeUsed,
+          attempt: attemptCount,
+          last_http_status: 200,
+        });
         await execColab(bin, ["stop", "-s", sessName], env, 25_000);
       }
+
+      attempts.push({
+        card: spec.canonical,
+        account: acct.name,
+        route: routeUsed,
+        ok: true,
+        http_status: 200,
+      });
+      emitProgress("completed", {
+        card: spec.canonical,
+        account: acct.name,
+        route: routeUsed,
+        attempt: attemptCount,
+        last_http_status: 200,
+        last_error: null,
+      });
 
       return {
         ok: true,
@@ -1003,12 +1425,32 @@ export async function colabGrab(
         account: acct.name,
         session: sessName,
         card: spec.canonical,
+        requested_card: cardSpecs[0]?.canonical || spec.canonical,
+        fallback_used: spec.canonical !== (cardSpecs[0]?.canonical || spec.canonical),
         gpu: hw.gpu,
         route: routeUsed,
         stopped: probe,
+        attempts,
       };
     }
   }
 
-  return { ok: false, status: 400, error: "Could not acquire requested Colab runtime", attempts };
+  const finalError = lastHttpStatus
+    ? `Could not acquire requested Colab runtime (last HTTP ${lastHttpStatus})`
+    : "Could not acquire requested Colab runtime";
+  emitProgress("failed", {
+    card: lastCard,
+    account: lastAccount,
+    route: lastRoute,
+    attempt: attemptCount,
+    last_http_status: lastHttpStatus,
+    last_error: lastError || finalError,
+  });
+  return {
+    ok: false,
+    status: 400,
+    error: finalError,
+    last_http_status: lastHttpStatus,
+    attempts,
+  };
 }

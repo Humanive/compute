@@ -27,6 +27,7 @@ import {
   colabUploadArchive,
   completeColabOAuth,
   importColabAccount,
+  resolveColabGrabCards,
   startColabOAuth,
 } from "./backends/colab.js";
 import {
@@ -46,6 +47,7 @@ import type {
   ActionResponse,
   ActiveComputeList,
   AddSshProviderInput,
+  AsyncOpProgress,
   AsyncOpStarted,
   AsyncOpState,
   CmdResult,
@@ -552,6 +554,13 @@ export function listSshHosts(cfg: ComputeConfig, principal: Principal): ActionRe
 
 // --- Async Operations ---
 
+function writeOpFileAtomic(opFile: string, state: AsyncOpState): void {
+  const redacted = redactSecrets(JSON.stringify(state, null, 2));
+  const tmp = `${opFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, redacted, { mode: 0o600 });
+  fs.renameSync(tmp, opFile);
+}
+
 export function reconcileStaleAsyncOps(stateDir: string): number {
   const dir = opsDir(stateDir);
   let fixed = 0;
@@ -561,15 +570,14 @@ export function reconcileStaleAsyncOps(stateDir: string): number {
     try {
       const parsed = JSON.parse(fs.readFileSync(opFile, "utf8")) as AsyncOpState;
       if (parsed && parsed.status === "running") {
-        const next: AsyncOpState = {
+        const now = new Date().toISOString();
+        writeOpFileAtomic(opFile, {
           ...parsed,
           status: "failed",
-          finished_at: new Date().toISOString(),
+          updated_at: now,
+          finished_at: now,
           result: { ok: false, error: "Interrupted by gateway restart" },
-        };
-        const tmp = `${opFile}.tmp`;
-        fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
-        fs.renameSync(tmp, opFile);
+        });
         fixed++;
       }
     } catch {
@@ -593,38 +601,56 @@ function startAsyncTask(
     provider: string;
     owner: string | null;
     extraMeta?: Record<string, unknown>;
-    task: () => Promise<ActionResponse>;
+    task: (reportProgress: (progress: AsyncOpProgress) => void) => Promise<ActionResponse>;
     onDoneRecordResource?: ((res: ActionResponse) => string | null) | null;
   }
 ): AsyncOpStarted {
   const opId = `op-${crypto.randomBytes(6).toString("hex")}`;
   const opFile = path.join(opsDir(stateDir), `${opId}.json`);
-  const initial: AsyncOpState = {
+  const startedAt = new Date().toISOString();
+  let currentState: AsyncOpState = {
     op_id: opId,
     kind,
     provider,
     owner: owner || null,
     status: "running",
-    started_at: new Date().toISOString(),
+    started_at: startedAt,
+    updated_at: startedAt,
     finished_at: null,
+    progress: null,
     result: null,
     ...extraMeta,
   };
-  fs.writeFileSync(opFile, JSON.stringify(initial, null, 2), { mode: 0o600 });
+  writeOpFileAtomic(opFile, currentState);
   if (owner) recordOwnership(stateDir, `op:${opId}`, owner, { kind, provider });
 
-  task()
+  let finished = false;
+  const reportProgress = (progress: AsyncOpProgress): void => {
+    if (finished) return;
+    const sanitizedProgress = JSON.parse(redactSecrets(JSON.stringify(progress))) as AsyncOpProgress;
+    currentState = {
+      ...currentState,
+      updated_at: sanitizedProgress.updated_at || new Date().toISOString(),
+      progress: sanitizedProgress,
+    };
+    try {
+      writeOpFileAtomic(opFile, currentState);
+    } catch {}
+  };
+
+  task(reportProgress)
     .then((res) => {
+      finished = true;
       const ok = res.ok !== false;
+      const now = new Date().toISOString();
       const doneState: AsyncOpState = {
-        ...initial,
+        ...currentState,
         status: ok ? "completed" : "failed",
-        finished_at: new Date().toISOString(),
+        updated_at: now,
+        finished_at: now,
         result: JSON.parse(redactSecrets(JSON.stringify(res))) as unknown,
       };
-      const tmp = `${opFile}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify(doneState, null, 2), { mode: 0o600 });
-      fs.renameSync(tmp, opFile);
+      writeOpFileAtomic(opFile, doneState);
 
       if (ok && owner && onDoneRecordResource) {
         const key = onDoneRecordResource(res);
@@ -632,14 +658,17 @@ function startAsyncTask(
       }
     })
     .catch((err: unknown) => {
+      finished = true;
+      const now = new Date().toISOString();
       const msg = err instanceof Error ? err.message : String(err);
       const doneState: AsyncOpState = {
-        ...initial,
+        ...currentState,
         status: "failed",
-        finished_at: new Date().toISOString(),
+        updated_at: now,
+        finished_at: now,
         result: { ok: false, error: redactSecrets(msg) },
       };
-      fs.writeFileSync(opFile, JSON.stringify(doneState, null, 2), { mode: 0o600 });
+      writeOpFileAtomic(opFile, doneState);
     });
 
   return {
@@ -849,6 +878,8 @@ export async function listActiveCompute(
             status: op.status,
             owner: op.owner,
             started_at: op.started_at,
+            ...(op.updated_at ? { updated_at: op.updated_at } : {}),
+            ...(op.progress ? { progress: op.progress } : {}),
           });
         }
       } catch {}
@@ -862,7 +893,18 @@ export async function listActiveCompute(
 
 export async function acquireCompute(
   cfg: ComputeConfig,
-  { provider = "colab", card = "T4", session, probe = false, async_mode = null }: AcquireInput,
+  {
+    provider = "colab",
+    card = "T4",
+    session,
+    probe = false,
+    async_mode = null,
+    fast_fallback = false,
+    fallback_cards,
+    retries,
+    retry_backoff_sec,
+    request_timeout_sec,
+  }: AcquireInput,
   principal: Principal
 ): Promise<ActionResponse> {
   if (!isProviderAllowed(principal, provider)) {
@@ -875,28 +917,51 @@ export async function acquireCompute(
 
   if (provider === "colab") {
     if (!cfg.colab_enabled) return { ok: false, status: 400, error: "Colab provider is disabled" };
+    let resolvedCards;
+    try {
+      resolvedCards = resolveColabGrabCards(card, fallback_cards);
+    } catch (err) {
+      return {
+        ok: false,
+        status: 400,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
     const slowCards = new Set(["A100", "A100-80G", "A100-HM", "H100", "G4", "V6E1", "T4-HM"]);
     const useAsync =
       async_mode !== null && async_mode !== undefined
         ? Boolean(async_mode)
-        : slowCards.has(String(card).toUpperCase());
+        : resolvedCards.some((c) => slowCards.has(c.canonical.toUpperCase()));
 
-    const runGrab = () =>
+    const runGrab = (onProgress?: (progress: AsyncOpProgress) => void) =>
       colabGrab(cfg.state_dir, {
         card,
+        fallbackCards: fallback_cards,
         session: session || "",
         probe,
         colabBin: cfg.colab_bin,
         relayHosts: cfg.colab_relay_hosts,
+        fastFallback: Boolean(fast_fallback),
+        retries,
+        backoff: retry_backoff_sec,
+        timeout: request_timeout_sec,
+        onProgress,
       });
 
     if (useAsync) {
+      const canonicalCards = resolvedCards.map((c) => c.canonical);
       const started = startAsyncTask(cfg.state_dir, {
         kind: "acquire",
         provider: "colab",
         owner: principal.user,
-        extraMeta: { card, session: session || null },
-        task: runGrab,
+        extraMeta: {
+          card: canonicalCards.join(","),
+          ...(canonicalCards.length > 1 ? { fallback_cards: canonicalCards.slice(1) } : {}),
+          session: session || null,
+          fast_fallback: Boolean(fast_fallback),
+        },
+        task: (reportProgress) => runGrab(reportProgress),
         onDoneRecordResource: (res) =>
           typeof res.session === "string" && !res.stopped ? `colab:${res.session}` : null,
       });
@@ -907,7 +972,7 @@ export async function acquireCompute(
     if (res.ok && typeof res.session === "string" && !res.stopped) {
       recordOwnership(cfg.state_dir, `colab:${res.session}`, principal.user, {
         provider: "colab",
-        card,
+        card: typeof res.card === "string" ? res.card : resolvedCards[0]?.canonical || card,
       });
     }
     return res;
