@@ -196,7 +196,7 @@ export function FeedbackPage({
       <div className="block">
         <header>
           <h3>提交反馈</h3>
-          <div className="seg" role="group" aria-label="反馈类型">
+          <div className="seg seg-grid-4" role="group" aria-label="反馈类型">
             {CATEGORIES.map((c) => (
               <button
                 key={c.id}
@@ -343,31 +343,63 @@ export function FeedbackPage({
         ) : items.length === 0 ? (
           <div className="empty">暂无反馈</div>
         ) : (
-          <div className="tbl-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>类型</th>
-                  <th>标题</th>
-                  {isAdmin && <th>提交人</th>}
-                  <th>附件</th>
-                  <th>时间</th>
-                  <th className="right">Issue</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((it, idx) => (
-                  <tr key={`${it.timestamp}-${idx}`}>
-                    <td>
+          <>
+            <div className="tbl-wrap desktop-only">
+              <table>
+                <thead>
+                  <tr>
+                    <th>类型</th>
+                    <th>标题</th>
+                    {isAdmin && <th>提交人</th>}
+                    <th>附件</th>
+                    <th>时间</th>
+                    <th className="right">Issue</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {items.map((it, idx) => (
+                    <tr key={`${it.timestamp}-${idx}`}>
+                      <td>
+                        <span className={`pill ${catPillClass(it.category)}`}>
+                          {CATEGORY_LABELS[it.category] || it.category}
+                        </span>
+                      </td>
+                      <td className="nm">{it.title}</td>
+                      {isAdmin && <td className="dim">{it.reporter}</td>}
+                      <td className="dim">{it.attachments?.length ? `${it.attachments.length} 张图` : "—"}</td>
+                      <td className="hint">{ago(it.timestamp)}</td>
+                      <td className="right">
+                        {it.issue_url ? (
+                          <a href={it.issue_url} target="_blank" rel="noopener noreferrer" className="mono">
+                            #{it.issue_number ?? "查看"} ↗
+                          </a>
+                        ) : (
+                          <span className="hint">仅本地</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="m-list">
+              {items.map((it, idx) => (
+                <div className="m-item" key={`${it.timestamp}-${idx}`}>
+                  <div className="m-top" style={{ alignItems: "flex-start" }}>
+                    <div className="m-title" style={{ flexWrap: "wrap" }}>
                       <span className={`pill ${catPillClass(it.category)}`}>
                         {CATEGORY_LABELS[it.category] || it.category}
                       </span>
-                    </td>
-                    <td className="nm">{it.title}</td>
-                    {isAdmin && <td className="dim">{it.reporter}</td>}
-                    <td className="dim">{it.attachments?.length ? `${it.attachments.length} 张图` : "—"}</td>
-                    <td className="hint">{ago(it.timestamp)}</td>
-                    <td className="right">
+                      <span style={{ overflowWrap: "anywhere" }}>{it.title}</span>
+                    </div>
+                  </div>
+                  <div className="m-foot">
+                    <div className="m-meta">
+                      {isAdmin && <span>{it.reporter}</span>}
+                      {it.attachments?.length ? <span>{it.attachments.length} 张图</span> : null}
+                      <span className="hint">{ago(it.timestamp)}</span>
+                    </div>
+                    <div>
                       {it.issue_url ? (
                         <a href={it.issue_url} target="_blank" rel="noopener noreferrer" className="mono">
                           #{it.issue_number ?? "查看"} ↗
@@ -375,12 +407,12 @@ export function FeedbackPage({
                       ) : (
                         <span className="hint">仅本地</span>
                       )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
         )}
       </div>
     </div>

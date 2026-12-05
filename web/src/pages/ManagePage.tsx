@@ -146,46 +146,95 @@ export function ManagePage({
             </button>
           </div>
         ) : (
-          <div className="tbl-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>类型</th>
-                  <th>名称</th>
-                  <th>详情</th>
-                  <th>状态</th>
-                  <th>所有者</th>
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((r) => (
-                  <tr key={r.key}>
-                    <td>
-                      <span className={`g ${G[r.k]}`} /> {LABEL[r.k]}
-                    </td>
-                    <td>
-                      <b className="nm">{r.name}</b>
-                    </td>
-                    <td className="dim mono" style={{ fontSize: 13 }}>
-                      {r.detail}
-                    </td>
-                    <td>
-                      {r.ok === null ? (
-                        <span className="hint">—</span>
-                      ) : r.ok ? (
-                        <span className="pill p-ok">正常</span>
-                      ) : (
-                        <span className="pill p-bad" title={r.err || ""}>
-                          异常
-                        </span>
-                      )}
-                    </td>
-                    <td className="dim">
-                      {r.owner}
-                      {r.extra ? ` · ${r.extra}` : ""}
-                    </td>
-                    <td className="right">
+          <>
+            <div className="tbl-wrap desktop-only">
+              <table>
+                <thead>
+                  <tr>
+                    <th>类型</th>
+                    <th>名称</th>
+                    <th>详情</th>
+                    <th>状态</th>
+                    <th>所有者</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((r) => (
+                    <tr key={r.key}>
+                      <td>
+                        <span className={`g ${G[r.k]}`} /> {LABEL[r.k]}
+                      </td>
+                      <td>
+                        <b className="nm">{r.name}</b>
+                      </td>
+                      <td className="dim mono" style={{ fontSize: 13 }}>
+                        {r.detail}
+                      </td>
+                      <td>
+                        {r.ok === null ? (
+                          <span className="hint">—</span>
+                        ) : r.ok ? (
+                          <span className="pill p-ok">正常</span>
+                        ) : (
+                          <span className="pill p-bad" title={r.err || ""}>
+                            异常
+                          </span>
+                        )}
+                      </td>
+                      <td className="dim">
+                        {r.owner}
+                        {r.extra ? ` · ${r.extra}` : ""}
+                      </td>
+                      <td className="right">
+                        {r.canManage && r.rmId && (
+                          <button className="btn sm danger" type="button" onClick={() => void removeHost(r.rmId!)}>
+                            移除
+                          </button>
+                        )}
+                        {r.canManage && (r.k === "colab" || r.k === "kaggle") && (
+                          <button
+                            className="btn sm ghost"
+                            type="button"
+                            onClick={() => setReloginTarget({ kind: r.k as "colab" | "kaggle", account: r.name })}
+                          >
+                            重新登录
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="m-list">
+              {rows.map((r) => (
+                <div className="m-item" key={r.key}>
+                  <div className="m-top">
+                    <div className="m-title">
+                      <span className={`g ${G[r.k]}`} />
+                      <span className="dim" style={{ fontWeight: 500, fontSize: 13 }}>
+                        {LABEL[r.k]}
+                      </span>
+                      <span>{r.name}</span>
+                    </div>
+                    {r.ok === null ? (
+                      <span className="hint">—</span>
+                    ) : r.ok ? (
+                      <span className="pill p-ok">正常</span>
+                    ) : (
+                      <span className="pill p-bad" title={r.err || ""}>
+                        异常
+                      </span>
+                    )}
+                  </div>
+                  {r.detail && <div className="m-sub mono">{r.detail}</div>}
+                  <div className="m-foot">
+                    <div className="m-meta">
+                      <span>{r.owner}</span>
+                      {r.extra && <span>{r.extra}</span>}
+                    </div>
+                    <div>
                       {r.canManage && r.rmId && (
                         <button className="btn sm danger" type="button" onClick={() => void removeHost(r.rmId!)}>
                           移除
@@ -200,12 +249,12 @@ export function ManagePage({
                           重新登录
                         </button>
                       )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
         )}
       </div>
 
@@ -361,7 +410,7 @@ function AddDrawer({
   }
 
   return (
-    <div className="drawer" role="dialog" aria-labelledby="drTitle">
+    <div className="drawer" role="dialog" aria-modal="true" aria-labelledby="drTitle">
       <header>
         <h3 id="drTitle">{relogin ? `重新登录 ${relogin.account}` : "添加资源"}</h3>
         <button className="btn sm ghost" type="button" aria-label="关闭" onClick={onClose}>
@@ -370,7 +419,7 @@ function AddDrawer({
       </header>
       <div className="body form">
         {!relogin && (
-          <div className="seg" role="group" aria-label="类型">
+          <div className="seg seg-grid-3" role="group" aria-label="类型">
             <button type="button" aria-pressed={kind === "ssh"} onClick={() => setKind("ssh")}>
               <span className="g g-live" />
               SSH 主机

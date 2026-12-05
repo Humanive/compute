@@ -330,8 +330,8 @@ export function App() {
           <button
             className="icon-btn theme-cycle"
             type="button"
-            aria-label="切换主题"
-            title="切换主题"
+            aria-label={`切换主题（当前：${THEMES.find((t) => t.id === theme)?.label || theme}）`}
+            title={`切换主题（当前：${THEMES.find((t) => t.id === theme)?.label || theme}）`}
             onClick={cycleTheme}
           >
             <IconTheme />

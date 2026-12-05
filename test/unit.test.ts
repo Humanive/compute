@@ -824,3 +824,55 @@ test("FeedbackPage keeps UI copy concise without verbose implementation hints", 
     assert.equal(source.includes(expected), true, `expected FeedbackPage to preserve UX element: ${expected}`);
   }
 });
+
+test("Mobile UI optimizes navigation, safe areas, iOS inputs, overlays, and zero-scroll card lists", () => {
+  const indexHtml = fs.readFileSync(fileURLToPath(new URL("../../web/index.html", import.meta.url)), "utf8");
+  const css = fs.readFileSync(fileURLToPath(new URL("../../web/src/styles.css", import.meta.url)), "utf8");
+  const resourcesSrc = fs.readFileSync(
+    fileURLToPath(new URL("../../web/src/pages/ResourcesPage.tsx", import.meta.url)),
+    "utf8"
+  );
+  const jobsSrc = fs.readFileSync(fileURLToPath(new URL("../../web/src/pages/JobsPage.tsx", import.meta.url)), "utf8");
+  const manageSrc = fs.readFileSync(
+    fileURLToPath(new URL("../../web/src/pages/ManagePage.tsx", import.meta.url)),
+    "utf8"
+  );
+  const feedbackSrc = fs.readFileSync(
+    fileURLToPath(new URL("../../web/src/pages/FeedbackPage.tsx", import.meta.url)),
+    "utf8"
+  );
+
+  // Safe-area viewport support
+  assert.equal(indexHtml.includes("viewport-fit=cover"), true);
+
+  // Mobile media query provides fixed bottom tab bar, collapsed-sidebar reset, iOS 16px inputs, and safe-area padding
+  const mobileBlockIdx = css.indexOf("@media (max-width: 720px)");
+  assert.ok(mobileBlockIdx >= 0, "expected @media (max-width: 720px) responsive rules");
+  const mobileCss = css.slice(mobileBlockIdx);
+  for (const snippet of [
+    ".app-shell.collapsed .brand .lbl",
+    "position: sticky;",
+    "position: fixed;",
+    "grid-template-columns: repeat(4, 1fr);",
+    "env(safe-area-inset-bottom)",
+    "font-size: 16px;",
+    ".tbl-wrap.desktop-only",
+    ".m-list",
+    "align-items: end;",
+    "100dvh",
+  ]) {
+    assert.equal(mobileCss.includes(snippet), true, `expected mobile CSS to include: ${snippet}`);
+  }
+
+  // All four main pages provide dedicated mobile card lists alongside desktop tables
+  for (const [name, src] of [
+    ["ResourcesPage", resourcesSrc],
+    ["JobsPage", jobsSrc],
+    ["ManagePage", manageSrc],
+    ["FeedbackPage", feedbackSrc],
+  ] as const) {
+    assert.equal(src.includes('className="tbl-wrap desktop-only"'), true, `${name} should mark wide table desktop-only`);
+    assert.equal(src.includes('className="m-list"'), true, `${name} should render mobile card list`);
+    assert.equal(src.includes('className="m-item"'), true, `${name} should render mobile card items`);
+  }
+});

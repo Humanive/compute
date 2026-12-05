@@ -140,32 +140,77 @@ export function JobsPage({
         ) : rows.length === 0 ? (
           <div className="empty">没有任务</div>
         ) : (
-          <div className="tbl-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th />
-                  <th>任务</th>
-                  <th>资源</th>
-                  <th>状态</th>
-                  {isAdmin && <th>所有者</th>}
-                  <th />
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((r) => (
-                  <tr key={r.key}>
-                    <td>
+          <>
+            <div className="tbl-wrap desktop-only">
+              <table>
+                <thead>
+                  <tr>
+                    <th />
+                    <th>任务</th>
+                    <th>资源</th>
+                    <th>状态</th>
+                    {isAdmin && <th>所有者</th>}
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((r) => (
+                    <tr key={r.key}>
+                      <td>
+                        <span className={`g ${G[r.k] || ""}`} />
+                      </td>
+                      <td className="mono">{r.id}</td>
+                      <td>{r.spec}</td>
+                      <td>
+                        <StatusPill status={r.status} />
+                        {r.when && <span className="hint"> {ago(r.when)}</span>}
+                      </td>
+                      {isAdmin && <td>{r.who || "—"}</td>}
+                      <td className="right">
+                        {r.action === "release" && (
+                          <button
+                            className="btn sm danger"
+                            type="button"
+                            disabled={busyId === r.id}
+                            onClick={() => void releaseColab(r.id)}
+                          >
+                            {busyId === r.id && <span className="spin" />}
+                            释放
+                          </button>
+                        )}
+                        {r.action === "kaggle" && (
+                          <button className="btn sm ghost" type="button" onClick={() => setDrawer({ kind: "kaggle", id: r.id })}>
+                            日志
+                          </button>
+                        )}
+                        {r.action === "op" && (
+                          <button className="btn sm ghost" type="button" onClick={() => setDrawer({ kind: "op", id: r.id })}>
+                            输出
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <div className="m-list">
+              {rows.map((r) => (
+                <div className="m-item" key={r.key}>
+                  <div className="m-top">
+                    <div className="m-title">
                       <span className={`g ${G[r.k] || ""}`} />
-                    </td>
-                    <td className="mono">{r.id}</td>
-                    <td>{r.spec}</td>
-                    <td>
-                      <StatusPill status={r.status} />
-                      {r.when && <span className="hint"> {ago(r.when)}</span>}
-                    </td>
-                    {isAdmin && <td>{r.who || "—"}</td>}
-                    <td className="right">
+                      <span className="mono">{r.id}</span>
+                    </div>
+                    <StatusPill status={r.status} />
+                  </div>
+                  <div className="m-foot">
+                    <div className="m-meta">
+                      {r.spec && <span>{r.spec}</span>}
+                      {isAdmin && <span>{r.who || "—"}</span>}
+                      {r.when && <span className="hint">{ago(r.when)}</span>}
+                    </div>
+                    <div>
                       {r.action === "release" && (
                         <button
                           className="btn sm danger"
@@ -187,12 +232,12 @@ export function JobsPage({
                           输出
                         </button>
                       )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
         )}
       </div>
 
@@ -288,7 +333,7 @@ function JobDrawer({
   }
 
   return (
-    <div className="drawer" role="dialog" aria-labelledby="drTitle">
+    <div className="drawer" role="dialog" aria-modal="true" aria-labelledby="drTitle">
       <header>
         <h3 id="drTitle">
           {kind === "kaggle" && <span className="g g-batch" />}
