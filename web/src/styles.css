@@ -269,6 +269,15 @@ label.f {
   font-weight: 550;
   color: var(--ink-3);
 }
+.f-group {
+  display: grid;
+  gap: 5px;
+}
+.f-label {
+  font-size: 13px;
+  font-weight: 550;
+  color: var(--ink-3);
+}
 .in {
   width: 100%;
   background: var(--paper);
@@ -970,8 +979,9 @@ td .g {
 .dropzone {
   border: 1.5px dashed var(--rule);
   border-radius: var(--r-sm);
-  padding: 16px;
+  padding: 14px 16px;
   text-align: center;
+  font-size: 14px;
   color: var(--ink-3);
   cursor: pointer;
   transition: border-color 0.15s, background 0.15s;
@@ -1026,12 +1036,6 @@ td .g {
   display: grid;
   place-items: center;
   font-size: 12px;
-}
-.tag-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  align-items: center;
 }
 
 .drawer {
