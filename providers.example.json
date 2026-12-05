@@ -1,0 +1,27 @@
+{
+  "ssh_hosts": [
+    {
+      "id": "gpu-box",
+      "host": "my-gpu-server",
+      "owner": "owner",
+      "description": "Example single-owner SSH GPU server"
+    },
+    {
+      "id": "shared-lab",
+      "host": "lab-admin",
+      "owner": "owner",
+      "description": "Example multi-user SSH host using per-user SSH account mapping",
+      "workspace_root": "/srv/compute-workspaces",
+      "user_map": {
+        "alice": {
+          "host": "lab-alice",
+          "workdir": "/home/alice/compute-runs"
+        }
+      }
+    }
+  ],
+  "colab_enabled": true,
+  "kaggle_enabled": true,
+  "colab_pool_bin": "colab-pool",
+  "kaggle_pool_bin": "kaggle-pool"
+}

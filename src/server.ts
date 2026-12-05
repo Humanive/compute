@@ -1,0 +1,570 @@
+// Minimal standalone Compute Gateway HTTP + Streamable HTTP MCP server.
+// Zero external runtime dependencies (Node >= 20 built-ins only).
+
+import http from "node:http";
+import { authenticateBearer } from "./auth.js";
+import {
+  acquireCompute,
+  addSshProvider,
+  discoverProviders,
+  execCompute,
+  getComputeLogs,
+  getComputeStatus,
+  getStateDir,
+  listActiveCompute,
+  loadComputeConfig,
+  pullComputeOutput,
+  redactSecrets,
+  releaseCompute,
+  removeSshProvider,
+} from "./providers.js";
+import { discoverResources, matchResources } from "./resources.js";
+import type {
+  AcquireInput,
+  ActionResponse,
+  AddSshProviderInput,
+  ComputeConfig,
+  ExecInput,
+  JsonRpcRequest,
+  LogsInput,
+  MatchQuery,
+  McpToolDefinition,
+  Principal,
+  PullInput,
+  ReleaseInput,
+  RemoveSshProviderInput,
+  StatusInput,
+} from "./types.js";
+
+const MAX_BODY_BYTES = 1024 * 1024;
+
+export const MCP_TOOLS: readonly McpToolDefinition[] = [
+  {
+    name: "compute_providers",
+    description:
+      "Discover authorized compute providers (SSH GPU servers, Colab pool, Kaggle pool) and their live availability.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "compute_resources",
+    description:
+      "Inspect unified live compute inventory across all authorized providers: all SSH GPUs (model, per-device VRAM, memory used/free, utilization, compute processes), Colab accounts/active sessions/supported catalog, and Kaggle accounts/active jobs/batch catalog, explicitly separating observed_live from on_demand_unconfirmed and batch_on_demand.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "compute_match",
+    description:
+      "Find authorized compute candidates matching GPU model, min_vram_gb, count, and interactive vs batch mode without assuming source provider.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        gpu: { type: "string", description: "GPU/TPU substring or alias (e.g. 3090, T4, A100, L4, H100, TPU)" },
+        min_vram_gb: { type: "number", description: "Minimum per-device VRAM in GB" },
+        count: { type: "number", description: "Number of devices needed (default 1)" },
+        mode: { type: "string", description: "'interactive', 'batch', or 'any' (default 'any')" },
+        include_partially_occupied: {
+          type: "boolean",
+          description: "Include SSH GPUs with processes that still have sufficient free VRAM",
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_list",
+    description: "List active Colab runtimes, Kaggle batch jobs, SSH hosts, and background async operations visible to the caller.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  },
+  {
+    name: "compute_acquire",
+    description: "Acquire a Colab GPU/TPU runtime (via colab-pool) or verify an SSH/Kaggle provider.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: { type: "string", description: "'colab' (default), 'ssh:<id>', or 'kaggle'" },
+        card: { type: "string", description: "Accelerator for Colab (e.g. T4, L4, A100, H100)" },
+        session: { type: "string", description: "Optional session name" },
+        probe: { type: "boolean", description: "Probe and auto-release immediately" },
+        async_mode: { type: "boolean", description: "Run acquire in background and return op_id" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_exec",
+    description: "Execute a shell command on an authorized SSH host, an owned Colab session, or submit a Kaggle batch job.",
+    inputSchema: {
+      type: "object",
+      required: ["provider", "command"],
+      properties: {
+        provider: { type: "string", description: "'ssh:<id>', 'colab', or 'kaggle'" },
+        target: { type: "string", description: "Colab session name, or optional Kaggle job slug" },
+        command: { type: "string", description: "Shell command to execute" },
+        card: { type: "string", description: "Kaggle accelerator (t4x2, tpuv5e8, cpu)" },
+        wait: { type: "boolean", description: "For Kaggle: wait in background async op" },
+        async_mode: { type: "boolean", description: "Run command in background and return op_id" },
+        timeout_sec: { type: "number", description: "Sync command timeout in seconds (default 120, max 600)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_status",
+    description: "Check status of an async op_id, a Colab session, or a Kaggle batch job.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        op_id: { type: "string", description: "Async operation ID (op-...)" },
+        provider: { type: "string", description: "'colab' or 'kaggle'" },
+        target: { type: "string", description: "Colab session name or Kaggle job_id" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_logs",
+    description: "Fetch logs for a Kaggle batch job.",
+    inputSchema: {
+      type: "object",
+      required: ["target"],
+      properties: {
+        provider: { type: "string", description: "'kaggle' (default)" },
+        target: { type: "string", description: "Kaggle job_id" },
+        tail: { type: "number", description: "Number of lines (default 50)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_pull",
+    description: "Download outputs of a completed Kaggle batch job and optionally read a file.",
+    inputSchema: {
+      type: "object",
+      required: ["target"],
+      properties: {
+        provider: { type: "string", description: "'kaggle' (default)" },
+        target: { type: "string", description: "Kaggle job_id" },
+        file: { type: "string", description: "Optional output filename to read inline" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_release",
+    description: "Explicitly release/stop an owned Colab runtime session.",
+    inputSchema: {
+      type: "object",
+      required: ["target"],
+      properties: {
+        provider: { type: "string", description: "'colab' (default)" },
+        target: { type: "string", description: "Colab session name" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_provider_add",
+    description: "Admin only: add or update an authorized SSH compute provider in providers.json (hot reload).",
+    inputSchema: {
+      type: "object",
+      required: ["id", "host"],
+      properties: {
+        id: { type: "string", description: "Short provider id (e.g. gpu-box)" },
+        host: { type: "string", description: "SSH host alias from ~/.ssh/config" },
+        owner: { type: "string", description: "Single owner username (defaults to caller)" },
+        description: { type: "string", description: "Optional description" },
+        workspace_root: { type: "string", description: "Optional POSIX base directory for per-user workspaces" },
+        user_map: { type: "object", description: "Optional map of user -> SSH host alias or { host, workdir }" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_provider_remove",
+    description: "Admin only: remove an SSH compute provider from providers.json.",
+    inputSchema: {
+      type: "object",
+      required: ["id"],
+      properties: {
+        id: { type: "string", description: "Provider id to remove" },
+      },
+      additionalProperties: false,
+    },
+  },
+];
+
+async function handleAcquireOrMatch(
+  cfg: ComputeConfig,
+  args: AcquireInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  const wantsMatch =
+    !args?.provider &&
+    (Boolean(args?.gpu) || Number(args?.min_vram_gb) > 0 || Number(args?.count) > 1);
+  if (!wantsMatch) {
+    return await acquireCompute(cfg, args || {}, principal);
+  }
+
+  const mode = args.mode || "interactive";
+  const inv = await discoverResources(cfg, principal);
+  const matched = matchResources(inv, {
+    gpu: args.gpu || "",
+    min_vram_gb: args.min_vram_gb || 0,
+    count: args.count || 1,
+    mode,
+    include_partially_occupied: Boolean(args.include_partially_occupied),
+  });
+
+  if (args.dry_run) {
+    return { ...matched, dry_run: true };
+  }
+  if (matched.matches.length === 0) {
+    return {
+      ...matched,
+      ok: false,
+      status: 404,
+      error: "No authorized compute provider matches the requested resources",
+    };
+  }
+
+  const best = matched.matches[0];
+  if (best.provider === "colab") {
+    const acq = await acquireCompute(
+      cfg,
+      {
+        provider: "colab",
+        card: best.card,
+        session: args.session,
+        probe: Boolean(args.probe),
+        async_mode: args.async_mode ?? null,
+      },
+      principal
+    );
+    return { ok: acq.ok !== false, matched: best, candidates: matched.matches, result: acq };
+  }
+
+  if (best.provider.startsWith("ssh:")) {
+    return {
+      ok: true,
+      matched: best,
+      candidates: matched.matches,
+      note: "SSH host is persistent; run compute exec with the suggested CUDA_VISIBLE_DEVICES. Note: this is not an exclusive OS reservation.",
+    };
+  }
+
+  return {
+    ok: true,
+    matched: best,
+    candidates: matched.matches,
+    note: "Kaggle is batch-mode; submit your job with compute exec kaggle <command>.",
+  };
+}
+
+async function dispatchAction(
+  stateDir: string,
+  action: string,
+  args: Record<string, unknown>,
+  principal: Principal
+): Promise<ActionResponse> {
+  const cfg = loadComputeConfig(stateDir);
+  switch (action) {
+    case "compute_providers":
+      return { ok: true, providers: await discoverProviders(cfg, principal) };
+    case "compute_resources": {
+      const inv = await discoverResources(cfg, principal);
+      return { ...inv };
+    }
+    case "compute_match": {
+      const inv = await discoverResources(cfg, principal);
+      return { ...matchResources(inv, args as MatchQuery) };
+    }
+    case "compute_list":
+      return { ok: true, ...(await listActiveCompute(cfg, principal)) };
+    case "compute_acquire":
+      return await handleAcquireOrMatch(cfg, args as AcquireInput, principal);
+    case "compute_exec":
+      return await execCompute(cfg, args as ExecInput, principal);
+    case "compute_status":
+      return await getComputeStatus(cfg, args as StatusInput, principal);
+    case "compute_logs":
+      return await getComputeLogs(cfg, { provider: "kaggle", ...(args as LogsInput) }, principal);
+    case "compute_pull":
+      return await pullComputeOutput(cfg, { provider: "kaggle", ...(args as PullInput) }, principal);
+    case "compute_release":
+      return await releaseCompute(cfg, { provider: "colab", ...(args as ReleaseInput) }, principal);
+    case "compute_provider_add":
+      return addSshProvider(cfg, args as unknown as AddSshProviderInput, principal);
+    case "compute_provider_remove":
+      return removeSshProvider(cfg, args as unknown as RemoveSshProviderInput, principal);
+    default:
+      return { ok: false, status: 404, error: `Unknown action '${action}'` };
+  }
+}
+
+interface HttpError extends Error {
+  status?: number;
+}
+
+function httpError(message: string, status: number): HttpError {
+  const err: HttpError = new Error(message);
+  err.status = status;
+  return err;
+}
+
+function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    let size = 0;
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        reject(httpError("Request body too large", 413));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) return resolve({});
+      try {
+        const parsed: unknown = JSON.parse(raw);
+        resolve(parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : {});
+      } catch {
+        reject(httpError("Invalid JSON request body", 400));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function httpStatusOf(result: ActionResponse, fallback = 400): number {
+  return typeof result.status === "number" ? result.status : fallback;
+}
+
+function sendJson(res: http.ServerResponse, status: number, obj: unknown): void {
+  const payload = redactSecrets(JSON.stringify(obj, null, 2));
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Cache-Control": "no-store",
+  });
+  res.end(payload);
+}
+
+async function handleMcp(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  stateDir: string,
+  principal: Principal
+): Promise<void> {
+  let msg: JsonRpcRequest;
+  try {
+    msg = (await readJsonBody(req)) as JsonRpcRequest;
+  } catch (err) {
+    const e = err as HttpError;
+    sendJson(res, e.status || 400, {
+      jsonrpc: "2.0",
+      id: null,
+      error: { code: -32700, message: e.message },
+    });
+    return;
+  }
+
+  const { id = null, method, params = {} } = msg || {};
+
+  if (method === "notifications/initialized") {
+    res.writeHead(202);
+    res.end();
+    return;
+  }
+
+  if (method === "initialize") {
+    const protocolVersion =
+      typeof params.protocolVersion === "string" ? params.protocolVersion : "2024-11-05";
+    sendJson(res, 200, {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        protocolVersion,
+        capabilities: { tools: {} },
+        serverInfo: { name: "compute-gateway", version: "0.1.0" },
+      },
+    });
+    return;
+  }
+
+  if (method === "tools/list") {
+    const tools =
+      principal.role === "admin"
+        ? MCP_TOOLS
+        : MCP_TOOLS.filter((t) => !t.name.startsWith("compute_provider_"));
+    sendJson(res, 200, {
+      jsonrpc: "2.0",
+      id,
+      result: { tools },
+    });
+    return;
+  }
+
+  if (method === "tools/call") {
+    const toolName = typeof params.name === "string" ? params.name : "";
+    const args =
+      params.arguments && typeof params.arguments === "object"
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+    const result = await dispatchAction(stateDir, toolName, args, principal);
+    const isError = result?.ok === false;
+    sendJson(res, 200, {
+      jsonrpc: "2.0",
+      id,
+      result: {
+        content: [{ type: "text", text: redactSecrets(JSON.stringify(result, null, 2)) }],
+        isError,
+      },
+    });
+    return;
+  }
+
+  sendJson(res, 200, {
+    jsonrpc: "2.0",
+    id,
+    error: { code: -32601, message: `Method not found: ${String(method)}` },
+  });
+}
+
+export function createComputeServer({
+  stateDir: overrideStateDir = null,
+}: { stateDir?: string | null } = {}): http.Server {
+  const stateDir = getStateDir(overrideStateDir);
+
+  return http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+      const pathname = url.pathname.replace(/\/+$/, "") || "/";
+
+      // Minimal unauthenticated liveness check (no sensitive data)
+      if (req.method === "GET" && pathname === "/healthz") {
+        sendJson(res, 200, { ok: true, service: "compute" });
+        return;
+      }
+
+      // Default-deny Bearer authentication for every other route
+      const auth = authenticateBearer(stateDir, req.headers.authorization);
+      if (!auth.ok) {
+        sendJson(res, auth.status || 401, { ok: false, error: auth.error });
+        return;
+      }
+      const principal = auth.principal;
+
+      // Streamable HTTP MCP endpoint
+      if (req.method === "POST" && pathname === "/mcp") {
+        await handleMcp(req, res, stateDir, principal);
+        return;
+      }
+
+      // REST API (/v1/*)
+      if (req.method === "GET" && pathname === "/v1/me") {
+        sendJson(res, 200, { ok: true, principal });
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/providers") {
+        const result = await dispatchAction(stateDir, "compute_providers", {}, principal);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/resources") {
+        const result = await dispatchAction(stateDir, "compute_resources", {}, principal);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/match") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_match", body, principal);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/compute") {
+        const result = await dispatchAction(stateDir, "compute_list", {}, principal);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/acquire") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_acquire", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/exec") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_exec", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/status") {
+        const args: Record<string, unknown> = {
+          op_id: url.searchParams.get("op_id") || undefined,
+          provider: url.searchParams.get("provider") || undefined,
+          target: url.searchParams.get("target") || undefined,
+        };
+        const result = await dispatchAction(stateDir, "compute_status", args, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/logs") {
+        const args: Record<string, unknown> = {
+          provider: url.searchParams.get("provider") || "kaggle",
+          target: url.searchParams.get("target") || undefined,
+          tail: Number(url.searchParams.get("tail") || 50),
+        };
+        const result = await dispatchAction(stateDir, "compute_logs", args, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/pull") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_pull", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/release") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_release", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/providers/ssh") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_provider_add", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      const rmMatch = req.method === "DELETE" && pathname.match(/^\/v1\/providers\/ssh\/([^/]+)$/);
+      if (rmMatch) {
+        const id = decodeURIComponent(rmMatch[1]);
+        const result = await dispatchAction(stateDir, "compute_provider_remove", { id }, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      sendJson(res, 404, { ok: false, error: `Not found: ${req.method} ${pathname}` });
+    } catch (err) {
+      const e = err as HttpError;
+      sendJson(res, e.status || 500, {
+        ok: false,
+        error: redactSecrets(e.message || "Internal server error"),
+      });
+    }
+  });
+}

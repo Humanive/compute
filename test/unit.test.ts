@@ -1,0 +1,281 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { authenticateBearer, createKey, isProviderAllowed, listKeys, revokeKey } from "../src/auth.js";
+import {
+  addSshProvider,
+  checkOwnership,
+  loadComputeConfig,
+  recordOwnership,
+  redactSecrets,
+  removeSshProvider,
+  resolveSshTarget,
+} from "../src/providers.js";
+import { COLAB_CATALOG, KAGGLE_CATALOG, matchResources, parseSshProbeOutput } from "../src/resources.js";
+import type { Principal, ResourceInventory, SshHostConfig } from "../src/types.js";
+
+function mkTmpDir(): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), "compute-unit-"));
+}
+
+test("default-deny Bearer auth, SHA-256 storage, and revocation", () => {
+  const dir = mkTmpDir();
+  try {
+    assert.equal(authenticateBearer(dir, "").ok, false);
+    assert.equal(authenticateBearer(dir, "Bearer invalid").ok, false);
+
+    const k = createKey(dir, { user: "owner", role: "admin", allowed_providers: ["*"] });
+    assert.match(k.token, /^cgw_[a-f0-9]{48}$/);
+
+    // Plaintext token must NEVER appear on disk
+    const rawKeysFile = fs.readFileSync(path.join(dir, "keys.json"), "utf8");
+    assert.equal(rawKeysFile.includes(k.token), false);
+
+    const ok = authenticateBearer(dir, `Bearer ${k.token}`);
+    assert.equal(ok.ok, true);
+    if (ok.ok) {
+      assert.equal(ok.principal.user, "owner");
+      assert.equal(ok.principal.role, "admin");
+    }
+
+    const pubKeys = listKeys(dir);
+    assert.equal(pubKeys.length, 1);
+    assert.equal("token" in pubKeys[0], false);
+    assert.equal("token_sha256" in pubKeys[0], false);
+
+    const rev = revokeKey(dir, k.id);
+    assert.equal(rev.ok, true);
+    assert.equal(authenticateBearer(dir, `Bearer ${k.token}`).ok, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("provider allowlists and SSH execution isolation (no arbitrary shared SSH account)", () => {
+  const owner: Principal = { key_id: "k1", user: "owner", role: "admin", allowed_providers: ["*"] };
+  const bob: Principal = { key_id: "k2", user: "bob", role: "user", allowed_providers: ["*"] };
+  const agentColab: Principal = {
+    key_id: "k3",
+    user: "agent-colab",
+    role: "user",
+    allowed_providers: ["colab"],
+  };
+
+  assert.equal(isProviderAllowed(agentColab, "colab"), true);
+  assert.equal(isProviderAllowed(agentColab, "kaggle"), false);
+  assert.equal(isProviderAllowed(agentColab, "ssh:gpu-box"), false);
+
+  // Single-owner SSH host: owner allowed, non-owner denied even with allowed_providers=["*"]
+  const singleOwner: SshHostConfig = { id: "gpu-box", host: "gpu-box", owner: "owner" };
+  const rOwner = resolveSshTarget(singleOwner, owner);
+  assert.equal(rOwner.ok, true);
+  if (rOwner.ok) assert.equal(rOwner.isolation, "single_owner");
+
+  const rBob = resolveSshTarget(singleOwner, bob);
+  assert.equal(rBob.ok, false);
+  if (!rBob.ok) {
+    assert.equal(rBob.status, 403);
+    assert.match(rBob.error, /Shared SSH account access is denied/);
+  }
+
+  // Per-user user_map SSH host: each user gets their own isolated SSH alias + workdir
+  const mappedHost: SshHostConfig = {
+    id: "lab",
+    host: "lab-admin",
+    owner: "owner",
+    workspace_root: "/srv/workspaces",
+    user_map: {
+      bob: { host: "lab-bob", workdir: "/home/bob/runs" },
+    },
+  };
+  const rBobMapped = resolveSshTarget(mappedHost, bob);
+  assert.equal(rBobMapped.ok, true);
+  if (rBobMapped.ok) {
+    assert.equal(rBobMapped.isolation, "user_map");
+    assert.equal(rBobMapped.host, "lab-bob");
+    assert.equal(rBobMapped.workdir, "/home/bob/runs");
+  }
+
+  // Unowned SSH host: admin allowed, non-admin denied
+  const unowned: SshHostConfig = { id: "raw", host: "raw-box" };
+  assert.equal(resolveSshTarget(unowned, owner).ok, true);
+  assert.equal(resolveSshTarget(unowned, bob).ok, false);
+});
+
+test("resource ownership enforcement and admin-only provider mutation", () => {
+  const dir = mkTmpDir();
+  try {
+    const owner: Principal = { key_id: "k1", user: "owner", role: "admin", allowed_providers: ["*"] };
+    const bob: Principal = { key_id: "k2", user: "bob", role: "user", allowed_providers: ["*"] };
+    const alice: Principal = { key_id: "k3", user: "alice", role: "user", allowed_providers: ["*"] };
+
+    recordOwnership(dir, "colab:s1", "alice", { provider: "colab" });
+    assert.equal(checkOwnership(dir, "colab:s1", alice).allowed, true);
+    assert.equal(checkOwnership(dir, "colab:s1", owner).allowed, true);
+    const denied = checkOwnership(dir, "colab:s1", bob);
+    assert.equal(denied.allowed, false);
+    if (!denied.allowed) assert.equal(denied.status, 403);
+
+    // Unowned pre-existing pool resource denied to non-admin
+    assert.equal(checkOwnership(dir, "colab:legacy", bob).allowed, false);
+    assert.equal(checkOwnership(dir, "colab:legacy", owner).allowed, true);
+
+    // Admin-only provider add/remove
+    const cfg = loadComputeConfig(dir);
+    assert.equal(addSshProvider(cfg, { id: "box1", host: "box1" }, bob).status, 403);
+    const added = addSshProvider(cfg, { id: "box1", host: "box1", owner: "owner" }, owner);
+    assert.equal(added.ok, true);
+    assert.equal(loadComputeConfig(dir).ssh_hosts.length, 1);
+
+    assert.equal(removeSshProvider(cfg, { id: "box1" }, bob).status, 403);
+    assert.equal(removeSshProvider(cfg, { id: "box1" }, owner).ok, true);
+    assert.equal(loadComputeConfig(dir).ssh_hosts.length, 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("secret redaction masks gateway keys and provider tokens", () => {
+  const sample = [
+    "token=cgw_0123456789abcdef0123456789abcdef",
+    "Authorization: Bearer supersecretvalue123456",
+    "magpie=sk-magpie-abcdefgh12345678",
+    "kaggle=KGAT_abcdef1234567890",
+    '{"refresh_token": "very-secret-value"}',
+  ].join("\n");
+  const redacted = redactSecrets(sample);
+  assert.equal(redacted.includes("cgw_0123"), false);
+  assert.equal(redacted.includes("supersecretvalue"), false);
+  assert.equal(redacted.includes("sk-magpie-"), false);
+  assert.equal(redacted.includes("KGAT_"), false);
+  assert.equal(redacted.includes("very-secret-value"), false);
+});
+
+test("parseSshProbeOutput distinguishes unoccupied, partially_occupied (0% util + VRAM held), and busy GPUs", () => {
+  const sample = [
+    "gpu-box",
+    "80",
+    "451074 398987",
+    "===GPUS===",
+    "0, GPU-aaa, NVIDIA GeForce RTX 3090, 24576, 24113, 141, 38, 62",
+    "4, GPU-bbb, NVIDIA GeForce RTX 3090, 24576, 17, 24236, 0, 25",
+    "5, GPU-ccc, NVIDIA GeForce RTX 3090, 24576, 5260, 18994, 0, 24",
+    "===PROCS===",
+    "GPU-aaa, 3922609, python, 24090",
+    "GPU-ccc, 2738882, /usr/local/bin/ollama, 4980",
+  ].join("\n");
+
+  const parsed = parseSshProbeOutput(sample);
+  assert.equal(parsed.hostname, "gpu-box");
+  assert.equal(parsed.cpu_cores, 80);
+  assert.equal(parsed.devices.length, 3);
+  assert.equal(parsed.devices[0].state, "busy");
+  assert.equal(parsed.devices[1].state, "unoccupied_observed");
+  // GPU 5 has 0% util but ollama holds 4980 MiB -> MUST NOT be unoccupied_observed
+  assert.equal(parsed.devices[2].state, "partially_occupied");
+  assert.equal(parsed.devices[2].processes.length, 1);
+  assert.deepEqual(parsed.summary, {
+    total_gpus: 3,
+    unoccupied_observed: [4],
+    partially_occupied: [5],
+    busy: [0],
+  });
+});
+
+test("matchResources preserves interactive vs batch semantics, count, VRAM, and availability ranking", () => {
+  const inventory: ResourceInventory = {
+    ok: true,
+    observed_at: "2026-12-05T20:25:00.000Z",
+    providers: [
+      {
+        provider: "ssh:gpu-box",
+        type: "ssh",
+        mode: "interactive",
+        host: "gpu-box",
+        isolation: "single_owner",
+        status: "ready",
+        availability: "observed_live",
+        observed_at: "2026-12-05T20:25:00.000Z",
+        caveat: "shared host",
+        devices: [
+          {
+            index: 4,
+            name: "NVIDIA GeForce RTX 3090",
+            vram_gb: 24,
+            memory_total_mb: 24576,
+            memory_used_mb: 17,
+            memory_free_mb: 24236,
+            utilization_pct: 0,
+            processes: [],
+            state: "unoccupied_observed",
+          },
+          {
+            index: 5,
+            name: "NVIDIA GeForce RTX 3090",
+            vram_gb: 24,
+            memory_total_mb: 24576,
+            memory_used_mb: 5260,
+            memory_free_mb: 18994,
+            utilization_pct: 0,
+            processes: [{ pid: 123, process: "ollama", used_memory_mb: 4980 }],
+            state: "partially_occupied",
+          },
+        ],
+      },
+      {
+        provider: "colab",
+        type: "colab-pool",
+        mode: "interactive",
+        isolation: "per_session_vm",
+        status: "ready",
+        availability: "on_demand_unconfirmed",
+        observed_at: "2026-12-05T20:25:00.000Z",
+        caveat: "capacity confirmed on acquire",
+        accounts: [],
+        routes: [],
+        active_sessions: [],
+        catalog: COLAB_CATALOG.map((c) => ({ ...c, availability: "on_demand_unconfirmed", eligible_now: true })),
+      },
+      {
+        provider: "kaggle",
+        type: "kaggle-pool",
+        mode: "batch",
+        isolation: "per_job_container",
+        status: "ready",
+        availability: "batch_on_demand",
+        observed_at: "2026-12-05T20:25:00.000Z",
+        caveat: "batch only",
+        accounts: [],
+        active_jobs: [],
+        catalog: KAGGLE_CATALOG.map((c) => ({ ...c, availability: "batch_on_demand", eligible_now: true })),
+      },
+    ],
+  };
+
+  // 1. Interactive 20GB request ranks observed_live SSH GPU 4 ahead of Colab L4/A100 and excludes Kaggle
+  const m1 = matchResources(inventory, { min_vram_gb: 20, count: 1, mode: "interactive" });
+  assert.equal(m1.matches[0].provider, "ssh:gpu-box");
+  assert.deepEqual(m1.matches[0].suggested_device_indices, [4]);
+  assert.equal(m1.matches.some((m) => m.provider === "kaggle"), false);
+
+  // 2. Requesting 2x T4 in batch mode matches Kaggle T4x2, NOT single-GPU Colab T4
+  const m2 = matchResources(inventory, { gpu: "T4", count: 2, mode: "batch" });
+  assert.equal(m2.matches.length, 1);
+  assert.equal(m2.matches[0].provider, "kaggle");
+  assert.equal(m2.matches[0].card, "T4x2");
+
+  // 3. Requesting 2x 3090 with 16GB free: excluded by default (only 1 unoccupied), included with include_partially_occupied
+  const m3Strict = matchResources(inventory, { gpu: "3090", min_vram_gb: 16, count: 2, mode: "interactive" });
+  assert.equal(m3Strict.matches.length, 0);
+  const m3Partial = matchResources(inventory, {
+    gpu: "3090",
+    min_vram_gb: 16,
+    count: 2,
+    mode: "interactive",
+    include_partially_occupied: true,
+  });
+  assert.equal(m3Partial.matches.length, 1);
+  assert.deepEqual(m3Partial.matches[0].suggested_device_indices, [4, 5]);
+});

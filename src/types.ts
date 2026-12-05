@@ -1,0 +1,456 @@
+// Shared domain types for `compute` (Compute Gateway).
+
+// --- Auth & Principals ---
+
+export type Role = "admin" | "user";
+
+export interface Principal {
+  key_id: string;
+  user: string;
+  role: Role;
+  allowed_providers: string[];
+}
+
+export interface KeyRecord {
+  id: string;
+  user: string;
+  role: Role;
+  allowed_providers: string[];
+  label?: string;
+  token_sha256: string;
+  created_at: string;
+}
+
+export type PublicKeyRecord = Omit<KeyRecord, "token_sha256">;
+
+export interface CreatedKey extends PublicKeyRecord {
+  token: string;
+}
+
+export interface CreateKeyInput {
+  user: string;
+  role?: Role;
+  allowed_providers?: string[];
+  label?: string;
+}
+
+export type AuthResult =
+  | { ok: true; principal: Principal }
+  | { ok: false; status: number; error: string };
+
+export type RevokeKeyResult =
+  | { ok: true; revoked: string }
+  | { ok: false; error: string };
+
+// --- Provider Configuration & Isolation ---
+
+export type SshIsolationMode = "user_map" | "single_owner" | "admin_only";
+
+export interface SshUserMapObject {
+  host: string;
+  workdir?: string;
+}
+
+export type SshUserMapEntry = string | SshUserMapObject;
+
+export interface SshHostConfig {
+  id: string;
+  host: string;
+  description?: string;
+  owner?: string;
+  workspace_root?: string;
+  user_map?: Record<string, SshUserMapEntry>;
+}
+
+export interface ComputeConfig {
+  state_dir: string;
+  config_path: string;
+  ssh_hosts: SshHostConfig[];
+  colab_enabled: boolean;
+  kaggle_enabled: boolean;
+  colab_pool_bin: string;
+  kaggle_pool_bin: string;
+}
+
+export type ResolvedSshTarget =
+  | { ok: true; host: string; workdir: string | null; isolation: SshIsolationMode }
+  | { ok: false; status: number; error: string };
+
+export interface AddSshProviderInput {
+  id: string;
+  host: string;
+  description?: string;
+  owner?: string;
+  user_map?: Record<string, SshUserMapEntry> | null;
+  workspace_root?: string;
+}
+
+export interface RemoveSshProviderInput {
+  id: string;
+}
+
+// --- Ownership & Subprocess Execution ---
+
+export interface OwnershipRecord {
+  owner: string;
+  created_at: string;
+  provider?: string;
+  card?: string;
+  kind?: string;
+  op_id?: string;
+  kernel_ref?: string;
+}
+
+export type OwnershipCheckResult =
+  | { allowed: true; owner: string | null }
+  | { allowed: false; status: number; owner?: string | null; error: string };
+
+export interface CmdResult {
+  ok: boolean;
+  code: number;
+  stdout: string;
+  stderr: string;
+  provider?: string;
+  isolation?: SshIsolationMode;
+}
+
+export interface ErrorResult {
+  ok: false;
+  status?: number;
+  error: string;
+}
+
+export interface AsyncOpStarted {
+  ok: true;
+  async: true;
+  op_id: string;
+  status: "running";
+  provider: string;
+  owner: string | null;
+  poll_with: string;
+}
+
+export interface AsyncOpState {
+  op_id: string;
+  kind: string;
+  provider: string;
+  owner: string | null;
+  status: "running" | "completed" | "failed";
+  started_at: string;
+  finished_at: string | null;
+  exit_code?: number | null;
+  result: unknown;
+  [key: string]: unknown;
+}
+
+// --- Provider Discovery & Active Compute ---
+
+export interface ColabAccountInfo {
+  name: string;
+  ok?: boolean;
+  balance?: number;
+  balance_cu?: number;
+  active?: number;
+  eligible_gpus?: string[];
+  error?: string | null;
+  [key: string]: unknown;
+}
+
+export interface ColabRouteInfo {
+  name: string;
+  type: string;
+  ok: boolean;
+  detail?: string;
+}
+
+export interface KaggleAccountInfo {
+  name: string;
+  username?: string;
+  ok?: boolean;
+  error?: string | null;
+  quota?: string;
+  [key: string]: unknown;
+}
+
+export interface ProviderSummary {
+  provider: string;
+  type: "ssh" | "colab-pool" | "kaggle-pool";
+  status: string;
+  host?: string;
+  isolation?: SshIsolationMode;
+  workdir?: string;
+  owner?: string;
+  description?: string;
+  summary?: string[] | string;
+  accounts?: ColabAccountInfo[] | KaggleAccountInfo[];
+  routes?: ColabRouteInfo[];
+  accelerators?: string[];
+  error?: string | null;
+}
+
+export interface ActiveComputeList {
+  ssh: Array<{ id: string; host: string; isolation: SshIsolationMode; persistent: true }>;
+  colab: Array<Record<string, unknown> & { owner: string | null }>;
+  kaggle: Array<Record<string, unknown> & { owner: string | null }>;
+  async_ops: Array<{
+    op_id: string;
+    kind: string;
+    provider: string;
+    status: string;
+    owner: string | null;
+    started_at: string;
+  }>;
+}
+
+// --- Resource Inventory & Matching ---
+
+export type ExecutionMode = "interactive" | "batch";
+export type MatchMode = ExecutionMode | "any";
+export type AvailabilityKind =
+  | "observed_live"
+  | "on_demand_unconfirmed"
+  | "batch_on_demand"
+  | "unknown";
+
+export type GpuDeviceState = "unoccupied_observed" | "partially_occupied" | "busy";
+
+export interface GpuProcess {
+  pid: number | null;
+  process: string;
+  used_memory_mb: number;
+}
+
+export interface GpuDevice {
+  index: number;
+  name: string;
+  vram_gb: number;
+  memory_total_mb: number;
+  memory_used_mb: number;
+  memory_free_mb: number;
+  utilization_pct: number;
+  temperature_c?: number;
+  processes: GpuProcess[];
+  state: GpuDeviceState;
+}
+
+export interface SshGpuSummary {
+  total_gpus: number;
+  unoccupied_observed: number[];
+  partially_occupied: number[];
+  busy: number[];
+}
+
+export interface ParsedSshProbe {
+  hostname: string;
+  cpu_cores: number;
+  ram_total_mb: number;
+  ram_available_mb: number;
+  devices: GpuDevice[];
+  summary: SshGpuSummary;
+}
+
+export interface SshResourceProvider {
+  provider: string;
+  type: "ssh";
+  mode: "interactive";
+  host: string;
+  hostname?: string;
+  isolation: SshIsolationMode;
+  workdir?: string;
+  description?: string;
+  status: "ready" | "unreachable";
+  availability: "observed_live" | "unknown";
+  observed_at: string;
+  caveat?: string;
+  cpu_cores?: number;
+  ram_total_mb?: number;
+  ram_available_mb?: number;
+  summary?: SshGpuSummary;
+  devices?: GpuDevice[];
+  error?: string;
+}
+
+export interface ColabCatalogItem {
+  card: string;
+  name: string;
+  accelerator_type: "gpu" | "tpu" | "cpu";
+  count: number;
+  vram_gb: number | null;
+  requires_paid: boolean;
+}
+
+export interface ColabCatalogEntry extends ColabCatalogItem {
+  availability: "on_demand_unconfirmed";
+  eligible_now: boolean;
+}
+
+export interface ColabResourceProvider {
+  provider: "colab";
+  type: "colab-pool";
+  mode: "interactive";
+  isolation: "per_session_vm";
+  status: "ready" | "no_healthy_accounts" | "unavailable";
+  availability: "on_demand_unconfirmed";
+  observed_at: string;
+  caveat: string;
+  accounts: ColabAccountInfo[];
+  routes: ColabRouteInfo[];
+  active_sessions: Array<Record<string, unknown> & { owner: string | null }>;
+  catalog: ColabCatalogEntry[];
+  error?: string;
+}
+
+export interface KaggleCatalogItem {
+  card: string;
+  name: string;
+  accelerator_type: "gpu" | "tpu" | "cpu";
+  count: number;
+  vram_gb: number | null;
+  total_vram_gb: number | null;
+}
+
+export interface KaggleCatalogEntry extends KaggleCatalogItem {
+  availability: "batch_on_demand";
+  eligible_now: boolean;
+}
+
+export interface KaggleResourceProvider {
+  provider: "kaggle";
+  type: "kaggle-pool";
+  mode: "batch";
+  isolation: "per_job_container";
+  status: "ready" | "no_healthy_accounts" | "unavailable";
+  availability: "batch_on_demand";
+  observed_at: string;
+  caveat: string;
+  accounts: KaggleAccountInfo[];
+  active_jobs: Array<Record<string, unknown> & { owner: string | null }>;
+  catalog: KaggleCatalogEntry[];
+  error?: string;
+}
+
+export type ResourceProvider =
+  | SshResourceProvider
+  | ColabResourceProvider
+  | KaggleResourceProvider;
+
+export interface ResourceInventory {
+  ok: true;
+  observed_at: string;
+  providers: ResourceProvider[];
+}
+
+export interface MatchQuery {
+  gpu?: string;
+  min_vram_gb?: number;
+  count?: number;
+  mode?: MatchMode;
+  include_partially_occupied?: boolean;
+}
+
+export interface ResourceMatch {
+  rank: 1 | 2 | 3;
+  provider: string;
+  type: "ssh" | "colab-pool" | "kaggle-pool";
+  mode: ExecutionMode;
+  availability: Exclude<AvailabilityKind, "unknown">;
+  card?: string;
+  matched_count: number;
+  available_matching_count?: number;
+  gpu_model: string;
+  vram_gb_per_device: number | null;
+  min_free_vram_mb?: number;
+  suggested_device_indices?: number[];
+  suggested_env?: string;
+  reason: string;
+  caveat: string;
+  next_command: string;
+}
+
+export interface MatchResult {
+  ok: true;
+  query: {
+    gpu: string | null;
+    min_vram_gb: number | null;
+    count: number;
+    mode: MatchMode;
+    include_partially_occupied: boolean;
+  };
+  observed_at: string;
+  matches: ResourceMatch[];
+}
+
+// --- Operation Inputs & MCP Contracts ---
+
+export interface AcquireInput {
+  provider?: string;
+  card?: string;
+  session?: string;
+  probe?: boolean;
+  async_mode?: boolean | null;
+  // Cross-provider match fields
+  gpu?: string;
+  min_vram_gb?: number;
+  count?: number;
+  mode?: MatchMode;
+  dry_run?: boolean;
+  include_partially_occupied?: boolean;
+}
+
+export interface ExecInput {
+  provider?: string;
+  target?: string;
+  command?: string;
+  card?: string;
+  wait?: boolean;
+  async_mode?: boolean;
+  timeout_sec?: number;
+}
+
+export interface StatusInput {
+  op_id?: string;
+  provider?: string;
+  target?: string;
+}
+
+export interface LogsInput {
+  provider?: string;
+  target?: string;
+  tail?: number;
+}
+
+export interface PullInput {
+  provider?: string;
+  target?: string;
+  file?: string | null;
+}
+
+export interface ReleaseInput {
+  provider?: string;
+  target?: string;
+}
+
+export interface ActionResponse {
+  ok?: boolean;
+  status?: number | string;
+  error?: string;
+  [key: string]: unknown;
+}
+
+export interface McpToolDefinition {
+  name: string;
+  description: string;
+  inputSchema: {
+    type: "object";
+    required?: string[];
+    properties: Record<string, { type: string; description: string }>;
+    additionalProperties: false;
+  };
+}
+
+export interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}

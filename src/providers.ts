@@ -1,0 +1,931 @@
+// Compute provider adapters for SSH GPU servers, Colab (via colab-pool),
+// and Kaggle (via kaggle-pool).
+//
+// Security & isolation guarantees:
+// - Server-side principal identity (from authenticated Bearer token, never client input)
+// - Per-key provider allowlist enforcement
+// - Real SSH account isolation: requires per-user user_map or single-owner match
+//   (no arbitrary shared SSH account access for non-owners)
+// - Per-user ownership enforcement for Colab VMs, Kaggle batch jobs, and async ops
+// - Secret redaction across stdout, stderr, and persisted async op results
+
+import { execFile, spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { promisify } from "node:util";
+import { isProviderAllowed } from "./auth.js";
+import type {
+  AcquireInput,
+  ActionResponse,
+  ActiveComputeList,
+  AddSshProviderInput,
+  AsyncOpStarted,
+  AsyncOpState,
+  CmdResult,
+  ColabAccountInfo,
+  ColabRouteInfo,
+  ComputeConfig,
+  ExecInput,
+  KaggleAccountInfo,
+  LogsInput,
+  OwnershipCheckResult,
+  OwnershipRecord,
+  Principal,
+  ProviderSummary,
+  PullInput,
+  ReleaseInput,
+  RemoveSshProviderInput,
+  ResolvedSshTarget,
+  SshHostConfig,
+  StatusInput,
+} from "./types.js";
+
+const execFileAsync = promisify(execFile);
+
+const SECRET_PATTERNS: readonly RegExp[] = [
+  /cgw_[a-f0-9]{16,}/gi,
+  /sk-magpie-[A-Za-z0-9_-]{8,}/g,
+  /Bearer\s+[A-Za-z0-9._~+/=-]{12,}/gi,
+  /gh[opsu]_[A-Za-z0-9_]{16,}/g,
+  /ya29\.[A-Za-z0-9._-]{20,}/g,
+  /KGAT_[A-Za-z0-9_-]{12,}/g,
+  /"(?:access_token|refresh_token|secret|api_key|token|token_sha256)"\s*:\s*"[^"]+"/gi,
+];
+
+export function redactSecrets(text: string): string {
+  if (!text || typeof text !== "string") return text;
+  let out = text;
+  for (const re of SECRET_PATTERNS) {
+    out = out.replace(re, "[REDACTED]");
+  }
+  return out;
+}
+
+export function realHome(): string {
+  return process.env.COMPUTE_REAL_HOME || os.homedir();
+}
+
+export function getStateDir(overrideDir: string | null = null): string {
+  const dir =
+    overrideDir ||
+    process.env.COMPUTE_STATE_DIR ||
+    path.join(realHome(), ".config", "compute");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+function opsDir(stateDir: string): string {
+  const dir = path.join(stateDir, "ops");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return dir;
+}
+
+function ownershipPath(stateDir: string): string {
+  return path.join(stateDir, "ownership.json");
+}
+
+export function loadOwnership(stateDir: string): Record<string, OwnershipRecord> {
+  const p = ownershipPath(stateDir);
+  if (!fs.existsSync(p)) return {};
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(p, "utf8"));
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, OwnershipRecord>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveOwnership(stateDir: string, map: Record<string, OwnershipRecord>): void {
+  const p = ownershipPath(stateDir);
+  const tmp = `${p}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(map, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, p);
+}
+
+export function recordOwnership(
+  stateDir: string,
+  resourceKey: string,
+  owner: string,
+  meta: Partial<OwnershipRecord> = {}
+): void {
+  if (!owner) return;
+  const map = loadOwnership(stateDir);
+  map[resourceKey] = {
+    owner,
+    created_at: new Date().toISOString(),
+    ...meta,
+  };
+  saveOwnership(stateDir, map);
+}
+
+export function clearOwnership(stateDir: string, resourceKey: string): void {
+  const map = loadOwnership(stateDir);
+  if (resourceKey in map) {
+    delete map[resourceKey];
+    saveOwnership(stateDir, map);
+  }
+}
+
+export function checkOwnership(
+  stateDir: string,
+  resourceKey: string,
+  principal: Principal | null | undefined
+): OwnershipCheckResult {
+  const map = loadOwnership(stateDir);
+  const rec = map[resourceKey];
+  if (!principal) {
+    return { allowed: false, status: 401, error: "Authentication required" };
+  }
+  if (!rec) {
+    // Unowned pre-existing pool resource: only admin may touch it.
+    if (principal.role === "admin") return { allowed: true, owner: null };
+    return {
+      allowed: false,
+      status: 403,
+      owner: null,
+      error: `Permission denied: '${resourceKey}' is not owned by '${principal.user}'.`,
+    };
+  }
+  if (principal.role === "admin" || rec.owner === principal.user) {
+    return { allowed: true, owner: rec.owner };
+  }
+  return {
+    allowed: false,
+    status: 403,
+    owner: rec.owner,
+    error: `Permission denied: resource '${resourceKey}' is owned by '${rec.owner}', not '${principal.user}'.`,
+  };
+}
+
+function baseEnv(extraEnv: Record<string, string> = {}): NodeJS.ProcessEnv {
+  const home = realHome();
+  const localBin = path.join(home, ".local", "bin");
+  const curPath = process.env.PATH || "/usr/local/bin:/usr/bin:/bin";
+  const mergedPath = curPath.split(":").includes(localBin) ? curPath : `${localBin}:${curPath}`;
+  return {
+    ...process.env,
+    HOME: home,
+    PATH: mergedPath,
+    ...extraEnv,
+  };
+}
+
+interface ExecFileError extends Error {
+  code?: number | string;
+  stdout?: string;
+  stderr?: string;
+}
+
+export async function runCmd(
+  cmd: string,
+  args: string[],
+  { timeoutMs = 120_000, env = {} }: { timeoutMs?: number; env?: Record<string, string> } = {}
+): Promise<CmdResult> {
+  try {
+    const { stdout, stderr } = await execFileAsync(cmd, args, {
+      timeout: timeoutMs,
+      maxBuffer: 4 * 1024 * 1024,
+      env: baseEnv(env),
+    });
+    return {
+      ok: true,
+      code: 0,
+      stdout: redactSecrets((stdout || "").trim()),
+      stderr: redactSecrets((stderr || "").trim()),
+    };
+  } catch (err) {
+    const e = err as ExecFileError;
+    return {
+      ok: false,
+      code: typeof e.code === "number" ? e.code : 1,
+      stdout: redactSecrets((e.stdout || "").trim()),
+      stderr: redactSecrets((e.stderr || e.message || "").trim()),
+    };
+  }
+}
+
+interface ProvidersFileShape {
+  ssh_hosts?: Array<string | SshHostConfig>;
+  colab_enabled?: boolean;
+  kaggle_enabled?: boolean;
+  colab_pool_bin?: string;
+  kaggle_pool_bin?: string;
+}
+
+export function loadComputeConfig(stateDir: string): ComputeConfig {
+  const cfgPath = process.env.COMPUTE_CONFIG || path.join(stateDir, "providers.json");
+  let fileCfg: ProvidersFileShape = {};
+  if (fs.existsSync(cfgPath)) {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
+      if (parsed && typeof parsed === "object") {
+        fileCfg = parsed as ProvidersFileShape;
+      }
+    } catch {
+      fileCfg = {};
+    }
+  }
+
+  const hostMap = new Map<string, SshHostConfig>();
+  for (const h of fileCfg.ssh_hosts || []) {
+    const e: SshHostConfig = typeof h === "string" ? { id: h, host: h } : h;
+    if (e?.id && e?.host) hostMap.set(e.id, e);
+  }
+
+  return {
+    state_dir: stateDir,
+    config_path: cfgPath,
+    ssh_hosts: [...hostMap.values()],
+    colab_enabled: fileCfg.colab_enabled ?? true,
+    kaggle_enabled: fileCfg.kaggle_enabled ?? true,
+    colab_pool_bin: fileCfg.colab_pool_bin || process.env.COLAB_POOL_BIN || "colab-pool",
+    kaggle_pool_bin: fileCfg.kaggle_pool_bin || process.env.KAGGLE_POOL_BIN || "kaggle-pool",
+  };
+}
+
+// Resolve an SSH provider for a specific authenticated principal.
+// Enforces actual execution isolation:
+// 1) Provider allowlist on the principal's key.
+// 2) If user_map[principal.user] is defined, use that user's dedicated SSH host/alias & workdir.
+// 3) Otherwise, require single-owner match (entry.owner === principal.user), or admin if unowned.
+//    Non-owners are NEVER given arbitrary access to a shared SSH account.
+export function resolveSshTarget(entry: SshHostConfig, principal: Principal): ResolvedSshTarget {
+  const providerId = `ssh:${entry.id}`;
+  if (!isProviderAllowed(principal, providerId)) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use '${providerId}'.`,
+    };
+  }
+
+  const mapped = entry.user_map?.[principal.user];
+  if (mapped) {
+    const host = typeof mapped === "string" ? mapped : mapped.host;
+    const workdir =
+      (typeof mapped === "object" && mapped.workdir) ||
+      (entry.workspace_root ? path.posix.join(entry.workspace_root, principal.user) : null);
+    if (!host || /\s/.test(host) || host.startsWith("-")) {
+      return { ok: false, status: 500, error: `Invalid user_map SSH host for '${principal.user}'` };
+    }
+    return { ok: true, host, workdir, isolation: "user_map" };
+  }
+
+  if (entry.owner) {
+    if (principal.user === entry.owner) {
+      const workdir = entry.workspace_root
+        ? path.posix.join(entry.workspace_root, principal.user)
+        : null;
+      return { ok: true, host: entry.host, workdir, isolation: "single_owner" };
+    }
+    return {
+      ok: false,
+      status: 403,
+      error: `SSH provider '${providerId}' is single-owner ('${entry.owner}') and has no isolated user_map entry for '${principal.user}'. Shared SSH account access is denied.`,
+    };
+  }
+
+  // No explicit owner and no user_map: only admin may use the default SSH host.
+  if (principal.role === "admin") {
+    const workdir = entry.workspace_root
+      ? path.posix.join(entry.workspace_root, principal.user)
+      : null;
+    return { ok: true, host: entry.host, workdir, isolation: "admin_only" };
+  }
+
+  return {
+    ok: false,
+    status: 403,
+    error: `SSH provider '${providerId}' has no owner or user_map for '${principal.user}'. Shared SSH account access is denied.`,
+  };
+}
+
+function shellQuote(s: string): string {
+  return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+function wrapWithWorkdir(command: string, workdir: string | null): string {
+  if (!workdir) return command;
+  const q = shellQuote(workdir);
+  return `mkdir -p ${q} && cd ${q} && ${command}`;
+}
+
+export function addSshProvider(
+  cfg: ComputeConfig,
+  { id, host, description = "", owner = "", user_map = null, workspace_root = "" }: AddSshProviderInput,
+  principal: Principal | null | undefined
+): ActionResponse {
+  if (!principal || principal.role !== "admin") {
+    return { ok: false, status: 403, error: "Admin role required to add compute providers" };
+  }
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(id || "")) {
+    return { ok: false, status: 400, error: "Invalid provider id (use letters, digits, -, _)" };
+  }
+  if (!host || /\s/.test(host) || host.startsWith("-")) {
+    return { ok: false, status: 400, error: "Invalid SSH host alias" };
+  }
+  if (workspace_root && (/[\r\n]/.test(workspace_root) || !workspace_root.startsWith("/"))) {
+    return { ok: false, status: 400, error: "workspace_root must be an absolute POSIX path" };
+  }
+
+  const p = cfg.config_path;
+  fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
+  let fileCfg: ProvidersFileShape = {};
+  if (fs.existsSync(p)) {
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(p, "utf8"));
+      if (parsed && typeof parsed === "object") fileCfg = parsed as ProvidersFileShape;
+    } catch {}
+  }
+
+  const effectiveOwner = owner || principal.user;
+  const entry: SshHostConfig = {
+    id,
+    host,
+    owner: effectiveOwner,
+    ...(description ? { description } : {}),
+    ...(workspace_root ? { workspace_root } : {}),
+    ...(user_map && typeof user_map === "object" ? { user_map } : {}),
+  };
+
+  const hosts = Array.isArray(fileCfg.ssh_hosts) ? fileCfg.ssh_hosts : [];
+  const filtered = hosts.filter((h) => (typeof h === "string" ? h : h?.id) !== id);
+  filtered.push(entry);
+  fileCfg.ssh_hosts = filtered;
+
+  const tmp = `${p}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, p);
+  return { ok: true, provider: `ssh:${id}`, ...entry, config_path: p };
+}
+
+export function removeSshProvider(
+  cfg: ComputeConfig,
+  { id }: RemoveSshProviderInput,
+  principal: Principal | null | undefined
+): ActionResponse {
+  if (!principal || principal.role !== "admin") {
+    return { ok: false, status: 403, error: "Admin role required to remove compute providers" };
+  }
+  const p = cfg.config_path;
+  if (!fs.existsSync(p)) return { ok: false, status: 404, error: `Config file ${p} does not exist` };
+  let fileCfg: ProvidersFileShape = {};
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(p, "utf8"));
+    if (parsed && typeof parsed === "object") fileCfg = parsed as ProvidersFileShape;
+  } catch {
+    return { ok: false, status: 500, error: "Invalid providers.json" };
+  }
+  const hosts = Array.isArray(fileCfg.ssh_hosts) ? fileCfg.ssh_hosts : [];
+  const next = hosts.filter((h) => (typeof h === "string" ? h : h?.id) !== id);
+  if (next.length === hosts.length) {
+    return { ok: false, status: 404, error: `SSH provider '${id}' not found in providers.json` };
+  }
+  fileCfg.ssh_hosts = next;
+  const tmp = `${p}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, p);
+  return { ok: true, removed: `ssh:${id}` };
+}
+
+interface StartAsyncOpParams {
+  kind: string;
+  provider: string;
+  owner: string | null;
+  cmd: string;
+  args: string[];
+  extraMeta?: Record<string, unknown>;
+  onDoneRecordResource?: ((parsed: Record<string, unknown>) => string | null) | null;
+}
+
+function startAsyncOp(
+  stateDir: string,
+  { kind, provider, owner, cmd, args, extraMeta = {}, onDoneRecordResource = null }: StartAsyncOpParams
+): AsyncOpStarted {
+  const opId = `op-${crypto.randomBytes(6).toString("hex")}`;
+  const opFile = path.join(opsDir(stateDir), `${opId}.json`);
+  const initial: AsyncOpState = {
+    op_id: opId,
+    kind,
+    provider,
+    owner: owner || null,
+    status: "running",
+    started_at: new Date().toISOString(),
+    finished_at: null,
+    result: null,
+    ...extraMeta,
+  };
+  fs.writeFileSync(opFile, JSON.stringify(initial, null, 2), { mode: 0o600 });
+  if (owner) recordOwnership(stateDir, `op:${opId}`, owner, { kind, provider });
+
+  const child = spawn(cmd, args, {
+    env: baseEnv(),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let stdout = "";
+  let stderr = "";
+  child.stdout.on("data", (d: Buffer) => {
+    if (stdout.length < 2 * 1024 * 1024) stdout += d.toString("utf8");
+  });
+  child.stderr.on("data", (d: Buffer) => {
+    if (stderr.length < 2 * 1024 * 1024) stderr += d.toString("utf8");
+  });
+
+  child.on("close", (code) => {
+    let parsed: Record<string, unknown> | null = null;
+    try {
+      const val: unknown = JSON.parse(stdout.trim());
+      if (val && typeof val === "object") parsed = val as Record<string, unknown>;
+    } catch {}
+    const ok = code === 0 && (parsed ? parsed.ok !== false : true);
+    const doneState: AsyncOpState = {
+      ...initial,
+      status: ok ? "completed" : "failed",
+      exit_code: code,
+      finished_at: new Date().toISOString(),
+      result: parsed
+        ? (JSON.parse(redactSecrets(JSON.stringify(parsed))) as unknown)
+        : {
+            ok,
+            code,
+            stdout: redactSecrets(stdout.trim().slice(-8000)),
+            stderr: redactSecrets(stderr.trim().slice(-4000)),
+          },
+    };
+    const tmp = `${opFile}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(doneState, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, opFile);
+
+    if (ok && owner && onDoneRecordResource && parsed) {
+      const key = onDoneRecordResource(parsed);
+      if (key) recordOwnership(stateDir, key, owner, { provider, op_id: opId });
+    }
+  });
+
+  child.on("error", (err) => {
+    const doneState: AsyncOpState = {
+      ...initial,
+      status: "failed",
+      finished_at: new Date().toISOString(),
+      result: { ok: false, error: redactSecrets(err.message) },
+    };
+    fs.writeFileSync(opFile, JSON.stringify(doneState, null, 2), { mode: 0o600 });
+  });
+
+  return {
+    ok: true,
+    async: true,
+    op_id: opId,
+    status: "running",
+    provider,
+    owner: owner || null,
+    poll_with: `compute status ${opId}`,
+  };
+}
+
+export function getAsyncOpStatus(
+  stateDir: string,
+  opId: string,
+  principal: Principal
+): ActionResponse {
+  if (!/^op-[a-f0-9]{12}$/.test(opId || "")) {
+    return { ok: false, status: 400, error: `Invalid op_id '${opId}'` };
+  }
+  const ownCheck = checkOwnership(stateDir, `op:${opId}`, principal);
+  if (!ownCheck.allowed) return { ok: false, status: ownCheck.status, error: ownCheck.error };
+
+  const opFile = path.join(opsDir(stateDir), `${opId}.json`);
+  if (!fs.existsSync(opFile)) {
+    return { ok: false, status: 404, error: `Operation '${opId}' not found` };
+  }
+  try {
+    return JSON.parse(fs.readFileSync(opFile, "utf8")) as ActionResponse;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 500, error: `Could not read op state: ${msg}` };
+  }
+}
+
+export async function discoverProviders(
+  cfg: ComputeConfig,
+  principal: Principal
+): Promise<ProviderSummary[]> {
+  const providers: ProviderSummary[] = [];
+
+  for (const entry of cfg.ssh_hosts) {
+    const resolved = resolveSshTarget(entry, principal);
+    if (!resolved.ok) continue;
+
+    const probe = await runCmd(
+      "ssh",
+      [
+        "-o", "ConnectTimeout=6",
+        "-o", "BatchMode=yes",
+        resolved.host,
+        "hostname && (nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu --format=csv,noheader 2>/dev/null || echo CPU-only)",
+      ],
+      { timeoutMs: 12_000 }
+    );
+    providers.push({
+      provider: `ssh:${entry.id}`,
+      type: "ssh",
+      host: resolved.host,
+      isolation: resolved.isolation,
+      ...(resolved.workdir ? { workdir: resolved.workdir } : {}),
+      ...(entry.owner ? { owner: entry.owner } : {}),
+      ...(entry.description ? { description: entry.description } : {}),
+      status: probe.ok ? "ready" : "unreachable",
+      summary: probe.ok ? probe.stdout.split("\n").filter(Boolean) : probe.stderr.slice(0, 200),
+    });
+  }
+
+  if (cfg.colab_enabled && isProviderAllowed(principal, "colab")) {
+    const r = await runCmd(cfg.colab_pool_bin, ["doctor", "--json"], { timeoutMs: 25_000 });
+    let detail: { accounts?: ColabAccountInfo[]; routes?: ColabRouteInfo[] } | null = null;
+    try {
+      detail = JSON.parse(r.stdout) as { accounts?: ColabAccountInfo[]; routes?: ColabRouteInfo[] };
+    } catch {}
+    providers.push({
+      provider: "colab",
+      type: "colab-pool",
+      status: r.ok && detail ? "ready" : "unavailable",
+      accounts: detail?.accounts || [],
+      routes: detail?.routes || [],
+      error: r.ok ? null : (r.stderr || r.stdout).slice(0, 200),
+    });
+  }
+
+  if (cfg.kaggle_enabled && isProviderAllowed(principal, "kaggle")) {
+    const r = await runCmd(cfg.kaggle_pool_bin, ["doctor", "--json"], { timeoutMs: 20_000 });
+    let detail: { accounts?: KaggleAccountInfo[] } | null = null;
+    try {
+      detail = JSON.parse(r.stdout) as { accounts?: KaggleAccountInfo[] };
+    } catch {}
+    providers.push({
+      provider: "kaggle",
+      type: "kaggle-pool",
+      status: r.ok && detail ? "ready" : "unavailable",
+      accounts: detail?.accounts || [],
+      accelerators: ["T4x2", "TPUv5e8", "CPU"],
+      error: r.ok ? null : (r.stderr || r.stdout).slice(0, 200),
+    });
+  }
+
+  return providers;
+}
+
+export async function listActiveCompute(
+  cfg: ComputeConfig,
+  principal: Principal
+): Promise<ActiveComputeList> {
+  const ownMap = loadOwnership(cfg.state_dir);
+  const out: ActiveComputeList = { ssh: [], colab: [], kaggle: [], async_ops: [] };
+
+  for (const entry of cfg.ssh_hosts) {
+    const resolved = resolveSshTarget(entry, principal);
+    if (resolved.ok) {
+      out.ssh.push({
+        id: `ssh:${entry.id}`,
+        host: resolved.host,
+        isolation: resolved.isolation,
+        persistent: true,
+      });
+    }
+  }
+
+  if (cfg.colab_enabled && isProviderAllowed(principal, "colab")) {
+    const r = await runCmd(cfg.colab_pool_bin, ["ps", "--json"], { timeoutMs: 20_000 });
+    if (r.ok) {
+      try {
+        const items = JSON.parse(r.stdout) as Array<Record<string, unknown>>;
+        out.colab = items
+          .map((it) => ({
+            ...it,
+            owner: ownMap[`colab:${String(it.session ?? "")}`]?.owner || null,
+          }))
+          .filter((it) => principal.role === "admin" || it.owner === principal.user);
+      } catch {}
+    }
+  }
+
+  if (cfg.kaggle_enabled && isProviderAllowed(principal, "kaggle")) {
+    const r = await runCmd(cfg.kaggle_pool_bin, ["ps", "--no-refresh", "--json"], {
+      timeoutMs: 15_000,
+    });
+    if (r.ok) {
+      try {
+        const items = JSON.parse(r.stdout) as Array<Record<string, unknown>>;
+        out.kaggle = items
+          .map((it) => ({
+            ...it,
+            owner: ownMap[`kaggle:${String(it.job_id ?? "")}`]?.owner || null,
+          }))
+          .filter((it) => principal.role === "admin" || it.owner === principal.user);
+      } catch {}
+    }
+  }
+
+  const dir = opsDir(cfg.state_dir);
+  if (fs.existsSync(dir)) {
+    const files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).slice(-20);
+    for (const f of files) {
+      try {
+        const op = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8")) as AsyncOpState;
+        if (principal.role === "admin" || op.owner === principal.user) {
+          out.async_ops.push({
+            op_id: op.op_id,
+            kind: op.kind,
+            provider: op.provider,
+            status: op.status,
+            owner: op.owner,
+            started_at: op.started_at,
+          });
+        }
+      } catch {}
+    }
+  }
+
+  return out;
+}
+
+export async function acquireCompute(
+  cfg: ComputeConfig,
+  { provider = "colab", card = "T4", session, probe = false, async_mode = null }: AcquireInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (!isProviderAllowed(principal, provider)) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use provider '${provider}'.`,
+    };
+  }
+
+  if (provider === "colab") {
+    if (!cfg.colab_enabled) return { ok: false, status: 400, error: "Colab provider is disabled" };
+    const args = ["grab", card, "--json"];
+    if (session) args.push("-s", session);
+    if (probe) args.push("--probe");
+
+    const slowCards = new Set(["A100", "A100-80G", "A100-HM", "H100", "G4", "V6E1", "T4-HM"]);
+    const useAsync =
+      async_mode !== null && async_mode !== undefined
+        ? Boolean(async_mode)
+        : slowCards.has(String(card).toUpperCase());
+
+    if (useAsync) {
+      const started = startAsyncOp(cfg.state_dir, {
+        kind: "acquire",
+        provider: "colab",
+        owner: principal.user,
+        cmd: cfg.colab_pool_bin,
+        args,
+        extraMeta: { card, session: session || null },
+        onDoneRecordResource: (parsed) =>
+          typeof parsed.session === "string" && !parsed.stopped ? `colab:${parsed.session}` : null,
+      });
+      return { ...started };
+    }
+
+    const r = await runCmd(cfg.colab_pool_bin, args, { timeoutMs: 120_000 });
+    try {
+      const parsed = JSON.parse(r.stdout) as ActionResponse & { session?: string; stopped?: boolean };
+      if (parsed.ok && parsed.session && !parsed.stopped) {
+        recordOwnership(cfg.state_dir, `colab:${parsed.session}`, principal.user, {
+          provider: "colab",
+          card,
+        });
+      }
+      return parsed;
+    } catch {
+      return { ok: r.ok, stdout: r.stdout.slice(-1000), stderr: r.stderr.slice(-1000) };
+    }
+  }
+
+  if (provider.startsWith("ssh:")) {
+    const id = provider.slice(4);
+    const match = cfg.ssh_hosts.find((h) => h.id === id);
+    if (!match) return { ok: false, status: 404, error: `Unknown SSH compute provider '${provider}'` };
+    const resolved = resolveSshTarget(match, principal);
+    if (!resolved.ok) return resolved;
+    return {
+      ok: true,
+      provider,
+      host: resolved.host,
+      isolation: resolved.isolation,
+      ...(resolved.workdir ? { workdir: resolved.workdir } : {}),
+      note: "Authorized SSH host is always-on; run compute exec directly.",
+    };
+  }
+
+  if (provider === "kaggle") {
+    if (!cfg.kaggle_enabled) return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+    return {
+      ok: true,
+      provider: "kaggle",
+      note: "Kaggle is batch-mode; submit directly via compute exec kaggle <command>.",
+    };
+  }
+
+  return { ok: false, status: 400, error: `Unsupported provider '${provider}'` };
+}
+
+export async function execCompute(
+  cfg: ComputeConfig,
+  { provider, target, command, card = "t4x2", wait = false, async_mode = false, timeout_sec = 120 }: ExecInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (!provider || !command) {
+    return { ok: false, status: 400, error: "provider and command are required" };
+  }
+
+  if (provider.startsWith("ssh:") || provider === "ssh") {
+    const id = provider.startsWith("ssh:") ? provider.slice(4) : target;
+    const match = cfg.ssh_hosts.find((h) => h.id === id);
+    if (!match) {
+      return { ok: false, status: 404, error: `SSH host '${id ?? ""}' is not in authorized ssh_hosts` };
+    }
+    const resolved = resolveSshTarget(match, principal);
+    if (!resolved.ok) return resolved;
+
+    const wrappedCmd = wrapWithWorkdir(command, resolved.workdir);
+    const sshArgs = ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", resolved.host, wrappedCmd];
+    if (async_mode) {
+      const started = startAsyncOp(cfg.state_dir, {
+        kind: "exec",
+        provider: `ssh:${id}`,
+        owner: principal.user,
+        cmd: "ssh",
+        args: sshArgs,
+        extraMeta: { isolation: resolved.isolation },
+      });
+      return { ...started };
+    }
+    const res = await runCmd("ssh", sshArgs, {
+      timeoutMs: Math.max(5, Math.min(600, Number(timeout_sec) || 120)) * 1000,
+    });
+    return { ...res, provider: `ssh:${id}`, isolation: resolved.isolation };
+  }
+
+  if (provider === "colab") {
+    if (!isProviderAllowed(principal, "colab")) {
+      return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'colab'.` };
+    }
+    if (!target) return { ok: false, status: 400, error: "target (Colab session name) is required" };
+    const own = checkOwnership(cfg.state_dir, `colab:${target}`, principal);
+    if (!own.allowed) return { ok: false, status: own.status, error: own.error };
+
+    const colabArgs = ["exec", target, "--sh", command];
+    if (async_mode) {
+      const started = startAsyncOp(cfg.state_dir, {
+        kind: "exec",
+        provider: "colab",
+        owner: principal.user,
+        cmd: cfg.colab_pool_bin,
+        args: colabArgs,
+        extraMeta: { target },
+      });
+      return { ...started };
+    }
+    const res = await runCmd(cfg.colab_pool_bin, colabArgs, {
+      timeoutMs: Math.max(5, Math.min(600, Number(timeout_sec) || 120)) * 1000,
+    });
+    return { ...res };
+  }
+
+  if (provider === "kaggle") {
+    if (!isProviderAllowed(principal, "kaggle")) {
+      return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'kaggle'.` };
+    }
+    if (!cfg.kaggle_enabled) return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+    const args = ["run", "--sh", command, "--accel", card, "--json"];
+    if (target) args.push("-n", target);
+    if (wait || async_mode) {
+      args.push("--wait", "--poll", "10");
+      const started = startAsyncOp(cfg.state_dir, {
+        kind: "exec",
+        provider: "kaggle",
+        owner: principal.user,
+        cmd: cfg.kaggle_pool_bin,
+        args,
+        extraMeta: { card, target: target || null },
+        onDoneRecordResource: (parsed) =>
+          typeof parsed.job_id === "string" ? `kaggle:${parsed.job_id}` : null,
+      });
+      return { ...started };
+    }
+    const r = await runCmd(cfg.kaggle_pool_bin, args, { timeoutMs: 60_000 });
+    try {
+      const parsed = JSON.parse(r.stdout) as ActionResponse & {
+        job_id?: string;
+        kernel_ref?: string;
+      };
+      if (parsed.ok && parsed.job_id) {
+        recordOwnership(cfg.state_dir, `kaggle:${parsed.job_id}`, principal.user, {
+          provider: "kaggle",
+          kernel_ref: parsed.kernel_ref,
+        });
+      }
+      return parsed;
+    } catch {
+      return { ok: r.ok, stdout: r.stdout.slice(-1500), stderr: r.stderr.slice(-1500) };
+    }
+  }
+
+  return { ok: false, status: 400, error: `Unsupported provider '${provider}'` };
+}
+
+export async function getComputeStatus(
+  cfg: ComputeConfig,
+  { op_id, provider, target }: StatusInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (op_id) {
+    return getAsyncOpStatus(cfg.state_dir, op_id, principal);
+  }
+  if (provider === "colab" && target) {
+    const own = checkOwnership(cfg.state_dir, `colab:${target}`, principal);
+    if (!own.allowed) return { ok: false, status: own.status, error: own.error };
+    const r = await runCmd(cfg.colab_pool_bin, ["status", target, "--json"], { timeoutMs: 35_000 });
+    try {
+      return JSON.parse(r.stdout) as ActionResponse;
+    } catch {
+      return { ok: r.ok, stdout: r.stdout, stderr: r.stderr };
+    }
+  }
+  if (provider === "kaggle" && target) {
+    const own = checkOwnership(cfg.state_dir, `kaggle:${target}`, principal);
+    if (!own.allowed) return { ok: false, status: own.status, error: own.error };
+    const r = await runCmd(cfg.kaggle_pool_bin, ["status", target, "--json"], { timeoutMs: 25_000 });
+    try {
+      return JSON.parse(r.stdout) as ActionResponse;
+    } catch {
+      return { ok: r.ok, stdout: r.stdout, stderr: r.stderr };
+    }
+  }
+  return { ok: false, status: 400, error: "Provide op_id, or provider ('colab'|'kaggle') + target" };
+}
+
+export async function getComputeLogs(
+  cfg: ComputeConfig,
+  { provider, target, tail = 50 }: LogsInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (provider === "kaggle" && target) {
+    const own = checkOwnership(cfg.state_dir, `kaggle:${target}`, principal);
+    if (!own.allowed) return { ok: false, status: own.status, error: own.error };
+    const res = await runCmd(cfg.kaggle_pool_bin, ["logs", target, "--tail", String(tail)], {
+      timeoutMs: 35_000,
+    });
+    return { ...res };
+  }
+  return { ok: false, status: 400, error: "logs currently supports provider='kaggle' with target=<job_id>" };
+}
+
+export async function pullComputeOutput(
+  cfg: ComputeConfig,
+  { provider, target, file = null }: PullInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (provider === "kaggle" && target) {
+    const own = checkOwnership(cfg.state_dir, `kaggle:${target}`, principal);
+    if (!own.allowed) return { ok: false, status: own.status, error: own.error };
+    const dest = path.join(cfg.state_dir, "outputs", target.replace(/[^a-z0-9_-]/gi, "_"));
+    const r = await runCmd(cfg.kaggle_pool_bin, ["pull", target, "-o", dest], { timeoutMs: 60_000 });
+    if (!r.ok) return { ...r };
+    const files = fs.existsSync(dest) ? fs.readdirSync(dest) : [];
+    const resp: ActionResponse = { ok: true, output_dir: dest, files };
+    if (file) {
+      const safe = path.basename(file);
+      const fp = path.join(dest, safe);
+      if (fs.existsSync(fp)) {
+        const content = fs.readFileSync(fp, "utf8");
+        resp.file = safe;
+        resp.content = redactSecrets(content.slice(0, 16_000));
+      } else {
+        resp.file_error = `File '${safe}' not found in output_dir`;
+      }
+    }
+    return resp;
+  }
+  return { ok: false, status: 400, error: "pull currently supports provider='kaggle' with target=<job_id>" };
+}
+
+export async function releaseCompute(
+  cfg: ComputeConfig,
+  { provider = "colab", target }: ReleaseInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (provider === "colab") {
+    if (!target) return { ok: false, status: 400, error: "target (Colab session name) is required" };
+    const own = checkOwnership(cfg.state_dir, `colab:${target}`, principal);
+    if (!own.allowed) return { ok: false, status: own.status, error: own.error };
+    const r = await runCmd(cfg.colab_pool_bin, ["stop", target], { timeoutMs: 30_000 });
+    if (r.ok) clearOwnership(cfg.state_dir, `colab:${target}`);
+    return { ...r };
+  }
+  return { ok: false, status: 400, error: `Provider '${provider}' does not require manual release` };
+}
