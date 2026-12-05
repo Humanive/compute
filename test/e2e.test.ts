@@ -175,10 +175,11 @@ async function main(): Promise<void> {
       who.ok &&
         whoJson.principal.user === "owner" &&
         mcpInit.status === 200 &&
-        (mcpToolsAdmin.json?.result?.tools || []).length === 12 &&
+        (mcpToolsAdmin.json?.result?.tools || []).length === 13 &&
         !bobToolNames.includes("compute_provider_add") &&
         bobToolNames.includes("compute_resources") &&
-        bobToolNames.includes("compute_match"),
+        bobToolNames.includes("compute_match") &&
+        bobToolNames.includes("compute_feedback"),
       `adminTools=${mcpToolsAdmin.json?.result?.tools?.length ?? 0} bobTools=${bobToolNames.length}`
     );
 

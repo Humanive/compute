@@ -66,6 +66,7 @@ import type {
   SshHostConfig,
   StatusInput,
   UploadInput,
+  FeedbackInput,
 } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -1194,4 +1195,129 @@ export async function uploadCompute(
   }
 
   return { ok: false, status: 400, error: `Upload currently supports 'ssh:<id>' and 'colab' (got '${provider}')` };
+}
+
+export async function submitFeedback(
+  cfg: ComputeConfig,
+  { title, body = "", category = "feedback", context = "" }: FeedbackInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  const cleanTitle = redactSecrets(String(title || "").trim()).slice(0, 180);
+  if (!cleanTitle) {
+    return { ok: false, status: 400, error: "title is required" };
+  }
+  const cleanCategory = ["bug", "feature", "gap", "feedback"].includes(String(category))
+    ? String(category)
+    : "feedback";
+  const cleanBody = redactSecrets(String(body || "").trim()).slice(0, 8000);
+  const cleanContext = redactSecrets(String(context || "").trim()).slice(0, 4000);
+
+  const issueTitle = `[${cleanCategory}] ${cleanTitle}`;
+  const sections = [
+    cleanBody || cleanTitle,
+    "",
+    "---",
+    `- **Reporter**: \`${principal.user}\` (\`${principal.role}\`)`,
+    `- **Category**: \`${cleanCategory}\``,
+    `- **Timestamp**: ${new Date().toISOString()}`,
+  ];
+  if (cleanContext) {
+    sections.push("", "### Context", "```text", cleanContext, "```");
+  }
+  const fullBody = sections.join("\n");
+
+  // Always append a sanitized local record in stateDir/feedback.jsonl (0600)
+  const localLog = path.join(cfg.state_dir, "feedback.jsonl");
+  fs.appendFileSync(
+    localLog,
+    JSON.stringify({
+      timestamp: new Date().toISOString(),
+      reporter: principal.user,
+      category: cleanCategory,
+      title: cleanTitle,
+      body: cleanBody,
+    }) + "\n",
+    { mode: 0o600 }
+  );
+
+  const ghToken = process.env.COMPUTE_FEEDBACK_GITHUB_TOKEN || "";
+  const repo = process.env.COMPUTE_FEEDBACK_REPO || "Humanive/compute";
+  if (!ghToken) {
+    return {
+      ok: true,
+      saved_locally: true,
+      github_created: false,
+      repo,
+      note: "Saved locally to feedback.jsonl. Set COMPUTE_FEEDBACK_GITHUB_TOKEN on the gateway to auto-create GitHub issues.",
+    };
+  }
+
+  try {
+    const res = await fetch(`https://api.github.com/repos/${repo}/issues`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ghToken}`,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "compute-gateway",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        title: issueTitle,
+        body: fullBody,
+        labels: [cleanCategory],
+      }),
+    });
+    const text = await res.text();
+    if (!res.ok) {
+      // Retry without labels in case label doesn't exist yet on repo
+      if (res.status === 422) {
+        const res2 = await fetch(`https://api.github.com/repos/${repo}/issues`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${ghToken}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "compute-gateway",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ title: issueTitle, body: fullBody }),
+        });
+        const text2 = await res2.text();
+        if (res2.ok) {
+          const j2 = JSON.parse(text2) as { html_url?: string; number?: number };
+          return {
+            ok: true,
+            saved_locally: true,
+            github_created: true,
+            repo,
+            issue_number: j2.number,
+            issue_url: j2.html_url,
+          };
+        }
+      }
+      return {
+        ok: false,
+        status: 502,
+        saved_locally: true,
+        error: redactSecrets(`GitHub issue creation failed (HTTP ${res.status}): ${text.slice(0, 200)}`),
+      };
+    }
+    const j = JSON.parse(text) as { html_url?: string; number?: number };
+    return {
+      ok: true,
+      saved_locally: true,
+      github_created: true,
+      repo,
+      issue_number: j.number,
+      issue_url: j.html_url,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 502,
+      saved_locally: true,
+      error: redactSecrets(err instanceof Error ? err.message : String(err)),
+    };
+  }
 }

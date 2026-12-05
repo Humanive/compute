@@ -23,6 +23,7 @@ import {
   removeSshProvider,
   resolveSshTarget,
   startColabLogin,
+  submitFeedback,
   uploadCompute,
 } from "../src/providers.js";
 import { COLAB_CATALOG, KAGGLE_CATALOG, matchResources, parseSshProbeOutput } from "../src/resources.js";
@@ -456,6 +457,36 @@ test("uploadCompute enforces SSH single-owner and Colab ownership isolation", as
     assert.equal(bobColab.ok, false);
     assert.equal(bobColab.status, 403);
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("submitFeedback redacts secrets and records sanitized feedback locally when GitHub token is unset", async () => {
+  const dir = mkTmpDir();
+  const prevTok = process.env.COMPUTE_FEEDBACK_GITHUB_TOKEN;
+  delete process.env.COMPUTE_FEEDBACK_GITHUB_TOKEN;
+  try {
+    const cfg = loadComputeConfig(dir);
+    const alice: Principal = { key_id: "k3", user: "alice", role: "user", allowed_providers: ["colab"] };
+    const res = await submitFeedback(
+      cfg,
+      {
+        title: "Need streaming logs with token cgw_0123456789abcdef0123456789abcdef",
+        body: "Authorization: Bearer supersecret987654321",
+        category: "feature",
+      },
+      alice
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.saved_locally, true);
+    assert.equal(res.github_created, false);
+
+    const logContent = fs.readFileSync(path.join(dir, "feedback.jsonl"), "utf8");
+    assert.equal(logContent.includes("cgw_0123"), false);
+    assert.equal(logContent.includes("supersecret987654321"), false);
+    assert.equal(logContent.includes("[REDACTED]"), true);
+  } finally {
+    if (prevTok !== undefined) process.env.COMPUTE_FEEDBACK_GITHUB_TOKEN = prevTok;
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

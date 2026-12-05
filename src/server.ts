@@ -23,6 +23,7 @@ import {
   releaseCompute,
   removeSshProvider,
   startColabLogin,
+  submitFeedback,
   uploadCompute,
 } from "./providers.js";
 import { discoverResources, matchResources } from "./resources.js";
@@ -35,6 +36,7 @@ import type {
   ColabLoginStartInput,
   ComputeConfig,
   ExecInput,
+  FeedbackInput,
   JsonRpcRequest,
   KaggleLoginInput,
   LogsInput,
@@ -176,6 +178,22 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: "compute_feedback",
+    description:
+      "Report a bug, missing capability/gap, or feature request to the compute repository (auto-creates a sanitized GitHub issue when configured).",
+    inputSchema: {
+      type: "object",
+      required: ["title"],
+      properties: {
+        title: { type: "string", description: "Short summary of the bug, gap, or request" },
+        body: { type: "string", description: "Detailed description or repro steps" },
+        category: { type: "string", description: "'bug', 'feature', 'gap', or 'feedback' (default)" },
+        context: { type: "string", description: "Optional sanitized error/command context" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "compute_provider_add",
     description: "Admin only: add or update an authorized SSH compute provider in providers.json (hot reload).",
     inputSchema: {
@@ -308,6 +326,8 @@ async function dispatchAction(
       return await releaseCompute(cfg, { provider: "colab", ...(args as ReleaseInput) }, principal);
     case "compute_upload":
       return await uploadCompute(cfg, args as UploadInput, principal);
+    case "compute_feedback":
+      return await submitFeedback(cfg, args as FeedbackInput, principal);
     case "compute_provider_add":
       return addSshProvider(cfg, args as unknown as AddSshProviderInput, principal);
     case "compute_provider_remove":
@@ -591,6 +611,13 @@ export function createComputeServer({
       if (req.method === "POST" && pathname === "/v1/upload") {
         const body = await readJsonBody(req, MAX_UPLOAD_BODY_BYTES);
         const result = await dispatchAction(stateDir, "compute_upload", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/feedback") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_feedback", body, principal);
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
         return;
       }

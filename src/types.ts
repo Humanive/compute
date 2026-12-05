@@ -463,6 +463,13 @@ export interface UploadInput {
   archive_base64?: string;
 }
 
+export interface FeedbackInput {
+  title?: string;
+  body?: string;
+  category?: "bug" | "feature" | "gap" | "feedback" | string;
+  context?: string;
+}
+
 export interface ActionResponse {
   ok?: boolean;
   status?: number | string;

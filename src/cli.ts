@@ -31,6 +31,7 @@ Daily Compute:
   compute logs <job_id> [--tail N]
   compute pull <job_id> [--file name]
   compute release <session> [--provider colab]
+  compute feedback <title...> [--body "..."] [--type bug|feature|gap|feedback] [--context "..."]
 
 Hosts (SSH GPU servers):
   compute host ls [--json]
@@ -782,6 +783,20 @@ async function main(): Promise<void> {
         provider: strFlag(flags, "provider") || "colab",
         target: pos[0],
       });
+      break;
+    }
+    case "feedback": {
+      const title = pos.join(" ").trim();
+      if (!title) {
+        throw new Error('Usage: compute feedback "<title>" [--body "..."] [--type bug|feature|gap|feedback]');
+      }
+      const body: Record<string, unknown> = {
+        title,
+        ...(strFlag(flags, "body") ? { body: strFlag(flags, "body") } : {}),
+        ...(strFlag(flags, "type") ? { category: strFlag(flags, "type") } : {}),
+        ...(strFlag(flags, "context") ? { context: strFlag(flags, "context") } : {}),
+      };
+      out = await req("POST", "/v1/feedback", body);
       break;
     }
     case "host":
