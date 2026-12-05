@@ -180,55 +180,96 @@ function SshBlock({ p }: { p: ProviderInventory }) {
       ) : devs.length === 0 ? (
         <div className="empty">没有 GPU</div>
       ) : (
-        <div className="tbl-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>#</th>
-                <th>GPU</th>
-                <th>显存</th>
-                <th className="num">GB</th>
-                <th className="num">利用率</th>
-                <th />
-              </tr>
-            </thead>
-            <tbody>
-              {devs.map((d) => {
-                const pct = d.memory_total_mb ? Math.round((d.memory_used_mb / d.memory_total_mb) * 100) : 0;
-                const held = d.utilization_pct === 0 && d.state !== "unoccupied_observed";
-                const procs = (d.processes || [])
-                  .map((x) => `${x.process} · pid ${x.pid ?? "?"} · ${gb(x.used_memory_mb)} GB`)
-                  .join("\n");
-                return (
-                  <tr key={d.index} title={procs}>
-                    <td className="mono dim">{d.index}</td>
-                    <td>{d.name.replace(/^NVIDIA (GeForce )?/, "")}</td>
-                    <td>
-                      <div className="vram">
-                        <i className={held ? "held" : "busy"} style={{ width: `${pct}%` }} />
-                      </div>
-                    </td>
-                    <td className="num">
-                      {gb(d.memory_used_mb)}/{gb(d.memory_total_mb)}
-                    </td>
-                    <td className="num">{d.utilization_pct}%</td>
-                    <td>
-                      {d.state === "unoccupied_observed" ? (
-                        <span className="pill p-free">空闲</span>
-                      ) : held ? (
-                        <span className="pill p-bad">被占</span>
-                      ) : d.state === "partially_occupied" ? (
-                        <span className="pill p-part">部分</span>
-                      ) : (
-                        <span className="pill p-busy">忙</span>
-                      )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <>
+          <div className="tbl-wrap desktop-only">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>GPU</th>
+                  <th>显存</th>
+                  <th className="num">GB</th>
+                  <th className="num">利用率</th>
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {devs.map((d) => {
+                  const pct = d.memory_total_mb ? Math.round((d.memory_used_mb / d.memory_total_mb) * 100) : 0;
+                  const held = d.utilization_pct === 0 && d.state !== "unoccupied_observed";
+                  const procs = (d.processes || [])
+                    .map((x) => `${x.process} · pid ${x.pid ?? "?"} · ${gb(x.used_memory_mb)} GB`)
+                    .join("\n");
+                  return (
+                    <tr key={d.index} title={procs}>
+                      <td className="mono dim">{d.index}</td>
+                      <td>{d.name.replace(/^NVIDIA (GeForce )?/, "")}</td>
+                      <td>
+                        <div className="vram">
+                          <i className={held ? "held" : "busy"} style={{ width: `${pct}%` }} />
+                        </div>
+                      </td>
+                      <td className="num">
+                        {gb(d.memory_used_mb)}/{gb(d.memory_total_mb)}
+                      </td>
+                      <td className="num">{d.utilization_pct}%</td>
+                      <td>
+                        {d.state === "unoccupied_observed" ? (
+                          <span className="pill p-free">空闲</span>
+                        ) : held ? (
+                          <span className="pill p-bad">被占</span>
+                        ) : d.state === "partially_occupied" ? (
+                          <span className="pill p-part">部分</span>
+                        ) : (
+                          <span className="pill p-busy">忙</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="m-list">
+            {devs.map((d) => {
+              const pct = d.memory_total_mb ? Math.round((d.memory_used_mb / d.memory_total_mb) * 100) : 0;
+              const held = d.utilization_pct === 0 && d.state !== "unoccupied_observed";
+              const procList = d.processes || [];
+              return (
+                <div className="m-item" key={d.index}>
+                  <div className="m-top">
+                    <div className="m-title">
+                      <span className="mono dim">#{d.index}</span>
+                      <span>{d.name.replace(/^NVIDIA (GeForce )?/, "")}</span>
+                    </div>
+                    {d.state === "unoccupied_observed" ? (
+                      <span className="pill p-free">空闲</span>
+                    ) : held ? (
+                      <span className="pill p-bad">被占</span>
+                    ) : d.state === "partially_occupied" ? (
+                      <span className="pill p-part">部分</span>
+                    ) : (
+                      <span className="pill p-busy">忙</span>
+                    )}
+                  </div>
+                  <div className="m-bar-row">
+                    <div className="vram">
+                      <i className={held ? "held" : "busy"} style={{ width: `${pct}%` }} />
+                    </div>
+                    <span className="m-stat">
+                      {gb(d.memory_used_mb)}/{gb(d.memory_total_mb)} GB · {d.utilization_pct}%
+                    </span>
+                  </div>
+                  {procList.length > 0 && (
+                    <div className="m-sub mono">
+                      {procList.map((x) => `${x.process} (${gb(x.used_memory_mb)} GB)`).join(" · ")}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </>
       )}
     </div>
   );
@@ -327,61 +368,110 @@ function ColabBlock({
           </div>
         </div>
       ) : (
-        <div className="tbl-wrap">
-          <table className="acct-tbl">
-            <thead>
-              <tr>
-                <th>账号</th>
-                <th>剩余</th>
-                <th>可用 GPU</th>
-                <th className="right">会话</th>
-              </tr>
-            </thead>
-            <tbody>
-              {accts.map((a) => {
-                const cu = a.balance_cu ?? a.balance;
-                const sess = sessBy[a.name] || [];
-                return (
-                  <tr key={a.name}>
-                    <td className="acct">{a.name}</td>
-                    <td className="big">
-                      {cu != null ? (
-                        <button
-                          type="button"
-                          className="link"
-                          style={{ color: "inherit", fontFamily: "var(--mono)", fontSize: "inherit" }}
-                          title="点击查看各卡型折算时长"
-                          onClick={() => {
-                            setSelectedAcct(a.name);
-                            setShowHours(true);
-                          }}
-                        >
-                          {Number(cu).toFixed(1)} <span>CU</span>
-                        </button>
-                      ) : (
-                        <span className="hint">—</span>
-                      )}
-                    </td>
-                    <td className="dim">{(a.eligible_gpus || []).join(" · ")}</td>
-                    <td className="right">
-                      {sess.length > 0 ? (
-                        sess.map((s) => (
-                          <span key={s.session} className="pill p-run" style={{ marginLeft: 4 }}>
-                            {s.session} · {s.card || ""}
+        <>
+          <div className="tbl-wrap desktop-only">
+            <table className="acct-tbl">
+              <thead>
+                <tr>
+                  <th>账号</th>
+                  <th>剩余</th>
+                  <th>可用 GPU</th>
+                  <th className="right">会话</th>
+                </tr>
+              </thead>
+              <tbody>
+                {accts.map((a) => {
+                  const cu = a.balance_cu ?? a.balance;
+                  const sess = sessBy[a.name] || [];
+                  return (
+                    <tr key={a.name}>
+                      <td className="acct">{a.name}</td>
+                      <td className="big">
+                        {cu != null ? (
+                          <button
+                            type="button"
+                            className="link"
+                            style={{ color: "inherit", fontFamily: "var(--mono)", fontSize: "inherit" }}
+                            title="点击查看各卡型折算时长"
+                            onClick={() => {
+                              setSelectedAcct(a.name);
+                              setShowHours(true);
+                            }}
+                          >
+                            {Number(cu).toFixed(1)} <span>CU</span>
+                          </button>
+                        ) : (
+                          <span className="hint">—</span>
+                        )}
+                      </td>
+                      <td className="dim">{(a.eligible_gpus || []).join(" · ")}</td>
+                      <td className="right">
+                        {sess.length > 0 ? (
+                          sess.map((s) => (
+                            <span key={s.session} className="pill p-run" style={{ marginLeft: 4 }}>
+                              {s.session} · {s.card || ""}
+                            </span>
+                          ))
+                        ) : a.ok === false ? (
+                          <span className="pill p-bad" title={a.error || ""}>
+                            异常
                           </span>
-                        ))
-                      ) : a.ok === false ? (
+                        ) : null}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="m-list">
+            {accts.map((a) => {
+              const cu = a.balance_cu ?? a.balance;
+              const sess = sessBy[a.name] || [];
+              return (
+                <div className="m-item" key={a.name}>
+                  <div className="m-top">
+                    <div className="m-title">
+                      <span>{a.name}</span>
+                      {a.ok === false && (
                         <span className="pill p-bad" title={a.error || ""}>
                           异常
                         </span>
-                      ) : null}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                      )}
+                    </div>
+                    {cu != null ? (
+                      <button
+                        type="button"
+                        className="link m-cu-btn"
+                        title="点击查看各卡型折算时长"
+                        onClick={() => {
+                          setSelectedAcct(a.name);
+                          setShowHours(true);
+                        }}
+                      >
+                        {Number(cu).toFixed(1)} <span>CU</span>
+                      </button>
+                    ) : (
+                      <span className="hint">—</span>
+                    )}
+                  </div>
+                  {(a.eligible_gpus || []).length > 0 && (
+                    <div className="m-sub">{(a.eligible_gpus || []).join(" · ")}</div>
+                  )}
+                  {sess.length > 0 && (
+                    <div className="m-meta">
+                      {sess.map((s) => (
+                        <span key={s.session} className="pill p-run">
+                          {s.session} · {s.card || ""}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </>
       )}
 
       {showHours && (
@@ -405,7 +495,7 @@ function ColabBlock({
               </button>
             </header>
             <div className="body">
-              <div className="seg" role="group" aria-label="选择账号" style={{ flexWrap: "wrap" }}>
+              <div className="seg seg-wrap" role="group" aria-label="选择账号">
                 <button
                   type="button"
                   aria-pressed={selectedAcct === "__all__"}
@@ -499,84 +589,154 @@ function KaggleBlock({
           </div>
         </div>
       ) : (
-        <div className="tbl-wrap">
-          <table className="acct-tbl">
-            <thead>
-              <tr>
-                <th>账号</th>
-                <th>GPU 时长</th>
-                <th>TPU 时长</th>
-                <th className="right">任务</th>
-              </tr>
-            </thead>
-            <tbody>
-              {accts.map((a) => {
-                const gh = kaggleHours(a);
-                const th =
-                  a.tpu_hours_left != null && a.tpu_hours_total
-                    ? { left: Number(a.tpu_hours_left), total: Number(a.tpu_hours_total) }
-                    : null;
-                const gPct = gh ? Math.max(0, Math.min(100, (gh.left / gh.total) * 100)) : 0;
-                const tPct = th ? Math.max(0, Math.min(100, (th.left / th.total) * 100)) : 0;
-                return (
-                  <tr key={a.name}>
-                    <td className="acct">
-                      {a.name}
-                      {a.username && (
-                        <div className="hint mono" style={{ fontSize: 12 }}>
-                          {a.username}
-                        </div>
-                      )}
-                    </td>
-                    <td>
-                      {gh ? (
-                        <div style={{ display: "grid", gap: 4 }}>
-                          <span className="mono">
-                            <b>{gh.left}h</b> <span className="hint">/ {gh.total}h</span>
-                          </span>
-                          <div className="meter">
-                            <i style={{ width: `${gPct}%` }} />
+        <>
+          <div className="tbl-wrap desktop-only">
+            <table className="acct-tbl">
+              <thead>
+                <tr>
+                  <th>账号</th>
+                  <th>GPU 时长</th>
+                  <th>TPU 时长</th>
+                  <th className="right">任务</th>
+                </tr>
+              </thead>
+              <tbody>
+                {accts.map((a) => {
+                  const gh = kaggleHours(a);
+                  const th =
+                    a.tpu_hours_left != null && a.tpu_hours_total
+                      ? { left: Number(a.tpu_hours_left), total: Number(a.tpu_hours_total) }
+                      : null;
+                  const gPct = gh ? Math.max(0, Math.min(100, (gh.left / gh.total) * 100)) : 0;
+                  const tPct = th ? Math.max(0, Math.min(100, (th.left / th.total) * 100)) : 0;
+                  return (
+                    <tr key={a.name}>
+                      <td className="acct">
+                        {a.name}
+                        {a.username && (
+                          <div className="hint mono" style={{ fontSize: 12 }}>
+                            {a.username}
                           </div>
-                        </div>
-                      ) : (
-                        <span className="mono dim" title="Kaggle 公开 API 暂不返回实时剩余小时，每周免费额度 30h">
-                          30h <span className="hint">/ 周</span>
-                        </span>
-                      )}
-                    </td>
-                    <td>
-                      {th ? (
-                        <div style={{ display: "grid", gap: 4 }}>
-                          <span className="mono">
-                            <b>{th.left}h</b> <span className="hint">/ {th.total}h</span>
-                          </span>
-                          <div className="meter">
-                            <i style={{ width: `${tPct}%` }} />
+                        )}
+                      </td>
+                      <td>
+                        {gh ? (
+                          <div style={{ display: "grid", gap: 4 }}>
+                            <span className="mono">
+                              <b>{gh.left}h</b> <span className="hint">/ {gh.total}h</span>
+                            </span>
+                            <div className="meter">
+                              <i style={{ width: `${gPct}%` }} />
+                            </div>
                           </div>
+                        ) : (
+                          <span className="mono dim" title="Kaggle 公开 API 暂不返回实时剩余小时，每周免费额度 30h">
+                            30h <span className="hint">/ 周</span>
+                          </span>
+                        )}
+                      </td>
+                      <td>
+                        {th ? (
+                          <div style={{ display: "grid", gap: 4 }}>
+                            <span className="mono">
+                              <b>{th.left}h</b> <span className="hint">/ {th.total}h</span>
+                            </span>
+                            <div className="meter">
+                              <i style={{ width: `${tPct}%` }} />
+                            </div>
+                          </div>
+                        ) : (
+                          <span className="mono dim" title="Kaggle 公开 API 暂不返回实时剩余小时，每周免费额度 20h">
+                            20h <span className="hint">/ 周</span>
+                          </span>
+                        )}
+                      </td>
+                      <td className="right">
+                        {jobsBy[a.name] ? (
+                          <span className="pill p-run">{jobsBy[a.name]} 个任务</span>
+                        ) : a.ok === false ? (
+                          <span className="pill p-bad" title={a.error || ""}>
+                            异常
+                          </span>
+                        ) : (
+                          <span className="pill p-ok">就绪</span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+          <div className="m-list">
+            {accts.map((a) => {
+              const gh = kaggleHours(a);
+              const th =
+                a.tpu_hours_left != null && a.tpu_hours_total
+                  ? { left: Number(a.tpu_hours_left), total: Number(a.tpu_hours_total) }
+                  : null;
+              const gPct = gh ? Math.max(0, Math.min(100, (gh.left / gh.total) * 100)) : 0;
+              const tPct = th ? Math.max(0, Math.min(100, (th.left / th.total) * 100)) : 0;
+              return (
+                <div className="m-item" key={a.name}>
+                  <div className="m-top">
+                    <div className="m-title">
+                      <span>{a.name}</span>
+                      {a.username && <span className="hint mono">{a.username}</span>}
+                    </div>
+                    {jobsBy[a.name] ? (
+                      <span className="pill p-run">{jobsBy[a.name]} 个任务</span>
+                    ) : a.ok === false ? (
+                      <span className="pill p-bad" title={a.error || ""}>
+                        异常
+                      </span>
+                    ) : (
+                      <span className="pill p-ok">就绪</span>
+                    )}
+                  </div>
+                  <div className="m-meters">
+                    <div className="m-meter-col">
+                      <div className="m-top">
+                        <span className="hint">GPU</span>
+                        {gh ? (
+                          <span className="mono">
+                            <b>{gh.left}h</b>
+                            <span className="hint">/{gh.total}h</span>
+                          </span>
+                        ) : (
+                          <span className="mono dim">30h/周</span>
+                        )}
+                      </div>
+                      {gh && (
+                        <div className="meter">
+                          <i style={{ width: `${gPct}%` }} />
                         </div>
-                      ) : (
-                        <span className="mono dim" title="Kaggle 公开 API 暂不返回实时剩余小时，每周免费额度 20h">
-                          20h <span className="hint">/ 周</span>
-                        </span>
                       )}
-                    </td>
-                    <td className="right">
-                      {jobsBy[a.name] ? (
-                        <span className="pill p-run">{jobsBy[a.name]} 个任务</span>
-                      ) : a.ok === false ? (
-                        <span className="pill p-bad" title={a.error || ""}>
-                          异常
-                        </span>
-                      ) : (
-                        <span className="pill p-ok">就绪</span>
+                    </div>
+                    <div className="m-meter-col">
+                      <div className="m-top">
+                        <span className="hint">TPU</span>
+                        {th ? (
+                          <span className="mono">
+                            <b>{th.left}h</b>
+                            <span className="hint">/{th.total}h</span>
+                          </span>
+                        ) : (
+                          <span className="mono dim">20h/周</span>
+                        )}
+                      </div>
+                      {th && (
+                        <div className="meter">
+                          <i style={{ width: `${tPct}%` }} />
+                        </div>
                       )}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
       )}
     </div>
   );
