@@ -417,7 +417,7 @@ function AddDrawer({
             <div className="actrow">
               <a
                 className="btn ghost sm"
-                href="https://www.kaggle.com/settings/account"
+                href="https://www.kaggle.com/settings/api"
                 target="_blank"
                 rel="noopener noreferrer"
               >
