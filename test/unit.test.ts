@@ -8,14 +8,20 @@ import { authenticateBearer, createKey, isProviderAllowed, listKeys, revokeKey }
 import {
   colabTokenPath,
   completeColabOAuth,
+  extractHttpStatus,
   parseColabCard,
+  resolveColabGrabCards,
+  resolveColabRetryPolicy,
   startColabOAuth,
 } from "../src/backends/colab.js";
 import { parseKaggleAccel } from "../src/backends/kaggle.js";
 import {
+  acquireCompute,
   addSshProvider,
   checkOwnership,
   completeColabLogin,
+  getAsyncOpStatus,
+  listActiveCompute,
   loadComputeConfig,
   loginKaggleAccount,
   recordOwnership,
@@ -28,7 +34,7 @@ import {
 } from "../src/providers.js";
 import { COLAB_CATALOG, KAGGLE_CATALOG, matchResources, parseSshProbeOutput } from "../src/resources.js";
 import { createComputeServer } from "../src/server.js";
-import type { Principal, ResourceInventory, SshHostConfig } from "../src/types.js";
+import type { AsyncOpState, Principal, ResourceInventory, SshHostConfig } from "../src/types.js";
 
 function mkTmpDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "compute-unit-"));
@@ -511,6 +517,266 @@ test("submitFeedback redacts secrets and records sanitized feedback locally when
     assert.equal(okAtt.attachments_saved, 1);
   } finally {
     if (prevTok !== undefined) process.env.COMPUTE_FEEDBACK_GITHUB_TOKEN = prevTok;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("extractHttpStatus, resolveColabGrabCards, and resolveColabRetryPolicy handle 503s and fast fallback", () => {
+  assert.equal(
+    extractHttpStatus("[colab] Backend returned HTTP 503 while allocating A100 GPU."),
+    503
+  );
+  assert.equal(
+    extractHttpStatus("Response: 200 OK\nResponse: 503 Service Unavailable"),
+    503
+  );
+  assert.equal(
+    extractHttpStatus("HTTP 502 Bad Gateway\nResponse: 503 Service Unavailable"),
+    503
+  );
+  assert.equal(
+    extractHttpStatus("[colab] Allocation refused (precondition failed)."),
+    412
+  );
+  assert.equal(extractHttpStatus("status_code=429"), 429);
+  assert.equal(extractHttpStatus("Response: 200 OK"), null);
+  assert.equal(extractHttpStatus("Allocated 5030 MiB"), null);
+
+  assert.deepEqual(
+    resolveColabGrabCards("A100", ["L4", "T4"]).map((c) => c.canonical),
+    ["A100", "L4", "T4"]
+  );
+  assert.deepEqual(
+    resolveColabGrabCards("A100,L4", "A100-40G, L4, T4").map((c) => c.canonical),
+    ["A100", "L4", "T4"]
+  );
+
+  assert.deepEqual(resolveColabRetryPolicy(), {
+    fastFallback: false,
+    retries: 2,
+    backoff: 5,
+    timeout: 45,
+  });
+  assert.deepEqual(resolveColabRetryPolicy({ fastFallback: true }), {
+    fastFallback: true,
+    retries: 0,
+    backoff: 1,
+    timeout: 20,
+  });
+  assert.deepEqual(
+    resolveColabRetryPolicy({ fastFallback: true, retries: 1, backoff: 0, timeout: 2 }),
+    {
+      fastFallback: true,
+      retries: 1,
+      backoff: 0,
+      timeout: 5,
+    }
+  );
+});
+
+test("async Colab acquire exposes live account/route/HTTP-503 progress, redacts secrets, and supports fast fallback", async () => {
+  const dir = mkTmpDir();
+  try {
+    // Seed two fake Colab accounts with token.json
+    for (const acct of ["ultra1", "ultra2"]) {
+      const tpath = colabTokenPath(dir, acct);
+      fs.writeFileSync(tpath, JSON.stringify({ token: "ya29.fake-token" }), { mode: 0o600 });
+    }
+
+    const envLogFile = path.join(dir, "colab-env.jsonl");
+    const fakeBin = path.join(dir, "fake-colab");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const home = process.env.HOME || "";
+const acct = path.basename(home);
+const cfgDir = path.join(home, ".config", "colab-cli");
+fs.mkdirSync(cfgDir, { recursive: true });
+const logFile = path.join(cfgDir, "colab.log");
+
+if (args[0] === "usage") {
+  const bal = acct === "ultra1" ? "100.0" : "50.0";
+  fs.appendFileSync(logFile, JSON.stringify({ eligibleGpus: ["A100", "L4", "T4"] }) + "\\n");
+  console.log("Current balance: " + bal + " compute units\\nActive assignments: 0");
+  process.exit(0);
+}
+
+if (args[0] === "new") {
+  const gpuIdx = args.indexOf("--gpu");
+  const gpu = gpuIdx >= 0 ? args[gpuIdx + 1] : "CPU";
+  const sessIdx = args.indexOf("-s");
+  const sess = sessIdx >= 0 ? args[sessIdx + 1] : "s";
+  fs.appendFileSync(
+    ${JSON.stringify(envLogFile)},
+    JSON.stringify({
+      acct,
+      gpu,
+      retries: process.env.COLAB_CLI_ASSIGN_RETRIES,
+      backoff: process.env.COLAB_CLI_RETRY_BACKOFF,
+      timeout: process.env.COLAB_CLI_REQUEST_TIMEOUT,
+    }) + "\\n"
+  );
+  if (gpu === "A100") {
+    fs.appendFileSync(
+      logFile,
+      "DEBUG Response: 200 OK\\nDEBUG Response: 503 Service Unavailable\\nWARNING Assignment request failed; retrying in 1s\\n"
+    );
+    setTimeout(() => {
+      console.error("[colab] Backend returned HTTP 503 while allocating A100 GPU (Bearer secretTokenLeak123456)");
+      process.exit(1);
+    }, 350);
+    return;
+  }
+  const sessFile = path.join(cfgDir, "sessions.json");
+  fs.writeFileSync(sessFile, JSON.stringify({ sessions: { [sess]: { endpoint: "ep-" + acct, gpu } } }));
+  console.log("Created session " + sess);
+  process.exit(0);
+}
+
+if (args[0] === "exec") {
+  console.log("NVIDIA L4, 23034");
+  process.exit(0);
+}
+
+if (args[0] === "stop") {
+  process.exit(0);
+}
+process.exit(1);
+`,
+      { mode: 0o755 }
+    );
+
+    fs.writeFileSync(
+      path.join(dir, "providers.json"),
+      JSON.stringify({ colab_enabled: true, colab_bin: fakeBin }, null, 2),
+      { mode: 0o600 }
+    );
+
+    const cfg = loadComputeConfig(dir);
+    const owner: Principal = { key_id: "k1", user: "owner", role: "admin", allowed_providers: ["*"] };
+    const bob: Principal = { key_id: "k2", user: "bob", role: "user", allowed_providers: ["*"] };
+
+    // Invalid fallback card fails fast with 400
+    const badCard = await acquireCompute(
+      cfg,
+      { provider: "colab", card: "A100", fallback_cards: ["INVALID_GPU"] },
+      owner
+    );
+    assert.equal(badCard.ok, false);
+    assert.equal(badCard.status, 400);
+
+    // Async acquire with A100 -> fallback L4 and fast_fallback enabled
+    const started = await acquireCompute(
+      cfg,
+      {
+        provider: "colab",
+        card: "A100",
+        fallback_cards: ["L4"],
+        session: "work-fast",
+        fast_fallback: true,
+        async_mode: true,
+      },
+      owner
+    );
+    assert.equal(started.ok, true);
+    assert.equal(started.async, true);
+    const opId = String(started.op_id);
+
+    // Cross-user op polling remains denied (403)
+    const bobDenied = getAsyncOpStatus(dir, opId, bob);
+    assert.equal(bobDenied.ok, false);
+    assert.equal(bobDenied.status, 403);
+
+    let sawLiveProgress503 = false;
+    let finalState: AsyncOpState | null = null;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline) {
+      const st = getAsyncOpStatus(dir, opId, owner) as AsyncOpState;
+      if (
+        st.status === "running" &&
+        st.progress &&
+        st.progress.account &&
+        st.progress.route === "local" &&
+        st.progress.last_http_status === 503
+      ) {
+        sawLiveProgress503 = true;
+      }
+      if (st.status === "completed" || st.status === "failed") {
+        finalState = st;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    assert.equal(sawLiveProgress503, true, "expected to observe live running progress with account, route, and HTTP 503");
+    assert.ok(finalState, "expected async op to finish");
+    assert.equal(finalState.status, "completed");
+
+    const res = finalState.result as {
+      ok: boolean;
+      card: string;
+      requested_card: string;
+      fallback_used: boolean;
+      route: string;
+      session: string;
+      attempts: Array<{ card: string; account?: string; route?: string; ok: boolean; http_status?: number }>;
+    };
+    assert.equal(res.ok, true);
+    assert.equal(res.card, "L4");
+    assert.equal(res.requested_card, "A100");
+    assert.equal(res.fallback_used, true);
+    assert.equal(res.route, "local");
+    assert.equal(res.session, "work-fast");
+    assert.equal(
+      res.attempts.filter((a) => a.card === "A100" && a.route === "local" && a.http_status === 503).length,
+      2
+    );
+    assert.equal(
+      res.attempts.some((a) => a.card === "L4" && a.ok === true && a.http_status === 200),
+      true
+    );
+
+    // Verify fast_fallback actually passed retries=0, backoff=1, timeout=20 to colab CLI
+    const envEntries = fs
+      .readFileSync(envLogFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { retries: string; backoff: string; timeout: string });
+    assert.ok(envEntries.length >= 3);
+    for (const entry of envEntries) {
+      assert.equal(entry.retries, "0");
+      assert.equal(entry.backoff, "1");
+      assert.equal(entry.timeout, "20");
+    }
+
+    // Verify secret redaction in persisted op file on disk
+    const rawOpDisk = fs.readFileSync(path.join(dir, "ops", `${opId}.json`), "utf8");
+    assert.equal(rawOpDisk.includes("secretTokenLeak123456"), false);
+
+    // Verify listActiveCompute exposes progress on async_ops
+    const active = await listActiveCompute(cfg, owner);
+    const listedOp = active.async_ops.find((o) => o.op_id === opId);
+    assert.ok(listedOp?.progress);
+    assert.equal(listedOp.progress?.phase, "completed");
+
+    // Verify all-503 failure surfaces last_http_status=503 cleanly
+    const failedSync = await acquireCompute(
+      cfg,
+      {
+        provider: "colab",
+        card: "A100",
+        fast_fallback: true,
+        async_mode: false,
+      },
+      owner
+    );
+    assert.equal(failedSync.ok, false);
+    assert.equal(failedSync.last_http_status, 503);
+    assert.match(String(failedSync.error), /HTTP 503/);
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

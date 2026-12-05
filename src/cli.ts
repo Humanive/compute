@@ -22,7 +22,7 @@ function usage(): void {
 Daily Compute:
   compute resources | res [--json]
   compute match [--gpu model] [--vram-gb N] [--count N] [--mode interactive|batch|any] [--include-partial]
-  compute request <card> [-s name] [--provider colab] [--probe] [--sync|--async]
+  compute request <card> [-s name] [--provider colab] [--probe] [--sync|--async] [--fast-fallback] [--fallback L4,T4] [--retries N] [--backoff N] [--timeout N]
   compute request --gpu <model> [--vram-gb N] [--count N] [--mode interactive|batch|any] [--dry-run] [--include-partial]
   compute exec <provider> <command...> [-t target] [--card t4x2] [--async] [--wait] [--timeout N]
   compute upload <provider> <local_path> [remote_dir] [-t target]
@@ -684,6 +684,12 @@ async function main(): Promise<void> {
       if (flags.probe) body.probe = true;
       if (flags.sync) body.async_mode = false;
       if (flags.async) body.async_mode = true;
+      if (flags["fast-fallback"]) body.fast_fallback = true;
+      const fallbackFlag = strFlag(flags, "fallback") || strFlag(flags, "fallback-cards");
+      if (fallbackFlag) body.fallback_cards = fallbackFlag;
+      if (strFlag(flags, "retries") !== undefined) body.retries = Number(strFlag(flags, "retries"));
+      if (strFlag(flags, "backoff") !== undefined) body.retry_backoff_sec = Number(strFlag(flags, "backoff"));
+      if (strFlag(flags, "timeout") !== undefined) body.request_timeout_sec = Number(strFlag(flags, "timeout"));
       out = await req("POST", "/v1/acquire", body);
       break;
     }

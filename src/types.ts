@@ -156,6 +156,30 @@ export interface AsyncOpStarted {
   poll_with: string;
 }
 
+export interface ColabAttemptRecord {
+  card: string;
+  account?: string;
+  route?: string;
+  ok: boolean;
+  http_status?: number | null;
+  error?: string;
+}
+
+export interface AsyncOpProgress {
+  phase: string;
+  card?: string | null;
+  account?: string | null;
+  route?: string | null;
+  attempt?: number;
+  retry?: number;
+  last_http_status?: number | null;
+  last_error?: string | null;
+  fast_fallback?: boolean;
+  fallback_cards?: string[];
+  updated_at: string;
+  attempts?: ColabAttemptRecord[];
+}
+
 export interface AsyncOpState {
   op_id: string;
   kind: string;
@@ -163,8 +187,10 @@ export interface AsyncOpState {
   owner: string | null;
   status: "running" | "completed" | "failed";
   started_at: string;
+  updated_at?: string;
   finished_at: string | null;
   exit_code?: number | null;
+  progress?: AsyncOpProgress | null;
   result: unknown;
   [key: string]: unknown;
 }
@@ -225,6 +251,8 @@ export interface ActiveComputeList {
     status: string;
     owner: string | null;
     started_at: string;
+    updated_at?: string;
+    progress?: AsyncOpProgress | null;
   }>;
 }
 
@@ -414,6 +442,12 @@ export interface AcquireInput {
   session?: string;
   probe?: boolean;
   async_mode?: boolean | null;
+  // Colab retry & fast-fallback options
+  fast_fallback?: boolean;
+  fallback_cards?: string[] | string;
+  retries?: number;
+  retry_backoff_sec?: number;
+  request_timeout_sec?: number;
   // Cross-provider match fields
   gpu?: string;
   min_vram_gb?: number;
