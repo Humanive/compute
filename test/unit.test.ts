@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -7,13 +8,17 @@ import { authenticateBearer, createKey, isProviderAllowed, listKeys, revokeKey }
 import {
   addSshProvider,
   checkOwnership,
+  completeColabLogin,
   loadComputeConfig,
+  loginKaggleAccount,
   recordOwnership,
   redactSecrets,
   removeSshProvider,
   resolveSshTarget,
+  startColabLogin,
 } from "../src/providers.js";
 import { COLAB_CATALOG, KAGGLE_CATALOG, matchResources, parseSshProbeOutput } from "../src/resources.js";
+import { createComputeServer } from "../src/server.js";
 import type { Principal, ResourceInventory, SshHostConfig } from "../src/types.js";
 
 function mkTmpDir(): string {
@@ -278,4 +283,79 @@ test("matchResources preserves interactive vs batch semantics, count, VRAM, and 
   });
   assert.equal(m3Partial.matches.length, 1);
   assert.deepEqual(m3Partial.matches[0].suggested_device_indices, [4, 5]);
+});
+
+test("provider login endpoints enforce admin role, start Colab PKCE, and save Kaggle credentials without echoing secrets", async () => {
+  const dir = mkTmpDir();
+  const prevColab = process.env.COLAB_POOL_HOME;
+  const prevKaggle = process.env.KAGGLE_POOL_HOME;
+  process.env.COLAB_POOL_HOME = path.join(dir, "colab-pool");
+  process.env.KAGGLE_POOL_HOME = path.join(dir, "kaggle-pool");
+  const server = createComputeServer({ stateDir: dir });
+
+  try {
+    const cfg = loadComputeConfig(dir);
+    const bob: Principal = { key_id: "k2", user: "bob", role: "user", allowed_providers: ["*"] };
+    assert.equal((await startColabLogin(cfg, { account: "acc1" }, bob)).status, 403);
+    assert.equal(
+      (await completeColabLogin(cfg, { account: "acc1", state: "abcdefghijklmnop", code: "x" }, bob)).status,
+      403
+    );
+    assert.equal(
+      (await loginKaggleAccount(cfg, { account: "k1", username: "u", key: "k", no_check: true }, bob)).status,
+      403
+    );
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const adminKey = createKey(dir, { user: "owner", role: "admin", allowed_providers: ["*"] });
+    const userKey = createKey(dir, { user: "bob", role: "user", allowed_providers: ["*"] });
+
+    // Non-admin HTTP 403
+    const denied = await fetch(`${baseUrl}/v1/providers/colab/login/start`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${userKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ account: "acc1" }),
+    });
+    assert.equal(denied.status, 403);
+
+    // Admin Colab PKCE start returns real Google OAuth URL + state
+    const colabStart = await fetch(`${baseUrl}/v1/providers/colab/login/start`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ account: "acc1" }),
+    });
+    assert.equal(colabStart.status, 200);
+    const colabJson = (await colabStart.json()) as { ok: boolean; auth_url: string; state: string };
+    assert.equal(colabJson.ok, true);
+    assert.match(colabJson.auth_url, /accounts\.google\.com\/o\/oauth2\/auth/);
+    assert.match(colabJson.auth_url, /code_challenge_method=S256/);
+
+    // Admin Kaggle login persists credentials (0600) and never echoes the key
+    const kRes = await fetch(`${baseUrl}/v1/providers/kaggle/login`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        account: "demo",
+        username: "demo_user",
+        key: "super_secret_kaggle_key_999",
+        no_check: true,
+      }),
+    });
+    assert.equal(kRes.status, 200);
+    const kText = await kRes.text();
+    assert.equal(kText.includes("super_secret_kaggle_key_999"), false);
+    const kJson = JSON.parse(kText) as { ok: boolean; creds_saved: boolean; username: string };
+    assert.equal(kJson.ok, true);
+    assert.equal(kJson.creds_saved, true);
+    assert.equal(kJson.username, "demo_user");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevColab === undefined) delete process.env.COLAB_POOL_HOME;
+    else process.env.COLAB_POOL_HOME = prevColab;
+    if (prevKaggle === undefined) delete process.env.KAGGLE_POOL_HOME;
+    else process.env.KAGGLE_POOL_HOME = prevKaggle;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

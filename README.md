@@ -37,6 +37,10 @@ node ./dist/src/cli.js login http://127.0.0.1:8787 cgw_<token>
 # See providers.example.json for an example config file.
 compute provider add gpu-box my-gpu-server --owner owner --desc "Lab GPU server"
 
+# Login/add Colab or Kaggle pool accounts through the gateway (admin only)
+compute provider login colab ultra2
+compute provider login kaggle main --file ~/.kaggle/kaggle.json
+
 # Discover all authorized providers & unified live resource inventory
 compute providers
 compute resources          # human-readable table (all SSH GPUs, VRAM/procs, Colab CU/catalog, Kaggle batch)

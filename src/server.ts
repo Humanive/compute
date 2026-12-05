@@ -6,6 +6,7 @@ import { authenticateBearer } from "./auth.js";
 import {
   acquireCompute,
   addSshProvider,
+  completeColabLogin,
   discoverProviders,
   execCompute,
   getComputeLogs,
@@ -13,19 +14,24 @@ import {
   getStateDir,
   listActiveCompute,
   loadComputeConfig,
+  loginKaggleAccount,
   pullComputeOutput,
   redactSecrets,
   releaseCompute,
   removeSshProvider,
+  startColabLogin,
 } from "./providers.js";
 import { discoverResources, matchResources } from "./resources.js";
 import type {
   AcquireInput,
   ActionResponse,
   AddSshProviderInput,
+  ColabLoginCompleteInput,
+  ColabLoginStartInput,
   ComputeConfig,
   ExecInput,
   JsonRpcRequest,
+  KaggleLoginInput,
   LogsInput,
   MatchQuery,
   McpToolDefinition,
@@ -296,6 +302,12 @@ async function dispatchAction(
       return addSshProvider(cfg, args as unknown as AddSshProviderInput, principal);
     case "compute_provider_remove":
       return removeSshProvider(cfg, args as unknown as RemoveSshProviderInput, principal);
+    case "compute_provider_colab_login_start":
+      return await startColabLogin(cfg, args as unknown as ColabLoginStartInput, principal);
+    case "compute_provider_colab_login_complete":
+      return await completeColabLogin(cfg, args as unknown as ColabLoginCompleteInput, principal);
+    case "compute_provider_kaggle_login":
+      return await loginKaggleAccount(cfg, args as unknown as KaggleLoginInput, principal);
     default:
       return { ok: false, status: 404, error: `Unknown action '${action}'` };
   }
@@ -554,6 +566,27 @@ export function createComputeServer({
       if (rmMatch) {
         const id = decodeURIComponent(rmMatch[1]);
         const result = await dispatchAction(stateDir, "compute_provider_remove", { id }, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/providers/colab/login/start") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_provider_colab_login_start", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/providers/colab/login/complete") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_provider_colab_login_complete", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/providers/kaggle/login") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_provider_kaggle_login", body, principal);
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
         return;
       }

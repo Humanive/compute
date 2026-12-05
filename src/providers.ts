@@ -25,10 +25,13 @@ import type {
   AsyncOpState,
   CmdResult,
   ColabAccountInfo,
+  ColabLoginCompleteInput,
+  ColabLoginStartInput,
   ColabRouteInfo,
   ComputeConfig,
   ExecInput,
   KaggleAccountInfo,
+  KaggleLoginInput,
   LogsInput,
   OwnershipCheckResult,
   OwnershipRecord,
@@ -204,6 +207,58 @@ export async function runCmd(
       stderr: redactSecrets((e.stderr || e.message || "").trim()),
     };
   }
+}
+
+export function runCmdWithStdin(
+  cmd: string,
+  args: string[],
+  stdinText: string,
+  { timeoutMs = 45_000, env = {} }: { timeoutMs?: number; env?: Record<string, string> } = {}
+): Promise<CmdResult> {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, {
+      env: baseEnv(env),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (res: CmdResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(res);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish({
+        ok: false,
+        code: 124,
+        stdout: redactSecrets(stdout.trim()),
+        stderr: redactSecrets((stderr || "Command timed out").trim()),
+      });
+    }, timeoutMs);
+
+    child.stdout.on("data", (d: Buffer) => {
+      if (stdout.length < 2 * 1024 * 1024) stdout += d.toString("utf8");
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      if (stderr.length < 2 * 1024 * 1024) stderr += d.toString("utf8");
+    });
+    child.on("error", (err) => {
+      finish({ ok: false, code: 1, stdout: "", stderr: redactSecrets(err.message) });
+    });
+    child.on("close", (code) => {
+      finish({
+        ok: code === 0,
+        code: typeof code === "number" ? code : 1,
+        stdout: redactSecrets(stdout.trim()),
+        stderr: redactSecrets(stderr.trim()),
+      });
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(stdinText, "utf8");
+  });
 }
 
 interface ProvidersFileShape {
@@ -388,6 +443,111 @@ export function removeSshProvider(
   fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, p);
   return { ok: true, removed: `ssh:${id}` };
+}
+
+const VALID_ACCOUNT_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+
+export async function startColabLogin(
+  cfg: ComputeConfig,
+  { account }: ColabLoginStartInput,
+  principal: Principal | null | undefined
+): Promise<ActionResponse> {
+  if (!principal || principal.role !== "admin") {
+    return { ok: false, status: 403, error: "Admin role required to login Colab accounts" };
+  }
+  if (!cfg.colab_enabled) {
+    return { ok: false, status: 400, error: "Colab provider is disabled" };
+  }
+  if (!VALID_ACCOUNT_RE.test(account || "")) {
+    return { ok: false, status: 400, error: "Invalid account name (use letters, digits, -, _)" };
+  }
+  const r = await runCmd(cfg.colab_pool_bin, ["account", "login", account, "--start", "--json"], {
+    timeoutMs: 25_000,
+  });
+  try {
+    const parsed = JSON.parse(r.stdout) as ActionResponse;
+    return parsed.ok === false ? { ...parsed, status: 400 } : parsed;
+  } catch {
+    return { ok: false, status: 500, error: r.stderr || r.stdout || "Failed to start Colab OAuth login" };
+  }
+}
+
+export async function completeColabLogin(
+  cfg: ComputeConfig,
+  { account, state, code }: ColabLoginCompleteInput,
+  principal: Principal | null | undefined
+): Promise<ActionResponse> {
+  if (!principal || principal.role !== "admin") {
+    return { ok: false, status: 403, error: "Admin role required to complete Colab login" };
+  }
+  if (!cfg.colab_enabled) {
+    return { ok: false, status: 400, error: "Colab provider is disabled" };
+  }
+  if (!VALID_ACCOUNT_RE.test(account || "")) {
+    return { ok: false, status: 400, error: "Invalid account name" };
+  }
+  if (!state || !/^[A-Za-z0-9_-]{16,128}$/.test(state)) {
+    return { ok: false, status: 400, error: "Invalid OAuth state token" };
+  }
+  if (!code || !code.trim()) {
+    return { ok: false, status: 400, error: "Authorization code is required" };
+  }
+
+  // Pass code over stdin so it never appears in process argv
+  const r = await runCmdWithStdin(
+    cfg.colab_pool_bin,
+    ["account", "login", account, "--complete", "--state", state, "--code-stdin", "--json"],
+    `${code.trim()}\n`,
+    { timeoutMs: 35_000 }
+  );
+  try {
+    const parsed = JSON.parse(r.stdout) as ActionResponse;
+    return parsed.ok === false ? { ...parsed, status: 400 } : parsed;
+  } catch {
+    return { ok: false, status: 400, error: r.stderr || r.stdout || "Failed to complete Colab OAuth login" };
+  }
+}
+
+export async function loginKaggleAccount(
+  cfg: ComputeConfig,
+  { account, username, key, token, kaggle_json, no_check = false }: KaggleLoginInput,
+  principal: Principal | null | undefined
+): Promise<ActionResponse> {
+  if (!principal || principal.role !== "admin") {
+    return { ok: false, status: 403, error: "Admin role required to add Kaggle accounts" };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  if (!VALID_ACCOUNT_RE.test(account || "")) {
+    return { ok: false, status: 400, error: "Invalid account name (use letters, digits, -, _)" };
+  }
+
+  const payload =
+    kaggle_json && typeof kaggle_json === "object"
+      ? kaggle_json
+      : {
+          ...(username ? { username } : {}),
+          ...(key ? { key } : {}),
+          ...(token ? { token } : {}),
+        };
+  if (!payload.key && !payload.token) {
+    return { ok: false, status: 400, error: "Kaggle credentials require 'key' (with 'username') or 'token'" };
+  }
+
+  const args = ["account", "add", account, "--payload-stdin", "--json"];
+  if (no_check) args.push("--no-check");
+
+  // Pass credentials over stdin so secrets never appear in process argv
+  const r = await runCmdWithStdin(cfg.kaggle_pool_bin, args, JSON.stringify(payload), {
+    timeoutMs: 30_000,
+  });
+  try {
+    const parsed = JSON.parse(r.stdout) as ActionResponse;
+    return parsed.ok === false ? { ...parsed, status: 400 } : parsed;
+  } catch {
+    return { ok: false, status: 400, error: r.stderr || r.stdout || "Failed to add Kaggle account" };
+  }
 }
 
 interface StartAsyncOpParams {

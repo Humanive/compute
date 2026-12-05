@@ -89,6 +89,25 @@ export interface RemoveSshProviderInput {
   id: string;
 }
 
+export interface ColabLoginStartInput {
+  account: string;
+}
+
+export interface ColabLoginCompleteInput {
+  account: string;
+  state: string;
+  code: string;
+}
+
+export interface KaggleLoginInput {
+  account: string;
+  username?: string;
+  key?: string;
+  token?: string;
+  kaggle_json?: Record<string, unknown>;
+  no_check?: boolean;
+}
+
 // --- Ownership & Subprocess Execution ---
 
 export interface OwnershipRecord {

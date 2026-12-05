@@ -7,6 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
+import readline from "node:readline/promises";
 import { createKey, listKeys, revokeKey } from "./auth.js";
 import { getStateDir } from "./providers.js";
 import { createComputeServer } from "./server.js";
@@ -39,6 +40,8 @@ Daily Compute Usage:
   compute release <session> [--provider colab]
   compute provider add <id> <ssh_host> [--owner user] [--desc "..."] [--workspace-root /path]
   compute provider rm <id>
+  compute provider login colab <account> [--state <st> --code <code>]
+  compute provider login kaggle <account> [--file <kaggle.json>] [--username <user>] [--no-check]
 `);
 }
 
@@ -430,7 +433,76 @@ async function main(): Promise<void> {
         out = await apiRequest("DELETE", `/v1/providers/ssh/${encodeURIComponent(id)}`);
         break;
       }
-      throw new Error("Usage: compute provider <add|rm> ...");
+      if (sub === "login") {
+        const kind = pos[1];
+        const account = pos[2];
+        if (kind === "colab") {
+          if (!account) {
+            throw new Error("Usage: compute provider login colab <account> [--state <st> --code <code>]");
+          }
+          const stateArg = strFlag(flags, "state");
+          const codeArg = strFlag(flags, "code");
+          if (stateArg && codeArg) {
+            out = await apiRequest("POST", "/v1/providers/colab/login/complete", {
+              account,
+              state: stateArg,
+              code: codeArg,
+            });
+            break;
+          }
+          const started = await apiRequest<{ ok: boolean; auth_url?: string; state?: string }>(
+            "POST",
+            "/v1/providers/colab/login/start",
+            { account }
+          );
+          if (!started.ok || !started.auth_url || !started.state) {
+            out = started;
+            break;
+          }
+          console.error(`\nVisit this URL in any browser to authorize Colab account '${account}':\n`);
+          console.error(`  ${started.auth_url}\n`);
+          const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+          let code = "";
+          try {
+            code = (await rl.question("Enter the authorization code: ")).trim();
+          } finally {
+            rl.close();
+          }
+          if (!code) throw new Error("Authorization code cannot be empty");
+          out = await apiRequest("POST", "/v1/providers/colab/login/complete", {
+            account,
+            state: started.state,
+            code,
+          });
+          break;
+        }
+        if (kind === "kaggle") {
+          if (!account) {
+            throw new Error(
+              "Usage: compute provider login kaggle <account> [--file <kaggle.json>] [--username <user>]"
+            );
+          }
+          const fileFlag = strFlag(flags, "file");
+          let body: Record<string, unknown> = { account, ...(flags["no-check"] ? { no_check: true } : {}) };
+          if (fileFlag) {
+            const parsed = JSON.parse(fs.readFileSync(fileFlag, "utf8")) as Record<string, unknown>;
+            body.kaggle_json = parsed;
+          } else {
+            const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+            try {
+              const username = strFlag(flags, "username") || (await rl.question("Kaggle username: ")).trim();
+              const key = (await rl.question("Kaggle API key (or KGAT_ token): ")).trim();
+              body = { ...body, username, key };
+            } finally {
+              rl.close();
+            }
+          }
+          out = await apiRequest("POST", "/v1/providers/kaggle/login", body);
+          break;
+        }
+        throw new Error("Usage: compute provider login <colab|kaggle> <account> ...");
+      }
+      throw new Error("Usage: compute provider <add|rm|login> ...");
     }
     default:
       usage();
