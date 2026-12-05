@@ -312,16 +312,32 @@ test("provider login endpoints enforce admin role, start Colab PKCE, and save Ka
     const adminKey = createKey(dir, { user: "owner", role: "admin", allowed_providers: ["*"] });
     const userKey = createKey(dir, { user: "bob", role: "user", allowed_providers: ["*"] });
 
-    // Non-admin HTTP 403
-    const denied = await fetch(`${baseUrl}/v1/providers/colab/login/start`, {
+    // Non-admin HTTP 403 on new /v1/accounts/* route
+    const denied = await fetch(`${baseUrl}/v1/accounts/colab/login/start`, {
       method: "POST",
       headers: { Authorization: `Bearer ${userKey.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ account: "acc1" }),
     });
     assert.equal(denied.status, 403);
 
+    // Admin /v1/hosts add & list (isolated from non-owner)
+    const addHost = await fetch(`${baseUrl}/v1/hosts`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "lab1", host: "lab1-ssh", owner: "owner" }),
+    });
+    assert.equal(addHost.status, 200);
+    const adminHosts = (await (
+      await fetch(`${baseUrl}/v1/hosts`, { headers: { Authorization: `Bearer ${adminKey.token}` } })
+    ).json()) as { hosts: Array<{ id: string }> };
+    const bobHosts = (await (
+      await fetch(`${baseUrl}/v1/hosts`, { headers: { Authorization: `Bearer ${userKey.token}` } })
+    ).json()) as { hosts: Array<{ id: string }> };
+    assert.equal(adminHosts.hosts.length, 1);
+    assert.equal(bobHosts.hosts.length, 0);
+
     // Admin Colab PKCE start returns real Google OAuth URL + state
-    const colabStart = await fetch(`${baseUrl}/v1/providers/colab/login/start`, {
+    const colabStart = await fetch(`${baseUrl}/v1/accounts/colab/login/start`, {
       method: "POST",
       headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ account: "acc1" }),
@@ -333,7 +349,7 @@ test("provider login endpoints enforce admin role, start Colab PKCE, and save Ka
     assert.match(colabJson.auth_url, /code_challenge_method=S256/);
 
     // Admin Kaggle login persists credentials (0600) and never echoes the key
-    const kRes = await fetch(`${baseUrl}/v1/providers/kaggle/login`, {
+    const kRes = await fetch(`${baseUrl}/v1/accounts/kaggle/login`, {
       method: "POST",
       headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -350,6 +366,12 @@ test("provider login endpoints enforce admin role, start Colab PKCE, and save Ka
     assert.equal(kJson.ok, true);
     assert.equal(kJson.creds_saved, true);
     assert.equal(kJson.username, "demo_user");
+
+    // Admin /v1/accounts returns ok
+    const acctsRes = await fetch(`${baseUrl}/v1/accounts`, {
+      headers: { Authorization: `Bearer ${adminKey.token}` },
+    });
+    assert.equal(acctsRes.status, 200);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevColab === undefined) delete process.env.COLAB_POOL_HOME;

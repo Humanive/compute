@@ -33,33 +33,30 @@ node ./dist/src/cli.js login http://127.0.0.1:8787 cgw_<token>
 ## Daily Usage
 
 ```bash
-# Add an authorized SSH GPU host (hot-reloads providers.json, bound to your owner)
+# 1. Manage SSH GPU servers (hosts)
 # See providers.example.json for an example config file.
-compute provider add gpu-box my-gpu-server --owner owner --desc "Lab GPU server"
+compute host add gpu-box my-gpu-server --owner owner --desc "Lab GPU server"
+compute host ls
 
-# Login/add Colab or Kaggle pool accounts through the gateway (admin only)
-compute provider login colab ultra2
-compute provider login kaggle main --file ~/.kaggle/kaggle.json
+# 2. Manage Colab & Kaggle pool accounts (admin only)
+compute account ls
+compute account login colab ultra2
+compute account login kaggle main --file ~/.kaggle/kaggle.json
 
-# Discover all authorized providers & unified live resource inventory
-compute providers
+# 3. Unified live resource inventory & matching
 compute resources          # human-readable table (all SSH GPUs, VRAM/procs, Colab CU/catalog, Kaggle batch)
 compute resources --json   # structured JSON for scripts/agents
-
-# Match resources across providers without assuming source (interactive vs batch preserved)
 compute match --vram-gb 20 --mode interactive
 compute match --gpu T4 --count 2 --mode batch
 compute request --gpu 3090 --vram-gb 20 --dry-run
 
-# Run a command on SSH
+# 4. Run compute (SSH / Colab / Kaggle)
 compute exec ssh:gpu-box "nvidia-smi --query-gpu=name --format=csv,noheader"
 
-# Acquire a Colab GPU, run commands, then release
 compute request T4 -s work1
 compute exec colab "nvidia-smi" -t work1
 compute release work1
 
-# Submit a Kaggle dual-T4 batch job, check status, fetch logs/outputs
 compute exec kaggle "nvidia-smi > /kaggle/working/gpu.txt" --card t4x2
 compute status kaggle <job_id>
 compute logs <job_id>

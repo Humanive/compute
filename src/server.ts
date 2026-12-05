@@ -13,6 +13,8 @@ import {
   getComputeStatus,
   getStateDir,
   listActiveCompute,
+  listPoolAccounts,
+  listSshHosts,
   loadComputeConfig,
   loginKaggleAccount,
   pullComputeOutput,
@@ -302,6 +304,10 @@ async function dispatchAction(
       return addSshProvider(cfg, args as unknown as AddSshProviderInput, principal);
     case "compute_provider_remove":
       return removeSshProvider(cfg, args as unknown as RemoveSshProviderInput, principal);
+    case "compute_hosts_list":
+      return listSshHosts(cfg, principal);
+    case "compute_accounts_list":
+      return await listPoolAccounts(cfg, principal);
     case "compute_provider_colab_login_start":
       return await startColabLogin(cfg, args as unknown as ColabLoginStartInput, principal);
     case "compute_provider_colab_login_complete":
@@ -555,14 +561,22 @@ export function createComputeServer({
         return;
       }
 
-      if (req.method === "POST" && pathname === "/v1/providers/ssh") {
+      if (req.method === "GET" && pathname === "/v1/hosts") {
+        const result = await dispatchAction(stateDir, "compute_hosts_list", {}, principal);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && (pathname === "/v1/hosts" || pathname === "/v1/providers/ssh")) {
         const body = await readJsonBody(req);
         const result = await dispatchAction(stateDir, "compute_provider_add", body, principal);
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
         return;
       }
 
-      const rmMatch = req.method === "DELETE" && pathname.match(/^\/v1\/providers\/ssh\/([^/]+)$/);
+      const rmMatch =
+        req.method === "DELETE" &&
+        (pathname.match(/^\/v1\/hosts\/([^/]+)$/) || pathname.match(/^\/v1\/providers\/ssh\/([^/]+)$/));
       if (rmMatch) {
         const id = decodeURIComponent(rmMatch[1]);
         const result = await dispatchAction(stateDir, "compute_provider_remove", { id }, principal);
@@ -570,21 +584,42 @@ export function createComputeServer({
         return;
       }
 
-      if (req.method === "POST" && pathname === "/v1/providers/colab/login/start") {
+      if (req.method === "GET" && pathname === "/v1/accounts") {
+        const result = await dispatchAction(stateDir, "compute_accounts_list", {}, principal);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (
+        req.method === "POST" &&
+        (pathname === "/v1/accounts/colab/login/start" || pathname === "/v1/providers/colab/login/start")
+      ) {
         const body = await readJsonBody(req);
         const result = await dispatchAction(stateDir, "compute_provider_colab_login_start", body, principal);
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
         return;
       }
 
-      if (req.method === "POST" && pathname === "/v1/providers/colab/login/complete") {
+      if (
+        req.method === "POST" &&
+        (pathname === "/v1/accounts/colab/login/complete" ||
+          pathname === "/v1/providers/colab/login/complete")
+      ) {
         const body = await readJsonBody(req);
-        const result = await dispatchAction(stateDir, "compute_provider_colab_login_complete", body, principal);
+        const result = await dispatchAction(
+          stateDir,
+          "compute_provider_colab_login_complete",
+          body,
+          principal
+        );
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
         return;
       }
 
-      if (req.method === "POST" && pathname === "/v1/providers/kaggle/login") {
+      if (
+        req.method === "POST" &&
+        (pathname === "/v1/accounts/kaggle/login" || pathname === "/v1/providers/kaggle/login")
+      ) {
         const body = await readJsonBody(req);
         const result = await dispatchAction(stateDir, "compute_provider_kaggle_login", body, principal);
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);

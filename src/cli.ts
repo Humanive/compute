@@ -14,34 +14,38 @@ import { createComputeServer } from "./server.js";
 import type { ActionResponse, ResourceInventory, Role } from "./types.js";
 
 function usage(): void {
-  console.error(`Usage: compute <command> [args...]
+  console.error(`compute — personal compute gateway for SSH, Colab, and Kaggle
 
-Server & Local Admin:
-  compute serve [--host 127.0.0.1] [--port 8787] [--state-dir <dir>]
-  compute key create <user> [--role admin|user] [--providers *|colab,kaggle,ssh:gpu-box] [--label "..."]
-  compute key list
-  compute key revoke <key_id>
-
-Remote Client Setup (env COMPUTE_URL + COMPUTE_KEY, or saved via login):
-  compute login <url> <token>
-  compute whoami
-
-Daily Compute Usage:
-  compute providers
-  compute resources [--json]
+Daily Compute:
+  compute resources | res [--json]
   compute match [--gpu model] [--vram-gb N] [--count N] [--mode interactive|batch|any] [--include-partial]
-  compute ps | list
   compute request <card> [-s name] [--provider colab] [--probe] [--sync|--async]
   compute request --gpu <model> [--vram-gb N] [--count N] [--mode interactive|batch|any] [--dry-run] [--include-partial]
   compute exec <provider> <command...> [-t target] [--card t4x2] [--async] [--wait] [--timeout N]
+  compute ps | list
   compute status <op_id | provider target>
   compute logs <job_id> [--tail N]
   compute pull <job_id> [--file name]
   compute release <session> [--provider colab]
-  compute provider add <id> <ssh_host> [--owner user] [--desc "..."] [--workspace-root /path]
-  compute provider rm <id>
-  compute provider login colab <account> [--state <st> --code <code>]
-  compute provider login kaggle <account> [--file <kaggle.json>] [--username <user>] [--no-check]
+
+Hosts (SSH GPU servers):
+  compute host ls [--json]
+  compute host add <id> <ssh_host> [--owner user] [--desc "..."] [--workspace-root /path]
+  compute host rm <id>
+
+Accounts (Colab & Kaggle pools):
+  compute account ls [--json]
+  compute account login colab <name> [--state <st> --code <code>]
+  compute account login kaggle <name> [--file <kaggle.json>] [--username <user>] [--no-check]
+
+Gateway & Auth:
+  compute providers
+  compute login <url> <token>
+  compute whoami
+  compute serve [--host 127.0.0.1] [--port 8787] [--state-dir <dir>]
+  compute key create <user> [--role admin|user] [--providers *|colab,kaggle,ssh:gpu-box] [--label "..."]
+  compute key list
+  compute key revoke <key_id>
 `);
 }
 
@@ -211,6 +215,115 @@ function formatResourcesTable(data: ResourceInventory): string {
   return lines.join("\n");
 }
 
+function formatAccountsTable(data: {
+  colab?: Array<{ name?: string; balance_cu?: number; balance?: number; active?: number; eligible_gpus?: string[]; error?: string | null }>;
+  kaggle?: Array<{ name?: string; username?: string; ok?: boolean; error?: string | null }>;
+}): string {
+  const lines: string[] = [];
+  lines.push("[colab]");
+  const colab = data.colab || [];
+  if (colab.length === 0) {
+    lines.push("  (no Colab accounts)");
+  } else {
+    for (const a of colab) {
+      const cu = a.balance_cu ?? a.balance;
+      const cuStr = typeof cu === "number" ? `${cu.toFixed(2)} CU` : "-";
+      const gpus = Array.isArray(a.eligible_gpus) && a.eligible_gpus.length ? a.eligible_gpus.join(",") : "-";
+      const err = a.error ? ` | err=${a.error}` : "";
+      lines.push(`  ${a.name || "?"} | ${cuStr} | active=${a.active ?? 0} | gpus=${gpus}${err}`);
+    }
+  }
+  lines.push("");
+  lines.push("[kaggle]");
+  const kaggle = data.kaggle || [];
+  if (kaggle.length === 0) {
+    lines.push("  (no Kaggle accounts)");
+  } else {
+    for (const a of kaggle) {
+      const st = a.ok === false || a.error ? `ERR (${a.error || "unhealthy"})` : "OK";
+      lines.push(`  ${a.name || "?"} | user=${a.username || "-"} | ${st}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+function formatHostsTable(data: {
+  hosts?: Array<{ id: string; host: string; isolation?: string; owner?: string; description?: string }>;
+}): string {
+  const hosts = data.hosts || [];
+  if (hosts.length === 0) return "(no SSH hosts configured)";
+  return hosts
+    .map(
+      (h) =>
+        `ssh:${h.id} -> ${h.host} | isolation=${h.isolation || "?"}${h.owner ? ` | owner=${h.owner}` : ""}${h.description ? ` | ${h.description}` : ""}`
+    )
+    .join("\n");
+}
+
+async function runAccountLogin(
+  kind: string | undefined,
+  account: string | undefined,
+  flags: Record<string, FlagValue>
+): Promise<unknown> {
+  if (kind === "colab") {
+    if (!account) {
+      throw new Error("Usage: compute account login colab <name> [--state <st> --code <code>]");
+    }
+    const stateArg = strFlag(flags, "state");
+    const codeArg = strFlag(flags, "code");
+    if (stateArg && codeArg) {
+      return await apiRequest("POST", "/v1/accounts/colab/login/complete", {
+        account,
+        state: stateArg,
+        code: codeArg,
+      });
+    }
+    const started = await apiRequest<{ ok: boolean; auth_url?: string; state?: string }>(
+      "POST",
+      "/v1/accounts/colab/login/start",
+      { account }
+    );
+    if (!started.ok || !started.auth_url || !started.state) return started;
+    console.error(`\nVisit this URL in any browser to authorize Colab account '${account}':\n`);
+    console.error(`  ${started.auth_url}\n`);
+    const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+    let code = "";
+    try {
+      code = (await rl.question("Enter the authorization code: ")).trim();
+    } finally {
+      rl.close();
+    }
+    if (!code) throw new Error("Authorization code cannot be empty");
+    return await apiRequest("POST", "/v1/accounts/colab/login/complete", {
+      account,
+      state: started.state,
+      code,
+    });
+  }
+  if (kind === "kaggle") {
+    if (!account) {
+      throw new Error("Usage: compute account login kaggle <name> [--file <kaggle.json>] [--username <user>]");
+    }
+    const fileFlag = strFlag(flags, "file");
+    let body: Record<string, unknown> = { account, ...(flags["no-check"] ? { no_check: true } : {}) };
+    if (fileFlag) {
+      const parsed = JSON.parse(fs.readFileSync(fileFlag, "utf8")) as Record<string, unknown>;
+      body.kaggle_json = parsed;
+    } else {
+      const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+      try {
+        const username = strFlag(flags, "username") || (await rl.question("Kaggle username: ")).trim();
+        const key = (await rl.question("Kaggle API key (or KGAT_ token): ")).trim();
+        body = { ...body, username, key };
+      } finally {
+        rl.close();
+      }
+    }
+    return await apiRequest("POST", "/v1/accounts/kaggle/login", body);
+  }
+  throw new Error("Usage: compute account login <colab|kaggle> <name> ...");
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
   if (!cmd || cmd === "-h" || cmd === "--help") {
@@ -300,7 +413,8 @@ async function main(): Promise<void> {
     case "providers":
       out = await apiRequest("GET", "/v1/providers");
       break;
-    case "resources": {
+    case "resources":
+    case "res": {
       const data = await apiRequest<ResourceInventory>("GET", "/v1/resources");
       out = flags.json ? data : formatResourcesTable(data);
       break;
@@ -408,12 +522,18 @@ async function main(): Promise<void> {
       });
       break;
     }
-    case "provider": {
-      const sub = pos[0];
+    case "host":
+    case "hosts": {
+      const sub = pos[0] || "ls";
+      if (sub === "ls" || sub === "list") {
+        const data = await apiRequest<{ hosts?: Array<{ id: string; host: string; isolation?: string; owner?: string; description?: string }> }>("GET", "/v1/hosts");
+        out = flags.json ? data : formatHostsTable(data);
+        break;
+      }
       if (sub === "add") {
         const [, id, host] = pos;
         if (!id || !host) {
-          throw new Error("Usage: compute provider add <id> <ssh_host> [--owner user] [--desc '...']");
+          throw new Error("Usage: compute host add <id> <ssh_host> [--owner user] [--desc '...']");
         }
         const body: Record<string, unknown> = {
           id,
@@ -424,85 +544,65 @@ async function main(): Promise<void> {
             ? { workspace_root: strFlag(flags, "workspace-root") }
             : {}),
         };
-        out = await apiRequest("POST", "/v1/providers/ssh", body);
+        out = await apiRequest("POST", "/v1/hosts", body);
         break;
       }
       if (sub === "rm" || sub === "remove") {
         const id = pos[1];
-        if (!id) throw new Error("Usage: compute provider rm <id>");
-        out = await apiRequest("DELETE", `/v1/providers/ssh/${encodeURIComponent(id)}`);
+        if (!id) throw new Error("Usage: compute host rm <id>");
+        out = await apiRequest("DELETE", `/v1/hosts/${encodeURIComponent(id)}`);
+        break;
+      }
+      throw new Error("Usage: compute host <ls|add|rm> ...");
+    }
+    case "account":
+    case "accounts": {
+      const sub = pos[0] || "ls";
+      if (sub === "ls" || sub === "list") {
+        const data = await apiRequest<{
+          colab?: Array<{ name?: string; balance_cu?: number; balance?: number; active?: number; eligible_gpus?: string[]; error?: string | null }>;
+          kaggle?: Array<{ name?: string; username?: string; ok?: boolean; error?: string | null }>;
+        }>("GET", "/v1/accounts");
+        out = flags.json ? data : formatAccountsTable(data);
+        break;
+      }
+      if (sub === "login" || sub === "add") {
+        out = await runAccountLogin(pos[1], pos[2], flags);
+        break;
+      }
+      throw new Error("Usage: compute account <ls|login> ...");
+    }
+    // Backward-compatible alias for `host` + `account login`
+    case "provider": {
+      const sub = pos[0];
+      if (sub === "add") {
+        const [, id, host] = pos;
+        if (!id || !host) {
+          throw new Error("Usage: compute host add <id> <ssh_host> [--owner user] [--desc '...']");
+        }
+        const body: Record<string, unknown> = {
+          id,
+          host,
+          ...(strFlag(flags, "owner") ? { owner: strFlag(flags, "owner") } : {}),
+          ...(strFlag(flags, "desc") ? { description: strFlag(flags, "desc") } : {}),
+          ...(strFlag(flags, "workspace-root")
+            ? { workspace_root: strFlag(flags, "workspace-root") }
+            : {}),
+        };
+        out = await apiRequest("POST", "/v1/hosts", body);
+        break;
+      }
+      if (sub === "rm" || sub === "remove") {
+        const id = pos[1];
+        if (!id) throw new Error("Usage: compute host rm <id>");
+        out = await apiRequest("DELETE", `/v1/hosts/${encodeURIComponent(id)}`);
         break;
       }
       if (sub === "login") {
-        const kind = pos[1];
-        const account = pos[2];
-        if (kind === "colab") {
-          if (!account) {
-            throw new Error("Usage: compute provider login colab <account> [--state <st> --code <code>]");
-          }
-          const stateArg = strFlag(flags, "state");
-          const codeArg = strFlag(flags, "code");
-          if (stateArg && codeArg) {
-            out = await apiRequest("POST", "/v1/providers/colab/login/complete", {
-              account,
-              state: stateArg,
-              code: codeArg,
-            });
-            break;
-          }
-          const started = await apiRequest<{ ok: boolean; auth_url?: string; state?: string }>(
-            "POST",
-            "/v1/providers/colab/login/start",
-            { account }
-          );
-          if (!started.ok || !started.auth_url || !started.state) {
-            out = started;
-            break;
-          }
-          console.error(`\nVisit this URL in any browser to authorize Colab account '${account}':\n`);
-          console.error(`  ${started.auth_url}\n`);
-          const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-          let code = "";
-          try {
-            code = (await rl.question("Enter the authorization code: ")).trim();
-          } finally {
-            rl.close();
-          }
-          if (!code) throw new Error("Authorization code cannot be empty");
-          out = await apiRequest("POST", "/v1/providers/colab/login/complete", {
-            account,
-            state: started.state,
-            code,
-          });
-          break;
-        }
-        if (kind === "kaggle") {
-          if (!account) {
-            throw new Error(
-              "Usage: compute provider login kaggle <account> [--file <kaggle.json>] [--username <user>]"
-            );
-          }
-          const fileFlag = strFlag(flags, "file");
-          let body: Record<string, unknown> = { account, ...(flags["no-check"] ? { no_check: true } : {}) };
-          if (fileFlag) {
-            const parsed = JSON.parse(fs.readFileSync(fileFlag, "utf8")) as Record<string, unknown>;
-            body.kaggle_json = parsed;
-          } else {
-            const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-            try {
-              const username = strFlag(flags, "username") || (await rl.question("Kaggle username: ")).trim();
-              const key = (await rl.question("Kaggle API key (or KGAT_ token): ")).trim();
-              body = { ...body, username, key };
-            } finally {
-              rl.close();
-            }
-          }
-          out = await apiRequest("POST", "/v1/providers/kaggle/login", body);
-          break;
-        }
-        throw new Error("Usage: compute provider login <colab|kaggle> <account> ...");
+        out = await runAccountLogin(pos[1], pos[2], flags);
+        break;
       }
-      throw new Error("Usage: compute provider <add|rm|login> ...");
+      throw new Error("Usage: compute host <ls|add|rm> OR compute account <ls|login>");
     }
     default:
       usage();

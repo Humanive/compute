@@ -550,6 +550,63 @@ export async function loginKaggleAccount(
   }
 }
 
+export async function listPoolAccounts(
+  cfg: ComputeConfig,
+  principal: Principal
+): Promise<ActionResponse> {
+  const colabAllowed = cfg.colab_enabled && isProviderAllowed(principal, "colab");
+  const kaggleAllowed = cfg.kaggle_enabled && isProviderAllowed(principal, "kaggle");
+
+  const [colabRes, kaggleRes] = await Promise.all([
+    colabAllowed
+      ? runCmd(cfg.colab_pool_bin, ["doctor", "--json"], { timeoutMs: 25_000 })
+      : Promise.resolve(null),
+    kaggleAllowed
+      ? runCmd(cfg.kaggle_pool_bin, ["doctor", "--json"], { timeoutMs: 20_000 })
+      : Promise.resolve(null),
+  ]);
+
+  let colab: ColabAccountInfo[] = [];
+  if (colabRes?.ok) {
+    try {
+      const doc = JSON.parse(colabRes.stdout) as { accounts?: ColabAccountInfo[] };
+      colab = Array.isArray(doc.accounts) ? doc.accounts : [];
+    } catch {}
+  }
+
+  let kaggle: KaggleAccountInfo[] = [];
+  if (kaggleRes?.ok) {
+    try {
+      const doc = JSON.parse(kaggleRes.stdout) as { accounts?: KaggleAccountInfo[] };
+      kaggle = Array.isArray(doc.accounts) ? doc.accounts : [];
+    } catch {}
+  }
+
+  return {
+    ok: true,
+    colab: colabAllowed ? colab : [],
+    kaggle: kaggleAllowed ? kaggle : [],
+  };
+}
+
+export function listSshHosts(cfg: ComputeConfig, principal: Principal): ActionResponse {
+  const hosts = [];
+  for (const entry of cfg.ssh_hosts) {
+    const resolved = resolveSshTarget(entry, principal);
+    if (!resolved.ok) continue;
+    hosts.push({
+      id: entry.id,
+      provider: `ssh:${entry.id}`,
+      host: resolved.host,
+      isolation: resolved.isolation,
+      ...(resolved.workdir ? { workdir: resolved.workdir } : {}),
+      ...(entry.owner ? { owner: entry.owner } : {}),
+      ...(entry.description ? { description: entry.description } : {}),
+    });
+  }
+  return { ok: true, hosts };
+}
+
 interface StartAsyncOpParams {
   kind: string;
   provider: string;
