@@ -1265,7 +1265,7 @@ export async function submitFeedback(
       body: JSON.stringify({
         title: issueTitle,
         body: fullBody,
-        labels: [cleanCategory],
+        labels: [...new Set(["compute_feedback", cleanCategory])],
       }),
     });
     const text = await res.text();
