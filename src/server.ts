@@ -277,15 +277,16 @@ async function dispatchAction(
   principal: Principal
 ): Promise<ActionResponse> {
   const cfg = loadComputeConfig(stateDir);
+  const forceRefresh = Boolean(args?.refresh);
   switch (action) {
     case "compute_providers":
-      return { ok: true, providers: await discoverProviders(cfg, principal) };
+      return { ok: true, providers: await discoverProviders(cfg, principal, { forceRefresh }) };
     case "compute_resources": {
-      const inv = await discoverResources(cfg, principal);
+      const inv = await discoverResources(cfg, principal, { forceRefresh });
       return { ...inv };
     }
     case "compute_match": {
-      const inv = await discoverResources(cfg, principal);
+      const inv = await discoverResources(cfg, principal, { forceRefresh });
       return { ...matchResources(inv, args as MatchQuery) };
     }
     case "compute_list":
@@ -309,7 +310,7 @@ async function dispatchAction(
     case "compute_hosts_list":
       return listSshHosts(cfg, principal);
     case "compute_accounts_list":
-      return await listPoolAccounts(cfg, principal);
+      return await listPoolAccounts(cfg, principal, { forceRefresh });
     case "compute_provider_colab_login_start":
       return await startColabLogin(cfg, args as unknown as ColabLoginStartInput, principal);
     case "compute_provider_colab_login_complete":
@@ -364,11 +365,12 @@ function httpStatusOf(result: ActionResponse, fallback = 400): number {
   return typeof result.status === "number" ? result.status : fallback;
 }
 
-function sendJson(res: http.ServerResponse, status: number, obj: unknown): void {
+function sendJson(res: http.ServerResponse, status: number, obj: unknown, startedAt = 0): void {
   const payload = redactSecrets(JSON.stringify(obj, null, 2));
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
+    ...(startedAt ? { "X-Compute-Latency-Ms": String(Date.now() - startedAt) } : {}),
   });
   res.end(payload);
 }
@@ -454,26 +456,39 @@ async function handleMcp(
   });
 }
 
+export function warmGatewayCaches(stateDir: string): void {
+  const cfg = loadComputeConfig(stateDir);
+  const sysPrincipal: Principal = {
+    key_id: "warmup",
+    user: "system",
+    role: "admin",
+    allowed_providers: ["*"],
+  };
+  discoverResources(cfg, sysPrincipal, { forceRefresh: true }).catch(() => {});
+}
+
 export function createComputeServer({
   stateDir: overrideStateDir = null,
 }: { stateDir?: string | null } = {}): http.Server {
   const stateDir = getStateDir(overrideStateDir);
 
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
+    const startedAt = Date.now();
     try {
       const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
       const pathname = url.pathname.replace(/\/+$/, "") || "/";
+      const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
 
       // Minimal unauthenticated liveness check (no sensitive data)
       if (req.method === "GET" && pathname === "/healthz") {
-        sendJson(res, 200, { ok: true, service: "compute" });
+        sendJson(res, 200, { ok: true, service: "compute" }, startedAt);
         return;
       }
 
       // Default-deny Bearer authentication for every other route
       const auth = authenticateBearer(stateDir, req.headers.authorization);
       if (!auth.ok) {
-        sendJson(res, auth.status || 401, { ok: false, error: auth.error });
+        sendJson(res, auth.status || 401, { ok: false, error: auth.error }, startedAt);
         return;
       }
       const principal = auth.principal;
@@ -486,19 +501,19 @@ export function createComputeServer({
 
       // REST API (/v1/*)
       if (req.method === "GET" && pathname === "/v1/me") {
-        sendJson(res, 200, { ok: true, principal });
+        sendJson(res, 200, { ok: true, principal }, startedAt);
         return;
       }
 
       if (req.method === "GET" && pathname === "/v1/providers") {
-        const result = await dispatchAction(stateDir, "compute_providers", {}, principal);
-        sendJson(res, 200, result);
+        const result = await dispatchAction(stateDir, "compute_providers", { refresh }, principal);
+        sendJson(res, 200, result, startedAt);
         return;
       }
 
       if (req.method === "GET" && pathname === "/v1/resources") {
-        const result = await dispatchAction(stateDir, "compute_resources", {}, principal);
-        sendJson(res, 200, result);
+        const result = await dispatchAction(stateDir, "compute_resources", { refresh }, principal);
+        sendJson(res, 200, result, startedAt);
         return;
       }
 
@@ -589,8 +604,8 @@ export function createComputeServer({
       }
 
       if (req.method === "GET" && pathname === "/v1/accounts") {
-        const result = await dispatchAction(stateDir, "compute_accounts_list", {}, principal);
-        sendJson(res, 200, result);
+        const result = await dispatchAction(stateDir, "compute_accounts_list", { refresh }, principal);
+        sendJson(res, 200, result, startedAt);
         return;
       }
 
@@ -637,13 +652,21 @@ export function createComputeServer({
         return;
       }
 
-      sendJson(res, 404, { ok: false, error: `Not found: ${req.method} ${pathname}` });
+      sendJson(res, 404, { ok: false, error: `Not found: ${req.method} ${pathname}` }, startedAt);
     } catch (err) {
       const e = err as HttpError;
-      sendJson(res, e.status || 500, {
-        ok: false,
-        error: redactSecrets(e.message || "Internal server error"),
-      });
+      sendJson(
+        res,
+        e.status || 500,
+        {
+          ok: false,
+          error: redactSecrets(e.message || "Internal server error"),
+        },
+        startedAt
+      );
     }
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  return server;
 }

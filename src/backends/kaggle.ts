@@ -13,6 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { gatewayCache } from "../cache.js";
 import type { ActionResponse, CmdResult, KaggleAccountInfo } from "../types.js";
 
 const execFileAsync = promisify(execFile);
@@ -224,6 +225,7 @@ export function saveKaggleCredentials(
   const tmp = `${dest}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(doc), { mode: 0o600 });
   fs.renameSync(tmp, dest);
+  gatewayCache.invalidate(`kaggle:${stateDir}:`);
   return { ok: true, dest, username: typeof doc.username === "string" ? doc.username : null };
 }
 
@@ -260,6 +262,7 @@ export function importKaggleAccount(
   const tmp = `${dest}.tmp`;
   fs.writeFileSync(tmp, raw, { mode: 0o600 });
   fs.renameSync(tmp, dest);
+  gatewayCache.invalidate(`kaggle:${stateDir}:`);
   return {
     ok: true,
     account,
@@ -274,31 +277,38 @@ export function importKaggleAccount(
 export async function checkKaggleAccountHealth(
   stateDir: string,
   account: string,
-  { kaggleBin = "" } = {}
+  { kaggleBin = "", forceRefresh = false } = {}
 ): Promise<KaggleAccountInfo> {
-  const username = readKaggleUsername(stateDir, account) || undefined;
-  const r = await execKaggle(stateDir, account, ["kernels", "list", "--mine", "--page-size", "1"], {
-    kaggleBin,
-    timeoutMs: 20_000,
-  });
-  if (r.ok) {
-    return { name: account, username, ok: true, error: null };
-  }
-  return {
-    name: account,
-    username,
-    ok: false,
-    error: (r.stderr || r.stdout || `exit ${r.code}`).slice(0, 200),
-  };
+  const res = await gatewayCache.getOrFetch(
+    `kaggle:${stateDir}:health:${account}`,
+    async (): Promise<KaggleAccountInfo> => {
+      const username = readKaggleUsername(stateDir, account) || undefined;
+      const r = await execKaggle(stateDir, account, ["kernels", "list", "--mine", "--page-size", "1"], {
+        kaggleBin,
+        timeoutMs: 20_000,
+      });
+      if (r.ok) {
+        return { name: account, username, ok: true, error: null };
+      }
+      return {
+        name: account,
+        username,
+        ok: false,
+        error: (r.stderr || r.stdout || `exit ${r.code}`).slice(0, 200),
+      };
+    },
+    { ttlMs: 120_000, staleMs: 600_000, forceRefresh }
+  );
+  return res.value;
 }
 
 export async function kaggleDoctor(
   stateDir: string,
-  { kaggleBin = "" } = {}
+  { kaggleBin = "", forceRefresh = false } = {}
 ): Promise<{ accounts: KaggleAccountInfo[] }> {
   const names = listKaggleAccounts(stateDir);
   const accounts = await Promise.all(
-    names.map((name) => checkKaggleAccountHealth(stateDir, name, { kaggleBin }))
+    names.map((name) => checkKaggleAccountHealth(stateDir, name, { kaggleBin, forceRefresh }))
   );
   return { accounts };
 }

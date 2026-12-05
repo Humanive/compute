@@ -10,7 +10,7 @@ import process from "node:process";
 import readline from "node:readline/promises";
 import { createKey, listKeys, revokeKey } from "./auth.js";
 import { getStateDir } from "./providers.js";
-import { createComputeServer } from "./server.js";
+import { createComputeServer, warmGatewayCaches } from "./server.js";
 import type { ActionResponse, ResourceInventory, Role } from "./types.js";
 
 function usage(): void {
@@ -342,6 +342,7 @@ async function main(): Promise<void> {
     const stateDir = getStateDir(stateDirOverride);
     const server = createComputeServer({ stateDir });
     server.listen(port, host, () => {
+      warmGatewayCaches(stateDir);
       console.log(
         JSON.stringify({
           ok: true,
@@ -412,11 +413,14 @@ async function main(): Promise<void> {
       out = await apiRequest("GET", "/v1/me");
       break;
     case "providers":
-      out = await apiRequest("GET", "/v1/providers");
+      out = await apiRequest("GET", flags.refresh ? "/v1/providers?refresh=1" : "/v1/providers");
       break;
     case "resources":
     case "res": {
-      const data = await apiRequest<ResourceInventory>("GET", "/v1/resources");
+      const data = await apiRequest<ResourceInventory>(
+        "GET",
+        flags.refresh ? "/v1/resources?refresh=1" : "/v1/resources"
+      );
       out = flags.json ? data : formatResourcesTable(data);
       break;
     }
@@ -563,7 +567,7 @@ async function main(): Promise<void> {
         const data = await apiRequest<{
           colab?: Array<{ name?: string; balance_cu?: number; balance?: number; active?: number; eligible_gpus?: string[]; error?: string | null }>;
           kaggle?: Array<{ name?: string; username?: string; ok?: boolean; error?: string | null }>;
-        }>("GET", "/v1/accounts");
+        }>("GET", flags.refresh ? "/v1/accounts?refresh=1" : "/v1/accounts");
         out = flags.json ? data : formatAccountsTable(data);
         break;
       }

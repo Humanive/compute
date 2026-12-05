@@ -16,6 +16,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { isProviderAllowed } from "./auth.js";
+import { gatewayCache } from "./cache.js";
 import {
   colabDoctor,
   colabExec,
@@ -235,6 +236,24 @@ interface ProvidersFileShape {
   colab_bin?: string;
   kaggle_bin?: string;
   colab_relay_hosts?: string[];
+}
+
+export function isLocalHost(host: string): boolean {
+  const h = String(host || "").trim().toLowerCase();
+  return h === "localhost" || h === "127.0.0.1" || h === "::1";
+}
+
+export async function runOnSshHost(
+  host: string,
+  command: string,
+  { timeoutMs = 120_000 } = {}
+): Promise<CmdResult> {
+  if (isLocalHost(host)) {
+    return await runCmd("sh", ["-c", command], { timeoutMs });
+  }
+  return await runCmd("ssh", ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", host, command], {
+    timeoutMs,
+  });
 }
 
 export function loadComputeConfig(stateDir: string): ComputeConfig {
@@ -484,17 +503,22 @@ export function importPoolAccount(
 
 export async function listPoolAccounts(
   cfg: ComputeConfig,
-  principal: Principal
+  principal: Principal,
+  { forceRefresh = false } = {}
 ): Promise<ActionResponse> {
   const colabAllowed = cfg.colab_enabled && isProviderAllowed(principal, "colab");
   const kaggleAllowed = cfg.kaggle_enabled && isProviderAllowed(principal, "kaggle");
 
   const [colabDoc, kaggleDoc] = await Promise.all([
     colabAllowed
-      ? colabDoctor(cfg.state_dir, { colabBin: cfg.colab_bin, relayHosts: cfg.colab_relay_hosts })
+      ? colabDoctor(cfg.state_dir, {
+          colabBin: cfg.colab_bin,
+          relayHosts: cfg.colab_relay_hosts,
+          forceRefresh,
+        })
       : Promise.resolve({ accounts: [], routes: [] }),
     kaggleAllowed
-      ? kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin })
+      ? kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin, forceRefresh })
       : Promise.resolve({ accounts: [] }),
   ]);
 
@@ -673,25 +697,25 @@ export function getAsyncOpStatus(
 
 export async function discoverProviders(
   cfg: ComputeConfig,
-  principal: Principal
+  principal: Principal,
+  { forceRefresh = false } = {}
 ): Promise<ProviderSummary[]> {
-  const providers: ProviderSummary[] = [];
-
-  for (const entry of cfg.ssh_hosts) {
+  const sshTasks = cfg.ssh_hosts.map(async (entry): Promise<ProviderSummary | null> => {
     const resolved = resolveSshTarget(entry, principal);
-    if (!resolved.ok) continue;
+    if (!resolved.ok) return null;
 
-    const probe = await runCmd(
-      "ssh",
-      [
-        "-o", "ConnectTimeout=6",
-        "-o", "BatchMode=yes",
-        resolved.host,
-        "hostname && (nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu --format=csv,noheader 2>/dev/null || echo CPU-only)",
-      ],
-      { timeoutMs: 12_000 }
+    const probeRes = await gatewayCache.getOrFetch(
+      `ssh:${cfg.state_dir}:prov:${resolved.host}`,
+      () =>
+        runOnSshHost(
+          resolved.host,
+          "hostname && (nvidia-smi --query-gpu=index,name,memory.total,memory.free,utilization.gpu --format=csv,noheader 2>/dev/null || echo CPU-only)",
+          { timeoutMs: 12_000 }
+        ),
+      { ttlMs: 5_000, staleMs: 20_000, forceRefresh }
     );
-    providers.push({
+    const probe = probeRes.value;
+    return {
       provider: `ssh:${entry.id}`,
       type: "ssh",
       host: resolved.host,
@@ -701,38 +725,46 @@ export async function discoverProviders(
       ...(entry.description ? { description: entry.description } : {}),
       status: probe.ok ? "ready" : "unreachable",
       summary: probe.ok ? probe.stdout.split("\n").filter(Boolean) : probe.stderr.slice(0, 200),
-    });
-  }
+    };
+  });
 
-  if (cfg.colab_enabled && isProviderAllowed(principal, "colab")) {
-    const doc = await colabDoctor(cfg.state_dir, {
-      colabBin: cfg.colab_bin,
-      relayHosts: cfg.colab_relay_hosts,
-    });
-    const hasHealthy = doc.accounts.some((a) => a.ok !== false && !a.error);
-    providers.push({
-      provider: "colab",
-      type: "colab-pool",
-      status: hasHealthy ? "ready" : "no_healthy_accounts",
-      accounts: doc.accounts,
-      routes: doc.routes,
-      error: null,
-    });
-  }
+  const colabTask: Promise<ProviderSummary | null> =
+    cfg.colab_enabled && isProviderAllowed(principal, "colab")
+      ? colabDoctor(cfg.state_dir, {
+          colabBin: cfg.colab_bin,
+          relayHosts: cfg.colab_relay_hosts,
+          forceRefresh,
+        }).then((doc) => ({
+          provider: "colab",
+          type: "colab-pool" as const,
+          status: doc.accounts.some((a) => a.ok !== false && !a.error) ? "ready" : "no_healthy_accounts",
+          accounts: doc.accounts,
+          routes: doc.routes,
+          error: null,
+        }))
+      : Promise.resolve(null);
 
-  if (cfg.kaggle_enabled && isProviderAllowed(principal, "kaggle")) {
-    const doc = await kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin });
-    const hasHealthy = doc.accounts.some((a) => a.ok !== false && !a.error);
-    providers.push({
-      provider: "kaggle",
-      type: "kaggle-pool",
-      status: hasHealthy ? "ready" : "no_healthy_accounts",
-      accounts: doc.accounts,
-      accelerators: ["T4x2", "TPUv5e8", "CPU"],
-      error: null,
-    });
-  }
+  const kaggleTask: Promise<ProviderSummary | null> =
+    cfg.kaggle_enabled && isProviderAllowed(principal, "kaggle")
+      ? kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin, forceRefresh }).then((doc) => ({
+          provider: "kaggle",
+          type: "kaggle-pool" as const,
+          status: doc.accounts.some((a) => a.ok !== false && !a.error) ? "ready" : "no_healthy_accounts",
+          accounts: doc.accounts,
+          accelerators: ["T4x2", "TPUv5e8", "CPU"],
+          error: null,
+        }))
+      : Promise.resolve(null);
 
+  const [sshRes, colabRes, kaggleRes] = await Promise.all([
+    Promise.all(sshTasks),
+    colabTask,
+    kaggleTask,
+  ]);
+  const providers: ProviderSummary[] = [];
+  for (const r of sshRes) if (r) providers.push(r);
+  if (colabRes) providers.push(colabRes);
+  if (kaggleRes) providers.push(kaggleRes);
   return providers;
 }
 
@@ -898,19 +930,21 @@ export async function execCompute(
     if (!resolved.ok) return resolved;
 
     const wrappedCmd = wrapWithWorkdir(command, resolved.workdir);
-    const sshArgs = ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", resolved.host, wrappedCmd];
     if (async_mode) {
+      const useLocal = isLocalHost(resolved.host);
       const started = startAsyncSubprocess(cfg.state_dir, {
         kind: "exec",
         provider: `ssh:${id}`,
         owner: principal.user,
-        cmd: "ssh",
-        args: sshArgs,
+        cmd: useLocal ? "sh" : "ssh",
+        args: useLocal
+          ? ["-c", wrappedCmd]
+          : ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", resolved.host, wrappedCmd],
         extraMeta: { isolation: resolved.isolation },
       });
       return { ...started };
     }
-    const res = await runCmd("ssh", sshArgs, {
+    const res = await runOnSshHost(resolved.host, wrappedCmd, {
       timeoutMs: Math.max(5, Math.min(600, Number(timeout_sec) || 120)) * 1000,
     });
     return { ...res, provider: `ssh:${id}`, isolation: resolved.isolation };

@@ -18,6 +18,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
+import { gatewayCache } from "../cache.js";
 import type { ActionResponse, CmdResult, ColabAccountInfo, ColabRouteInfo } from "../types.js";
 
 const execFileAsync = promisify(execFile);
@@ -434,6 +435,7 @@ export async function completeColabOAuth(
   const tmp = `${dst}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(tokenDoc), { mode: 0o600 });
   fs.renameSync(tmp, dst);
+  gatewayCache.invalidate(`colab:${stateDir}:`);
 
   if (skipStatusCheck) {
     return {
@@ -511,6 +513,7 @@ export function importColabAccount(
   const tmp = `${dst}.tmp`;
   fs.writeFileSync(tmp, raw, { mode: 0o600 });
   fs.renameSync(tmp, dst);
+  gatewayCache.invalidate(`colab:${stateDir}:`);
   return { ok: true, account, imported_from: importedFrom, token_saved: true };
 }
 
@@ -519,78 +522,108 @@ export function importColabAccount(
 export async function getColabAccountStatus(
   stateDir: string,
   account: string,
-  colabBinOverride = ""
+  colabBinOverride = "",
+  { forceRefresh = false } = {}
 ): Promise<ColabAccountInfo> {
   const tpath = colabTokenPath(stateDir, account);
   if (!fs.existsSync(tpath)) {
     return { name: account, ok: false, error: "token.json not found" };
   }
-  const colabBin = findColabBin(colabBinOverride);
-  const env = buildColabEnv(stateDir, account);
-  const logPath = colabLogPath(stateDir, account);
+  const cacheKey = `colab:${stateDir}:status:${account}`;
+  const res = await gatewayCache.getOrFetch(
+    cacheKey,
+    async () => {
+      const colabBin = findColabBin(colabBinOverride);
+      const env = buildColabEnv(stateDir, account);
+      const logPath = colabLogPath(stateDir, account);
 
-  let lastErr = "";
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const offset = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
-    const r = await execColab(colabBin, ["usage"], env, 25_000);
-    if (r.ok) {
-      const mBal = r.stdout.match(/Current balance:\s*([0-9.]+)\s*compute units/i);
-      const mAct = r.stdout.match(/Active assignments:\s*(\d+)/i);
-      let eligible_gpus: string[] = [];
-      if (fs.existsSync(logPath)) {
-        try {
-          const fd = fs.openSync(logPath, "r");
-          const size = fs.fstatSync(fd).size;
-          const len = Math.max(0, size - offset);
-          const buf = Buffer.alloc(len);
-          fs.readSync(fd, buf, 0, len, offset);
-          fs.closeSync(fd);
-          const delta = buf.toString("utf8");
-          const mg = delta.match(/"eligibleGpus"\s*:\s*(\[[^\]]*\])/);
-          if (mg) eligible_gpus = JSON.parse(mg[1]) as string[];
-        } catch {}
+      let lastErr = "";
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const offset = fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
+        const r = await execColab(colabBin, ["usage"], env, 25_000);
+        if (r.ok) {
+          const mBal = r.stdout.match(/Current balance:\s*([0-9.]+)\s*compute units/i);
+          const mAct = r.stdout.match(/Active assignments:\s*(\d+)/i);
+          let eligible_gpus: string[] = [];
+          if (fs.existsSync(logPath)) {
+            try {
+              const fd = fs.openSync(logPath, "r");
+              const size = fs.fstatSync(fd).size;
+              const len = Math.max(0, size - offset);
+              const buf = Buffer.alloc(len);
+              fs.readSync(fd, buf, 0, len, offset);
+              fs.closeSync(fd);
+              const delta = buf.toString("utf8");
+              const mg = delta.match(/"eligibleGpus"\s*:\s*(\[[^\]]*\])/);
+              if (mg) eligible_gpus = JSON.parse(mg[1]) as string[];
+            } catch {}
+          }
+          return {
+            name: account,
+            ok: true,
+            balance_cu: mBal ? Number(mBal[1]) : undefined,
+            active: mAct ? Number(mAct[1]) : 0,
+            eligible_gpus,
+            error: null,
+          } satisfies ColabAccountInfo;
+        }
+        lastErr = r.stderr || r.stdout || `exit ${r.code}`;
+        if (!/SSL|EOF|timed out|ConnectionReset|Temporary failure/i.test(lastErr)) break;
+        await new Promise((res2) => setTimeout(res2, 1500));
       }
-      return {
-        name: account,
-        ok: true,
-        balance_cu: mBal ? Number(mBal[1]) : undefined,
-        active: mAct ? Number(mAct[1]) : 0,
-        eligible_gpus,
-        error: null,
-      };
-    }
-    lastErr = r.stderr || r.stdout || `exit ${r.code}`;
-    if (!/SSL|EOF|timed out|ConnectionReset|Temporary failure/i.test(lastErr)) break;
-    await new Promise((res) => setTimeout(res, 1500));
-  }
 
-  return { name: account, ok: false, error: lastErr.slice(0, 200) };
+      return { name: account, ok: false, error: lastErr.slice(0, 200) } satisfies ColabAccountInfo;
+    },
+    { ttlMs: 60_000, staleMs: 300_000, forceRefresh }
+  );
+  return res.value;
 }
 
 export async function colabDoctor(
   stateDir: string,
-  { colabBin = "", relayHosts = [] as string[] } = {}
+  { colabBin = "", relayHosts = [] as string[], forceRefresh = false } = {}
 ): Promise<{ accounts: ColabAccountInfo[]; routes: ColabRouteInfo[] }> {
   const names = listColabAccounts(stateDir);
-  const accounts = await Promise.all(
-    names.map((name) => getColabAccountStatus(stateDir, name, colabBin))
-  );
-  const routes: ColabRouteInfo[] = [{ name: "local", type: "local", ok: true, detail: "ready" }];
+  const [accounts, relayRoutes] = await Promise.all([
+    Promise.all(names.map((name) => getColabAccountStatus(stateDir, name, colabBin, { forceRefresh }))),
+    Promise.all(
+      relayHosts.map(async (host): Promise<ColabRouteInfo> => {
+        const res = await gatewayCache.getOrFetch(
+          `colab:${stateDir}:relay:${host}`,
+          async (): Promise<ColabRouteInfo> => {
+            try {
+              await execFileAsync(
+                "ssh",
+                [
+                  "-o", "ConnectTimeout=6",
+                  "-o", "BatchMode=yes",
+                  host,
+                  "command -v colab || test -x ~/.local/bin/colab",
+                ],
+                { timeout: 10_000 }
+              );
+              return { name: host, type: "ssh-relay", ok: true, detail: "ready" };
+            } catch (err) {
+              const e = err as ExecErr;
+              return {
+                name: host,
+                type: "ssh-relay",
+                ok: false,
+                detail: (e.stderr || e.message).slice(0, 120),
+              };
+            }
+          },
+          { ttlMs: 120_000, staleMs: 600_000, forceRefresh }
+        );
+        return res.value;
+      })
+    ),
+  ]);
 
-  for (const host of relayHosts) {
-    try {
-      await execFileAsync(
-        "ssh",
-        ["-o", "ConnectTimeout=6", "-o", "BatchMode=yes", host, "command -v colab || test -x ~/.local/bin/colab"],
-        { timeout: 10_000 }
-      );
-      routes.push({ name: host, type: "ssh-relay", ok: true, detail: "ready" });
-    } catch (err) {
-      const e = err as ExecErr;
-      routes.push({ name: host, type: "ssh-relay", ok: false, detail: (e.stderr || e.message).slice(0, 120) });
-    }
-  }
-
+  const routes: ColabRouteInfo[] = [
+    { name: "local", type: "local", ok: true, detail: "ready" },
+    ...relayRoutes,
+  ];
   return { accounts, routes };
 }
 

@@ -11,7 +11,8 @@
 import { isProviderAllowed } from "./auth.js";
 import { colabDoctor, colabPs } from "./backends/colab.js";
 import { kaggleDoctor, kagglePs } from "./backends/kaggle.js";
-import { loadOwnership, resolveSshTarget, runCmd } from "./providers.js";
+import { gatewayCache } from "./cache.js";
+import { loadOwnership, resolveSshTarget, runOnSshHost } from "./providers.js";
 import type {
   ColabCatalogEntry,
   ColabCatalogItem,
@@ -152,24 +153,28 @@ export function parseSshProbeOutput(stdout: string): ParsedSshProbe {
 
 export async function discoverResources(
   cfg: ComputeConfig,
-  principal: Principal
+  principal: Principal,
+  { forceRefresh = false } = {}
 ): Promise<ResourceInventory> {
   const observedAt = new Date().toISOString();
   const ownMap = loadOwnership(cfg.state_dir);
   const providers: ResourceProvider[] = [];
 
-  // 1. Authorized SSH hosts (probe in parallel)
+  // 1. Authorized SSH hosts (probe in parallel; localhost uses direct exec + 5s SWR cache)
   const sshTasks: Promise<SshResourceProvider | null>[] = cfg.ssh_hosts.map(
     async (entry): Promise<SshResourceProvider | null> => {
     const resolved = resolveSshTarget(entry, principal);
     if (!resolved.ok) return null;
 
-    const probe = await runCmd(
-      "ssh",
-      ["-o", "ConnectTimeout=6", "-o", "BatchMode=yes", resolved.host, SSH_PROBE_SCRIPT],
-      { timeoutMs: 15_000 }
+    const probeRes = await gatewayCache.getOrFetch(
+      `ssh:${cfg.state_dir}:res:${resolved.host}`,
+      async () => ({
+        probe: await runOnSshHost(resolved.host, SSH_PROBE_SCRIPT, { timeoutMs: 15_000 }),
+        ts: new Date().toISOString(),
+      }),
+      { ttlMs: 5_000, staleMs: 20_000, forceRefresh }
     );
-    const ts = new Date().toISOString();
+    const { probe, ts } = probeRes.value;
     if (!probe.ok) {
       return {
         provider: `ssh:${entry.id}`,
@@ -214,6 +219,7 @@ export async function discoverResources(
     const doc = await colabDoctor(cfg.state_dir, {
       colabBin: cfg.colab_bin,
       relayHosts: cfg.colab_relay_hosts,
+      forceRefresh,
     });
     const ts = new Date().toISOString();
     const activeSessions = colabPs(cfg.state_dir)
@@ -271,7 +277,7 @@ export async function discoverResources(
   // 3. Kaggle pool (if enabled & authorized)
   const kaggleTask: Promise<KaggleResourceProvider | null> = (async () => {
     if (!cfg.kaggle_enabled || !isProviderAllowed(principal, "kaggle")) return null;
-    const doc = await kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin });
+    const doc = await kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin, forceRefresh });
     const ts = new Date().toISOString();
     const activeJobs = kagglePs(cfg.state_dir)
       .map((it) => ({
