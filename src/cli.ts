@@ -4,6 +4,8 @@
 // - Remote daily client: `compute providers`, `compute resources`, `compute match`, `compute request`, `compute exec`, ...
 
 import fs from "node:fs";
+import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
@@ -40,8 +42,8 @@ Accounts (Colab & Kaggle pools):
   compute account import <colab|kaggle> <name> [--file <path>]
 
 Gateway & Auth:
-  compute login [--url <url>] [--key <token>]   (interactive if omitted; verifies connection)
-  compute config                                (show current gateway URL and login status)
+  compute login [--url <url>] [--key <token>] [--fallback-url <url>] [--ca <pem>]
+  compute config                                (show current gateway URL, fallback, and login status)
   compute logout                                (remove saved local client credentials)
   compute providers
   compute whoami
@@ -108,54 +110,157 @@ function clientConfigPath(): string {
   return process.env.COMPUTE_CLIENT_CONFIG || path.join(os.homedir(), ".config", "compute", "client.json");
 }
 
-function loadClientConfig(flags: Record<string, FlagValue> = {}): { url: string; key: string; source: string } {
-  let saved: { url?: string; key?: string } = {};
+interface SavedClientConfig {
+  url?: string;
+  fallback_url?: string;
+  key?: string;
+  ca_file?: string;
+}
+
+function loadClientConfig(flags: Record<string, FlagValue> = {}): {
+  url: string;
+  fallback_url: string;
+  key: string;
+  ca_file: string;
+  source: string;
+} {
+  let saved: SavedClientConfig = {};
   const p = clientConfigPath();
   if (fs.existsSync(p)) {
     try {
       const parsed: unknown = JSON.parse(fs.readFileSync(p, "utf8"));
-      if (parsed && typeof parsed === "object") saved = parsed as { url?: string; key?: string };
+      if (parsed && typeof parsed === "object") saved = parsed as SavedClientConfig;
     } catch {}
   }
   const flagUrl = strFlag(flags, "url");
+  const flagFallback = strFlag(flags, "fallback-url");
   const flagKey = strFlag(flags, "key");
+  const flagCa = strFlag(flags, "ca");
   const url = (flagUrl || process.env.COMPUTE_URL || saved.url || "").replace(/\/+$/, "");
+  const fallback_url = (
+    flagFallback ||
+    process.env.COMPUTE_FALLBACK_URL ||
+    saved.fallback_url ||
+    ""
+  ).replace(/\/+$/, "");
   const key = flagKey || process.env.COMPUTE_KEY || saved.key || "";
-  const source = flagUrl || flagKey ? "flags" : process.env.COMPUTE_URL || process.env.COMPUTE_KEY ? "env" : p;
-  return { url, key, source };
+  const ca_file = flagCa || process.env.COMPUTE_CA_FILE || saved.ca_file || "";
+  const source =
+    flagUrl || flagKey ? "flags" : process.env.COMPUTE_URL || process.env.COMPUTE_KEY ? "env" : p;
+  return { url, fallback_url, key, ca_file, source };
+}
+
+function expandHome(p: string): string {
+  return p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p;
+}
+
+function sendHttpRequest(
+  fullUrl: string,
+  method: string,
+  headers: Record<string, string>,
+  bodyStr: string | null,
+  caFile: string,
+  timeoutMs = 120_000
+): Promise<{ status: number; text: string }> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(fullUrl);
+    const isHttps = parsed.protocol === "https:";
+    const caPath = caFile ? expandHome(caFile) : "";
+    const ca = isHttps && caPath && fs.existsSync(caPath) ? fs.readFileSync(caPath) : undefined;
+    const mod = isHttps ? https : http;
+    const req = mod.request(
+      parsed,
+      {
+        method,
+        headers,
+        timeout: timeoutMs,
+        ...(ca ? { ca } : {}),
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => {
+          resolve({ status: res.statusCode || 0, text: Buffer.concat(chunks).toString("utf8") });
+        });
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
+    });
+    req.on("error", reject);
+    if (bodyStr !== null) req.write(bodyStr);
+    req.end();
+  });
 }
 
 async function apiRequest<T = ActionResponse>(
   method: string,
   route: string,
   body: Record<string, unknown> | null = null,
-  overrides: { url?: string; key?: string; flags?: Record<string, FlagValue> } = {}
+  overrides: {
+    url?: string;
+    fallback_url?: string;
+    key?: string;
+    ca_file?: string;
+    flags?: Record<string, FlagValue>;
+  } = {}
 ): Promise<T> {
   const loaded = loadClientConfig(overrides.flags || {});
-  const url = (overrides.url || loaded.url || "").replace(/\/+$/, "");
+  const primaryUrl = (overrides.url || loaded.url || "").replace(/\/+$/, "");
+  const fallbackUrl = (
+    overrides.fallback_url !== undefined ? overrides.fallback_url : loaded.fallback_url || ""
+  ).replace(/\/+$/, "");
   const key = overrides.key || loaded.key || "";
-  if (!url) throw new Error("Gateway URL is not set (run `compute login`, pass --url, or export COMPUTE_URL)");
-  if (!key) throw new Error("Gateway token is not set (run `compute login`, pass --key, or export COMPUTE_KEY)");
+  const caFile = overrides.ca_file !== undefined ? overrides.ca_file : loaded.ca_file || "";
 
-  const res = await fetch(`${url}${route}`, {
-    method,
-    headers: {
-      Authorization: `Bearer ${key}`,
-      ...(body !== null ? { "Content-Type": "application/json" } : {}),
-    },
-    ...(body !== null ? { body: JSON.stringify(body) } : {}),
-  });
+  if (!primaryUrl) {
+    throw new Error("Gateway URL is not set (run `compute login`, pass --url, or export COMPUTE_URL)");
+  }
+  if (!key) {
+    throw new Error("Gateway token is not set (run `compute login`, pass --key, or export COMPUTE_KEY)");
+  }
 
-  const text = await res.text();
+  const bodyStr = body !== null ? JSON.stringify(body) : null;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${key}`,
+    ...(bodyStr !== null ? { "Content-Type": "application/json", "Content-Length": String(Buffer.byteLength(bodyStr)) } : {}),
+  };
+
+  let res: { status: number; text: string };
+  try {
+    res = await sendHttpRequest(
+      `${primaryUrl}${route}`,
+      method,
+      headers,
+      bodyStr,
+      caFile,
+      fallbackUrl ? 15_000 : 120_000
+    );
+    // Fallback on gateway/upstream unavailability (502/503/504) if fallback_url is configured
+    if (fallbackUrl && fallbackUrl !== primaryUrl && (res.status === 502 || res.status === 503 || res.status === 504)) {
+      console.error(`[compute] primary returned HTTP ${res.status}, falling back to ${fallbackUrl}`);
+      res = await sendHttpRequest(`${fallbackUrl}${route}`, method, headers, bodyStr, "");
+    }
+  } catch (err) {
+    if (fallbackUrl && fallbackUrl !== primaryUrl) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`[compute] primary unreachable (${msg}), falling back to ${fallbackUrl}`);
+      res = await sendHttpRequest(`${fallbackUrl}${route}`, method, headers, bodyStr, "");
+    } else {
+      throw err;
+    }
+  }
+
+  const { status, text } = res;
   let json: unknown = null;
   try {
     json = JSON.parse(text);
   } catch {}
 
-  if (!res.ok) {
+  if (status < 200 || status >= 300) {
     const errObj = json && typeof json === "object" ? (json as { error?: string }) : null;
-    const msg = errObj?.error || text.slice(0, 300) || `HTTP ${res.status}`;
-    throw new Error(`HTTP ${res.status}: ${msg}`);
+    const msg = errObj?.error || text.slice(0, 300) || `HTTP ${status}`;
+    throw new Error(`HTTP ${status}: ${msg}`);
   }
   return (json ?? text) as T;
 }
@@ -409,11 +514,13 @@ async function main(): Promise<void> {
 
   // --- Client Login / Config / Logout ---
   if (cmd === "login") {
+    const current = loadClientConfig();
     let url = strFlag(flags, "url") || pos[0] || "";
     let token = strFlag(flags, "key") || strFlag(flags, "token") || pos[1] || "";
+    const fallbackUrl = (strFlag(flags, "fallback-url") ?? current.fallback_url ?? "").replace(/\/+$/, "");
+    const caFile = strFlag(flags, "ca") ?? current.ca_file ?? "";
 
     if (!url || !token) {
-      const current = loadClientConfig();
       const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
       try {
         if (!url) {
@@ -435,17 +542,30 @@ async function main(): Promise<void> {
     // Verify connection & credentials before saving (unless --no-verify)
     let verified: { principal?: { user?: string; role?: string; allowed_providers?: string[] } } | null = null;
     if (!flags["no-verify"]) {
-      verified = await apiRequest("GET", "/v1/me", null, { url, key: token });
+      verified = await apiRequest("GET", "/v1/me", null, {
+        url,
+        fallback_url: fallbackUrl,
+        key: token,
+        ca_file: caFile,
+      });
     }
 
     const p = clientConfigPath();
     fs.mkdirSync(path.dirname(p), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(p, JSON.stringify({ url, key: token }, null, 2), { mode: 0o600 });
+    const savedDoc: SavedClientConfig = {
+      url,
+      ...(fallbackUrl ? { fallback_url: fallbackUrl } : {}),
+      ...(caFile ? { ca_file: caFile } : {}),
+      key: token,
+    };
+    fs.writeFileSync(p, JSON.stringify(savedDoc, null, 2), { mode: 0o600 });
     console.log(
       JSON.stringify(
         {
           ok: true,
           url,
+          ...(fallbackUrl ? { fallback_url: fallbackUrl } : {}),
+          ...(caFile ? { ca_file: caFile } : {}),
           saved_to: p,
           ...(verified?.principal ? { principal: verified.principal } : {}),
         },
@@ -463,6 +583,8 @@ async function main(): Promise<void> {
         {
           ok: true,
           url: cfg.url || null,
+          fallback_url: cfg.fallback_url || null,
+          ca_file: cfg.ca_file || null,
           has_key: Boolean(cfg.key),
           source: cfg.source,
           config_path: clientConfigPath(),
