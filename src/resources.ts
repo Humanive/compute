@@ -218,7 +218,7 @@ export async function discoverResources(
     if (!cfg.colab_enabled || !isProviderAllowed(principal, "colab")) return null;
     const doc = await colabDoctor(cfg.state_dir, {
       colabBin: cfg.colab_bin,
-      relayHosts: cfg.colab_relay_hosts,
+      relayHosts: [],
       forceRefresh,
     });
     const ts = new Date().toISOString();
