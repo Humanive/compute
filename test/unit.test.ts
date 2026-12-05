@@ -876,3 +876,35 @@ test("Mobile UI optimizes navigation, safe areas, iOS inputs, overlays, and zero
     assert.equal(src.includes('className="m-item"'), true, `${name} should render mobile card items`);
   }
 });
+
+test("ManagePage renders SSH/Colab/Kaggle add and relogin dialogs as a centered modal", () => {
+  const managePagePath = fileURLToPath(new URL("../../web/src/pages/ManagePage.tsx", import.meta.url));
+  const stylesPath = fileURLToPath(new URL("../../web/src/styles.css", import.meta.url));
+  const sketchPath = fileURLToPath(new URL("../../web/src/sketch.ts", import.meta.url));
+  const source = fs.readFileSync(managePagePath, "utf8");
+  const css = fs.readFileSync(stylesPath, "utf8");
+  const sketch = fs.readFileSync(sketchPath, "utf8");
+
+  // Must not render as a right-pinned side drawer
+  assert.equal(source.includes('className="drawer"'), false);
+
+  // Must use centered modal overlay with accessible dialog semantics and backdrop/Escape dismissal
+  for (const expected of [
+    'className="modal-backdrop"',
+    'className="modal"',
+    'role="dialog"',
+    'aria-modal="true"',
+    'e.key === "Escape"',
+    "backdropDown.current",
+    "SSH 主机",
+    "Colab",
+    "Kaggle",
+    "重新登录",
+  ]) {
+    assert.equal(source.includes(expected), true, `expected ManagePage to include: ${expected}`);
+  }
+
+  // Modal CSS centers the dialog and sketch theme styles .modal
+  assert.match(css, /\.modal-backdrop\s*\{[^}]*display:\s*grid;[^}]*place-items:\s*center;/s);
+  assert.equal(sketch.includes('".modal"'), true);
+});

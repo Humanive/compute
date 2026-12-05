@@ -1229,6 +1229,9 @@ td .g {
   padding: 20px;
   z-index: 25;
 }
+[data-theme="dark"] .modal-backdrop {
+  background: rgba(0, 0, 0, 0.58);
+}
 .modal {
   width: min(560px, 100%);
   max-height: min(85vh, 680px);
@@ -1242,8 +1245,10 @@ td .g {
 }
 [data-theme="sketch"] .modal {
   border: 1.5px solid var(--ink);
+  overflow: visible;
 }
 .modal > header {
+  flex: none;
   display: flex;
   justify-content: space-between;
   align-items: center;
@@ -1262,6 +1267,7 @@ td .g {
 .modal .body {
   padding: 16px 20px;
   overflow: auto;
+  min-height: 0;
   display: grid;
   gap: 14px;
 }

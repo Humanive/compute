@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ApiClient, ColabAccount, HostItem, KaggleAccount, Principal, ResourcesResponse } from "../types";
 
 const G: Record<string, string> = { ssh: "g-live", colab: "g-ondemand", kaggle: "g-batch" };
@@ -259,7 +259,7 @@ export function ManagePage({
       </div>
 
       {(showAdd || reloginTarget) && (
-        <AddDrawer
+        <AddModal
           api={api}
           me={me}
           relogin={reloginTarget}
@@ -281,7 +281,7 @@ export function ManagePage({
   );
 }
 
-function AddDrawer({
+function AddModal({
   api,
   me,
   relogin,
@@ -298,6 +298,7 @@ function AddDrawer({
 }) {
   const [kind, setKind] = useState<"ssh" | "colab" | "kaggle">(relogin?.kind || "ssh");
   const [busy, setBusy] = useState(false);
+  const backdropDown = useRef(false);
 
   // SSH fields
   const [sshId, setSshId] = useState("");
@@ -410,14 +411,29 @@ function AddDrawer({
   }
 
   return (
-    <div className="drawer" role="dialog" aria-modal="true" aria-labelledby="drTitle">
-      <header>
-        <h3 id="drTitle">{relogin ? `重新登录 ${relogin.account}` : "添加资源"}</h3>
-        <button className="btn sm ghost" type="button" aria-label="关闭" onClick={onClose}>
-          ✕
-        </button>
-      </header>
-      <div className="body form">
+    <div
+      className="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="addModalTitle"
+      onMouseDown={(e) => {
+        backdropDown.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget && backdropDown.current) onClose();
+      }}
+    >
+      <div className="modal">
+        <header>
+          <h3 id="addModalTitle">
+            {relogin && <span className={`g ${G[relogin.kind]}`} />}
+            {relogin ? `重新登录 ${relogin.account}` : "添加资源"}
+          </h3>
+          <button className="btn sm ghost" type="button" aria-label="关闭" onClick={onClose}>
+            ✕
+          </button>
+        </header>
+        <div className="body form">
         {!relogin && (
           <div className="seg seg-grid-3" role="group" aria-label="类型">
             <button type="button" aria-pressed={kind === "ssh"} onClick={() => setKind("ssh")}>
@@ -552,6 +568,7 @@ function AddDrawer({
             </div>
           </form>
         )}
+        </div>
       </div>
     </div>
   );
