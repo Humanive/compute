@@ -14,7 +14,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc && chmod +x dist/src/cli.js",
-    "clean": "rm -rf dist",
+    "build:web": "npm --prefix web run build",
+    "clean": "rm -rf dist web/dist",
     "start": "node ./dist/src/cli.js serve",
     "test": "npm run build && node --test ./dist/test/unit.test.js",
     "test:e2e": "npm run build && node ./dist/test/e2e.test.js"

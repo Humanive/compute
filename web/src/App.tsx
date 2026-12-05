@@ -1,0 +1,366 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createApiClient } from "./api";
+import {
+  IconFeedback,
+  IconJobs,
+  IconLogout,
+  IconManage,
+  IconResources,
+  IconSidebar,
+  IconTheme,
+  Logo,
+} from "./components/Icons";
+import { DEMO_ME } from "./demo";
+import { FeedbackPage } from "./pages/FeedbackPage";
+import { JobsPage } from "./pages/JobsPage";
+import { ManagePage } from "./pages/ManagePage";
+import { ResourcesPage } from "./pages/ResourcesPage";
+import { initSketchLayer } from "./sketch";
+import { store, type ComputeListResponse, type Principal, type ResourcesResponse } from "./types";
+
+type Theme = "paper" | "dark" | "sketch";
+type Tab = "resources" | "jobs" | "feedback" | "manage";
+
+const THEMES: Array<{ id: Theme; label: string }> = [
+  { id: "paper", label: "浅色" },
+  { id: "dark", label: "深色" },
+  { id: "sketch", label: "手绘" },
+];
+
+function parseTab(): Tab {
+  const m = window.location.hash.match(/^#\/(\w+)/);
+  const name = m ? m[1] : "resources";
+  if (name === "hosts" || name === "accounts") return "manage";
+  if (name === "jobs" || name === "feedback" || name === "manage") return name;
+  return "resources";
+}
+
+export function App() {
+  const [theme, setThemeState] = useState<Theme>(
+    () => (document.documentElement.dataset.theme as Theme) || "paper"
+  );
+  const [collapsed, setCollapsed] = useState(() => store.get("side") === "1");
+  const [tab, setTab] = useState<Tab>(parseTab);
+
+  // auth state
+  const [booting, setBooting] = useState(true);
+  const [base, setBase] = useState(
+    () => store.get("url") || (window.location.protocol.startsWith("http") ? window.location.origin : "http://127.0.0.1:8787")
+  );
+  const [key, setKey] = useState(() => store.get("key") || "");
+  const [remember, setRemember] = useState(true);
+  const [demo, setDemo] = useState(false);
+  const [me, setMe] = useState<Principal | null>(null);
+  const [loginErr, setLoginErr] = useState<string | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
+
+  // cached data
+  const [inv, setInv] = useState<ResourcesResponse | null>(null);
+  const [jobs, setJobs] = useState<ComputeListResponse | null>(null);
+
+  // toast
+  const [toastState, setToastState] = useState<{ msg: string; bad: boolean } | null>(null);
+  const toastTimer = useRef<number | null>(null);
+
+  const toast = useCallback((msg: string, bad = false) => {
+    setToastState({ msg, bad });
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToastState(null), bad ? 5000 : 2400);
+  }, []);
+
+  const api = useMemo(() => createApiClient(base, key, demo), [base, key, demo]);
+  const isAdmin = me?.role === "admin";
+
+  // rough.js sketch layer
+  useEffect(() => initSketchLayer(), []);
+
+  function setTheme(t: Theme) {
+    setThemeState(t);
+    document.documentElement.dataset.theme = t;
+    store.set("theme", t);
+  }
+
+  function cycleTheme() {
+    const order: Theme[] = ["paper", "dark", "sketch"];
+    setTheme(order[(order.indexOf(theme) + 1) % order.length]);
+  }
+
+  function toggleSide() {
+    setCollapsed((prev) => {
+      const next = !prev;
+      store.set("side", next ? "1" : "0");
+      return next;
+    });
+  }
+
+  // hash router
+  useEffect(() => {
+    const onHash = () => setTab(parseTab());
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  function navigate(next: string) {
+    window.location.hash = "#/" + next;
+  }
+
+  // auto-login from saved credentials
+  useEffect(() => {
+    const savedUrl = store.get("url");
+    const savedKey = store.get("key");
+    if (savedUrl && savedKey) {
+      const client = createApiClient(savedUrl, savedKey, false);
+      client
+        .call<{ principal: Principal }>("GET", "/v1/me")
+        .then((r) => {
+          setBase(savedUrl);
+          setKey(savedKey);
+          setMe(r.principal);
+        })
+        .catch((e) => {
+          setLoginErr(e instanceof Error ? e.message : String(e));
+        })
+        .finally(() => setBooting(false));
+    } else {
+      setBooting(false);
+    }
+  }, []);
+
+  // background job count refresh once logged in
+  useEffect(() => {
+    if (!me) return;
+    api
+      .call<ComputeListResponse>("GET", "/v1/compute")
+      .then((d) => setJobs(d))
+      .catch(() => {});
+  }, [me, api]);
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    const cleanUrl = base.trim().replace(/\/+$/, "");
+    const cleanKey = key.trim();
+    setLoginErr(null);
+    setLoginBusy(true);
+    try {
+      const client = createApiClient(cleanUrl, cleanKey, false);
+      const r = await client.call<{ principal: Principal }>("GET", "/v1/me");
+      setDemo(false);
+      setBase(cleanUrl);
+      setKey(cleanKey);
+      store.set("url", cleanUrl);
+      if (remember) store.set("key", cleanKey);
+      else store.del("key");
+      setMe(r.principal);
+      if (!window.location.hash || window.location.hash === "#") {
+        window.location.hash = "#/resources";
+      }
+    } catch (err) {
+      setLoginErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  function enterDemo() {
+    setDemo(true);
+    setBase("demo");
+    setMe(DEMO_ME);
+    setInv(null);
+    setJobs(null);
+    if (!window.location.hash || window.location.hash === "#") {
+      window.location.hash = "#/resources";
+    }
+  }
+
+  function logout() {
+    store.del("key");
+    setKey("");
+    setMe(null);
+    setDemo(false);
+    setInv(null);
+    setJobs(null);
+    setLoginErr(null);
+    window.location.hash = "";
+  }
+
+  const activeJobCount =
+    (jobs?.colab?.length || 0) +
+    (jobs?.kaggle?.filter((k) => !/complete|fail|error|cancel/i.test(k.status || "")).length || 0) +
+    (jobs?.async_ops?.filter((o) => o.status === "running").length || 0);
+
+  const effectiveTab: Tab = tab === "manage" && !isAdmin ? "resources" : tab;
+
+  if (booting) {
+    return (
+      <section className="login-page">
+        <span className="spin" />
+      </section>
+    );
+  }
+
+  if (!me) {
+    return (
+      <section className="login-page">
+        <div className="login-box">
+          <div className="brand">
+            <Logo size={24} />
+            compute
+          </div>
+          <form className="login-form" autoComplete="off" onSubmit={(e) => void handleLogin(e)}>
+            <label className="f">
+              Gateway
+              <input
+                className="in mono"
+                required
+                value={base}
+                onChange={(e) => setBase(e.target.value)}
+                placeholder="https://compute.junjie.qzz.io"
+              />
+            </label>
+            <label className="f">
+              Key
+              <input
+                className="in mono"
+                type="password"
+                required
+                value={key}
+                onChange={(e) => setKey(e.target.value)}
+                placeholder="cgw_…"
+                spellCheck={false}
+                autoFocus
+              />
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> 记住我
+            </label>
+            {loginErr && <div className="err">{loginErr}</div>}
+            <button className="btn" type="submit" disabled={loginBusy}>
+              {loginBusy && <span className="spin" />}
+              登录
+            </button>
+          </form>
+          <div className="login-alt">
+            <button className="link" type="button" onClick={enterDemo}>
+              用演示数据试试
+            </button>
+            <div className="seg theme" role="group" aria-label="主题">
+              {THEMES.map((t) => (
+                <button key={t.id} type="button" aria-pressed={theme === t.id} onClick={() => setTheme(t.id)}>
+                  {t.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      </section>
+    );
+  }
+
+  return (
+    <div className={`app-shell${collapsed ? " collapsed" : ""}`}>
+      <aside className="side">
+        <div className="side-top">
+          <a className="brand" href="#/resources" title="compute">
+            <Logo size={22} />
+            <span className="lbl">compute</span>
+          </a>
+          <button
+            className="icon-btn side-toggle"
+            type="button"
+            aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"}
+            title={collapsed ? "展开侧边栏" : "收起侧边栏"}
+            aria-expanded={!collapsed}
+            onClick={toggleSide}
+          >
+            <IconSidebar />
+          </button>
+        </div>
+
+        <nav className="nav" aria-label="主导航">
+          <a href="#/resources" title="资源" aria-current={effectiveTab === "resources" ? "page" : undefined}>
+            <IconResources />
+            <span className="lbl">资源</span>
+          </a>
+          <a href="#/jobs" title="任务" aria-current={effectiveTab === "jobs" ? "page" : undefined}>
+            <IconJobs />
+            <span className="lbl">任务</span>
+            {activeJobCount > 0 && <span className="count">{activeJobCount}</span>}
+          </a>
+          <a href="#/feedback" title="反馈" aria-current={effectiveTab === "feedback" ? "page" : undefined}>
+            <IconFeedback />
+            <span className="lbl">反馈</span>
+          </a>
+          {isAdmin && (
+            <a href="#/manage" title="管理" aria-current={effectiveTab === "manage" ? "page" : undefined}>
+              <IconManage />
+              <span className="lbl">管理</span>
+            </a>
+          )}
+        </nav>
+
+        <div className="side-foot">
+          <div className="seg theme" role="group" aria-label="主题">
+            {THEMES.map((t) => (
+              <button key={t.id} type="button" aria-pressed={theme === t.id} onClick={() => setTheme(t.id)}>
+                {t.label}
+              </button>
+            ))}
+          </div>
+          <button
+            className="icon-btn theme-cycle"
+            type="button"
+            aria-label="切换主题"
+            title="切换主题"
+            onClick={cycleTheme}
+          >
+            <IconTheme />
+          </button>
+          <div className="who">
+            <span className="avatar" title={me.user} aria-hidden="true">
+              {(me.user || "?").slice(0, 1)}
+            </span>
+            <div className="who-t">
+              <div className="who-l">
+                <span className="nm">{me.user}</span>
+                <span className="role">{isAdmin ? "管理员" : "成员"}</span>
+                {demo && <span className="demo-tag">演示</span>}
+              </div>
+              {!demo && <div className="gw">{base.replace(/^https?:\/\//, "")}</div>}
+            </div>
+            <button className="icon-btn" type="button" aria-label="退出登录" title="退出登录" onClick={logout}>
+              <IconLogout />
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <main tabIndex={-1}>
+        {effectiveTab === "resources" && (
+          <ResourcesPage api={api} isAdmin={isAdmin} inv={inv} setInv={setInv} onNavigate={navigate} />
+        )}
+        {effectiveTab === "jobs" && (
+          <JobsPage api={api} isAdmin={isAdmin} jobs={jobs} setJobs={setJobs} toast={toast} />
+        )}
+        {effectiveTab === "feedback" && <FeedbackPage api={api} isAdmin={isAdmin} toast={toast} />}
+        {effectiveTab === "manage" && isAdmin && (
+          <ManagePage
+            api={api}
+            me={me}
+            inv={inv}
+            invalidateCaches={() => {
+              setInv(null);
+              setJobs(null);
+            }}
+            toast={toast}
+          />
+        )}
+      </main>
+
+      {toastState && (
+        <div className={`toast${toastState.bad ? " bad" : ""}`} role="status">
+          {toastState.msg}
+        </div>
+      )}
+    </div>
+  );
+}

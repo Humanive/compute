@@ -1,0 +1,205 @@
+import type { FeedbackItem, HostItem, Principal } from "./types";
+
+const now = () => new Date().toISOString();
+
+export const DEMO_ME: Principal = {
+  key_id: "k_demo",
+  user: "junjie",
+  role: "admin",
+  allowed_providers: ["*"],
+};
+
+const dev = (
+  index: number,
+  name: string,
+  total: number,
+  used: number,
+  util: number,
+  processes: Array<{ pid: number; process: string; used_memory_mb: number }>,
+  state: string
+) => ({
+  index,
+  name,
+  vram_gb: Math.round(total / 1024),
+  memory_total_mb: total,
+  memory_used_mb: used,
+  memory_free_mb: total - used,
+  utilization_pct: util,
+  processes,
+  state,
+});
+
+let hosts: HostItem[] = [
+  { id: "fuxin", provider: "ssh:fuxin", host: "localhost", isolation: "single_owner", owner: "junjie", description: "杭州 8×RTX 3090" },
+];
+let sessions = [{ session: "work1", account: "ultra2", card: "T4", owner: "junjie" }];
+let kjobs = [{ job_id: "junjiezhou11222/compute-eval-7f3a", card: "t4x2", status: "running", owner: "junjie" }];
+let ops = [
+  {
+    op_id: "op-demo1234",
+    kind: "exec",
+    provider: "ssh:fuxin",
+    status: "completed",
+    owner: "junjie",
+    started_at: new Date(Date.now() - 1800e3).toISOString(),
+  },
+];
+let feedbacks: FeedbackItem[] = [
+  {
+    timestamp: new Date(Date.now() - 900e3).toISOString(),
+    reporter: "junjie",
+    category: "gap",
+    title: "Colab A100/L4 503 时增加更清晰的重试进度与快速回退选项",
+    body: "希望在 compute status 中看到当前正在尝试的账号与节点。",
+    attachments: [],
+    issue_number: 1,
+    issue_url: "https://github.com/Humanive/compute/issues/1",
+    repo: "Humanive/compute",
+  },
+];
+
+function inventory() {
+  return {
+    ok: true,
+    observed_at: now(),
+    providers: [
+      {
+        provider: "ssh:fuxin",
+        type: "ssh",
+        mode: "interactive",
+        host: "localhost",
+        isolation: "single_owner",
+        description: "杭州 8×RTX 3090",
+        status: "ready",
+        availability: "observed_live",
+        observed_at: now(),
+        cpu_cores: 80,
+        ram_total_mb: 441 * 1024,
+        ram_available_mb: 318 * 1024,
+        devices: [
+          dev(0, "NVIDIA GeForce RTX 3090", 24576, 120, 0, [], "unoccupied_observed"),
+          dev(1, "NVIDIA GeForce RTX 3090", 24576, 18420, 88, [{ pid: 50110, process: "python train.py", used_memory_mb: 18200 }], "busy"),
+          dev(2, "NVIDIA GeForce RTX 3090", 24576, 110, 0, [], "unoccupied_observed"),
+          dev(3, "NVIDIA GeForce RTX 3090", 24576, 6120, 0, [{ pid: 41200, process: "ollama", used_memory_mb: 5980 }], "partially_occupied"),
+        ],
+      },
+      {
+        provider: "colab",
+        type: "colab-pool",
+        mode: "interactive",
+        status: "ready",
+        availability: "on_demand_unconfirmed",
+        observed_at: now(),
+        accounts: [
+          { name: "ultra2", ok: true, balance_cu: 2500.0, active: sessions.length, eligible_gpus: ["T4", "L4", "A100"] },
+          { name: "ultra", ok: true, balance_cu: 2499.6, active: 0, eligible_gpus: ["T4", "L4", "A100"] },
+        ],
+        active_sessions: sessions,
+      },
+      {
+        provider: "kaggle",
+        type: "kaggle-pool",
+        mode: "batch",
+        status: "ready",
+        availability: "batch_on_demand",
+        observed_at: now(),
+        accounts: [{ name: "main", username: "junjiezhou11222", ok: true, gpu_hours_left: 24, gpu_hours_total: 30 }],
+        active_jobs: kjobs,
+      },
+    ],
+  };
+}
+
+export async function demoHandle(method: string, path: string, body?: Record<string, unknown>): Promise<unknown> {
+  await new Promise((r) => setTimeout(r, 180 + Math.random() * 200));
+  const [p, qs] = path.split("?");
+  const q = new URLSearchParams(qs || "");
+  if (p === "/v1/me") return { ok: true, principal: DEMO_ME };
+  if (p === "/v1/resources") return inventory();
+  if (p === "/v1/compute") {
+    return {
+      ok: true,
+      ssh: hosts.map((h) => ({ id: h.provider, host: h.host, isolation: h.isolation || "single_owner", persistent: true })),
+      colab: sessions,
+      kaggle: kjobs,
+      async_ops: ops,
+    };
+  }
+  if (p === "/v1/release") {
+    sessions = sessions.filter((s) => s.session !== body?.target);
+    return { ok: true, released: body?.target };
+  }
+  if (p === "/v1/status") {
+    if (q.get("op_id")) {
+      const o = ops.find((x) => x.op_id === q.get("op_id"));
+      return { ...o, result: { ok: true, code: 0, stdout: "NVIDIA GeForce RTX 3090 OK\n", stderr: "" } };
+    }
+    const j = kjobs.find((x) => x.job_id === q.get("target"));
+    return { ok: true, status: j?.status || "complete" };
+  }
+  if (p === "/v1/logs") {
+    return { ok: true, logs: "[00:00:04] Installing requirements…\n[00:01:12] Starting eval on 2× T4\n[00:05:40] step 400/1200  acc 0.712" };
+  }
+  if (p === "/v1/pull") {
+    return { ok: true, files: [String(body?.file || "results.json")], saved_to: "~/.compute/pulls/" + String(body?.target || "") };
+  }
+  if (p === "/v1/hosts" && method === "GET") return { ok: true, hosts };
+  if (p === "/v1/hosts" && method === "POST") {
+    const id = String(body?.id || "host");
+    hosts.push({
+      id,
+      provider: "ssh:" + id,
+      host: String(body?.host || ""),
+      isolation: "single_owner",
+      owner: String(body?.owner || DEMO_ME.user),
+      description: String(body?.description || ""),
+    });
+    return { ok: true };
+  }
+  if (p.startsWith("/v1/hosts/") && method === "DELETE") {
+    const id = decodeURIComponent(p.split("/").pop() || "");
+    hosts = hosts.filter((h) => h.id !== id);
+    return { ok: true, removed: id };
+  }
+  if (p === "/v1/accounts") {
+    return { ok: true, colab: inventory().providers[1].accounts, kaggle: inventory().providers[2].accounts };
+  }
+  if (p.endsWith("/colab/login/start")) {
+    return { ok: true, account: body?.account, state: "demo-state", auth_url: "https://accounts.google.com/o/oauth2/auth?demo=1" };
+  }
+  if (p.endsWith("/colab/login/complete")) {
+    return { ok: true, account: body?.account, token_saved: true };
+  }
+  if (p.endsWith("/kaggle/login")) {
+    return { ok: true, account: body?.account, username: body?.username, creds_saved: true };
+  }
+  if (p === "/v1/feedback" && method === "GET") {
+    return { ok: true, repo: "Humanive/compute", items: feedbacks };
+  }
+  if (p === "/v1/feedback" && method === "POST") {
+    const num = (feedbacks[0]?.issue_number || 1) + 1;
+    const atts = Array.isArray(body?.attachments) ? body.attachments : [];
+    const item: FeedbackItem = {
+      timestamp: now(),
+      reporter: DEMO_ME.user,
+      category: String(body?.category || "feedback"),
+      title: String(body?.title || ""),
+      body: String(body?.body || ""),
+      attachments: atts.map((a: { filename?: string }) => a.filename || "image.png"),
+      issue_number: num,
+      issue_url: `https://github.com/Humanive/compute/issues/${num}`,
+      repo: "Humanive/compute",
+    };
+    feedbacks = [item, ...feedbacks];
+    return {
+      ok: true,
+      saved_locally: true,
+      github_created: true,
+      repo: "Humanive/compute",
+      issue_number: num,
+      issue_url: item.issue_url,
+      images_uploaded: atts.length,
+    };
+  }
+  return { ok: false, error: `演示模式不支持 ${method} ${path}` };
+}

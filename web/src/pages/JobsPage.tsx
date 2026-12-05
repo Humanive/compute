@@ -1,0 +1,326 @@
+import { useEffect, useState } from "react";
+import { ago, type ApiClient, type ComputeListResponse } from "../types";
+
+const G: Record<string, string> = { ssh: "g-live", colab: "g-ondemand", kaggle: "g-batch" };
+const STATUS_CN: Record<string, string> = {
+  running: "运行中",
+  queued: "排队",
+  pending: "排队",
+  completed: "完成",
+  complete: "完成",
+  success: "完成",
+  failed: "失败",
+  error: "失败",
+  cancelled: "取消",
+};
+
+function StatusPill({ status }: { status?: string }) {
+  const k = String(status || "running").toLowerCase();
+  const label = STATUS_CN[k] || k;
+  const cls = /complete|success|done/.test(k)
+    ? "p-ok"
+    : /fail|error|cancel/.test(k)
+      ? "p-bad"
+      : "p-run";
+  return <span className={`pill ${cls}`}>{label}</span>;
+}
+
+export function JobsPage({
+  api,
+  isAdmin,
+  jobs,
+  setJobs,
+  toast,
+}: {
+  api: ApiClient;
+  isAdmin: boolean;
+  jobs: ComputeListResponse | null;
+  setJobs: (v: ComputeListResponse) => void;
+  toast: (msg: string, bad?: boolean) => void;
+}) {
+  const [loading, setLoading] = useState(!jobs);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [drawer, setDrawer] = useState<{ kind: "kaggle" | "op"; id: string } | null>(null);
+
+  async function load(manual = false) {
+    setError(null);
+    if (manual) setRefreshing(true);
+    else setLoading(true);
+    try {
+      const data = await api.call<ComputeListResponse>("GET", "/v1/compute");
+      setJobs(data);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }
+
+  useEffect(() => {
+    if (!jobs) void load(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api]);
+
+  async function releaseColab(session: string) {
+    if (!window.confirm(`释放 ${session}？`)) return;
+    setBusyId(session);
+    try {
+      await api.call("POST", "/v1/release", { provider: "colab", target: session });
+      toast("已释放 " + session);
+      await load(true);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), true);
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const rows = [
+    ...(jobs?.colab || []).map((s) => ({
+      key: "colab:" + s.session,
+      k: "colab",
+      id: s.session,
+      spec: s.card || "",
+      status: "running",
+      who: s.owner,
+      when: undefined as string | undefined,
+      action: "release" as const,
+    })),
+    ...(jobs?.kaggle || []).map((k) => ({
+      key: "kaggle:" + k.job_id,
+      k: "kaggle",
+      id: k.job_id,
+      spec: k.card || "",
+      status: k.status || "running",
+      who: k.owner,
+      when: undefined as string | undefined,
+      action: "kaggle" as const,
+    })),
+    ...(jobs?.async_ops || [])
+      .slice()
+      .reverse()
+      .map((o) => ({
+        key: "op:" + o.op_id,
+        k: o.provider.startsWith("ssh:") ? "ssh" : o.provider,
+        id: o.op_id,
+        spec: o.provider.replace(/^ssh:/, ""),
+        status: o.status,
+        who: o.owner,
+        when: o.started_at,
+        action: "op" as const,
+      })),
+  ];
+
+  rows.sort((a, b) => (/run|queue|pend/i.test(a.status) ? 0 : 1) - (/run|queue|pend/i.test(b.status) ? 0 : 1));
+
+  return (
+    <>
+      <div className="head">
+        <h2>任务</h2>
+        <div className="acts">
+          <button className="btn ghost sm" type="button" disabled={refreshing} onClick={() => void load(true)}>
+            {refreshing && <span className="spin" />}
+            刷新
+          </button>
+        </div>
+      </div>
+
+      <div className="block">
+        {loading ? (
+          <div className="empty">
+            <span className="spin" />
+          </div>
+        ) : error ? (
+          <div className="body">
+            <div className="err">{error}</div>
+          </div>
+        ) : rows.length === 0 ? (
+          <div className="empty">没有任务</div>
+        ) : (
+          <div className="tbl-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th />
+                  <th>任务</th>
+                  <th>资源</th>
+                  <th>状态</th>
+                  {isAdmin && <th>所有者</th>}
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.key}>
+                    <td>
+                      <span className={`g ${G[r.k] || ""}`} />
+                    </td>
+                    <td className="mono">{r.id}</td>
+                    <td>{r.spec}</td>
+                    <td>
+                      <StatusPill status={r.status} />
+                      {r.when && <span className="hint"> {ago(r.when)}</span>}
+                    </td>
+                    {isAdmin && <td>{r.who || "—"}</td>}
+                    <td className="right">
+                      {r.action === "release" && (
+                        <button
+                          className="btn sm danger"
+                          type="button"
+                          disabled={busyId === r.id}
+                          onClick={() => void releaseColab(r.id)}
+                        >
+                          {busyId === r.id && <span className="spin" />}
+                          释放
+                        </button>
+                      )}
+                      {r.action === "kaggle" && (
+                        <button className="btn sm ghost" type="button" onClick={() => setDrawer({ kind: "kaggle", id: r.id })}>
+                          日志
+                        </button>
+                      )}
+                      {r.action === "op" && (
+                        <button className="btn sm ghost" type="button" onClick={() => setDrawer({ kind: "op", id: r.id })}>
+                          输出
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {drawer && (
+        <JobDrawer api={api} kind={drawer.kind} id={drawer.id} onClose={() => setDrawer(null)} toast={toast} />
+      )}
+    </>
+  );
+}
+
+function JobDrawer({
+  api,
+  kind,
+  id,
+  onClose,
+  toast,
+}: {
+  api: ApiClient;
+  kind: "kaggle" | "op";
+  id: string;
+  onClose: () => void;
+  toast: (msg: string, bad?: boolean) => void;
+}) {
+  const [status, setStatus] = useState<string>("");
+  const [output, setOutput] = useState<string>("");
+  const [errText, setErrText] = useState<string>("");
+  const [loading, setLoading] = useState(true);
+  const [file, setFile] = useState("");
+  const [pulling, setPulling] = useState(false);
+
+  async function refresh() {
+    setLoading(true);
+    setErrText("");
+    try {
+      if (kind === "kaggle") {
+        const st = await api.call<{ status?: string; kernel_status?: string }>(
+          "GET",
+          `/v1/status?provider=kaggle&target=${encodeURIComponent(id)}`
+        );
+        setStatus(st.status || st.kernel_status || "");
+        const lg = await api.call<{ logs?: string; stdout?: string }>(
+          "GET",
+          `/v1/logs?provider=kaggle&target=${encodeURIComponent(id)}&tail=200`
+        );
+        setOutput(lg.logs ?? lg.stdout ?? JSON.stringify(lg, null, 2));
+      } else {
+        const st = await api.call<{ status?: string; result?: { stdout?: string; stderr?: string; code?: number }; exit_code?: number }>(
+          "GET",
+          `/v1/status?op_id=${encodeURIComponent(id)}`,
+          undefined,
+          { raw: true }
+        );
+        setStatus(st.status || "");
+        const r = st.result;
+        if (r && (r.stdout !== undefined || r.stderr !== undefined)) {
+          setOutput(
+            [r.stdout || "", r.stderr ? `stderr:\n${r.stderr}` : "", `exit ${r.code ?? st.exit_code ?? "-"}`]
+              .filter(Boolean)
+              .join("\n")
+          );
+        } else {
+          setOutput(JSON.stringify(st, null, 2));
+        }
+      }
+    } catch (e) {
+      setErrText(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    void refresh();
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [id, kind]);
+
+  async function pull() {
+    setPulling(true);
+    try {
+      const r = await api.call("POST", "/v1/pull", { provider: "kaggle", target: id, file: file.trim() || null });
+      setOutput(JSON.stringify(r, null, 2));
+      toast("已下载到 gateway");
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), true);
+    } finally {
+      setPulling(false);
+    }
+  }
+
+  return (
+    <div className="drawer" role="dialog" aria-labelledby="drTitle">
+      <header>
+        <h3 id="drTitle">
+          {kind === "kaggle" && <span className="g g-batch" />}
+          <span className="mono">{id}</span>
+        </h3>
+        <button className="btn sm ghost" type="button" aria-label="关闭" onClick={onClose}>
+          ✕
+        </button>
+      </header>
+      <div className="term">
+        <header>
+          <span>{status && <StatusPill status={status} />}</span>
+          <button className="link" type="button" onClick={() => void refresh()}>
+            刷新
+          </button>
+        </header>
+        <pre>{loading ? "加载中…" : errText ? errText : output}</pre>
+      </div>
+      {kind === "kaggle" && (
+        <div className="acts">
+          <input
+            className="in"
+            value={file}
+            onChange={(e) => setFile(e.target.value)}
+            placeholder="文件名（空 = 全部）"
+          />
+          <button className="btn sm" type="button" disabled={pulling} onClick={() => void pull()}>
+            {pulling && <span className="spin" />}
+            下载结果
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}

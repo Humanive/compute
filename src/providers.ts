@@ -1309,22 +1309,27 @@ export async function submitFeedback(
   }
   const fullBody = sections.join("\n");
 
-  // Always append a sanitized local record in stateDir/feedback.jsonl (0600)
   const localLog = path.join(cfg.state_dir, "feedback.jsonl");
-  fs.appendFileSync(
-    localLog,
-    JSON.stringify({
-      timestamp: new Date().toISOString(),
-      reporter: principal.user,
-      category: cleanCategory,
-      title: cleanTitle,
-      body: cleanBody,
-      attachments: validAttachments.map((a) => a.safeName),
-    }) + "\n",
-    { mode: 0o600 }
-  );
+  const appendLocal = (extra: { issue_number?: number | null; issue_url?: string | null } = {}) => {
+    fs.appendFileSync(
+      localLog,
+      JSON.stringify({
+        timestamp: new Date().toISOString(),
+        reporter: principal.user,
+        category: cleanCategory,
+        title: cleanTitle,
+        body: cleanBody,
+        attachments: validAttachments.map((a) => a.safeName),
+        repo,
+        ...(extra.issue_number ? { issue_number: extra.issue_number } : {}),
+        ...(extra.issue_url ? { issue_url: extra.issue_url } : {}),
+      }) + "\n",
+      { mode: 0o600 }
+    );
+  };
 
   if (!ghToken) {
+    appendLocal();
     return {
       ok: true,
       saved_locally: true,
@@ -1368,6 +1373,7 @@ export async function submitFeedback(
         const text2 = await res2.text();
         if (res2.ok) {
           const j2 = JSON.parse(text2) as { html_url?: string; number?: number };
+          appendLocal({ issue_number: j2.number, issue_url: j2.html_url });
           return {
             ok: true,
             saved_locally: true,
@@ -1379,6 +1385,7 @@ export async function submitFeedback(
           };
         }
       }
+      appendLocal();
       return {
         ok: false,
         status: 502,
@@ -1387,6 +1394,7 @@ export async function submitFeedback(
       };
     }
     const j = JSON.parse(text) as { html_url?: string; number?: number };
+    appendLocal({ issue_number: j.number, issue_url: j.html_url });
     return {
       ok: true,
       saved_locally: true,
@@ -1397,6 +1405,7 @@ export async function submitFeedback(
       images_uploaded: uploadedUrls.length,
     };
   } catch (err) {
+    appendLocal();
     return {
       ok: false,
       status: 502,
@@ -1404,4 +1413,27 @@ export async function submitFeedback(
       error: redactSecrets(err instanceof Error ? err.message : String(err)),
     };
   }
+}
+
+export function listFeedback(cfg: ComputeConfig, principal: Principal): ActionResponse {
+  const repo = process.env.COMPUTE_FEEDBACK_REPO || "Humanive/compute";
+  const localLog = path.join(cfg.state_dir, "feedback.jsonl");
+  if (!fs.existsSync(localLog)) {
+    return { ok: true, repo, items: [] };
+  }
+  const lines = fs
+    .readFileSync(localLog, "utf8")
+    .split(/\r?\n/)
+    .filter((l) => l.trim().length > 0);
+  const items: Array<Record<string, unknown>> = [];
+  for (let i = lines.length - 1; i >= 0 && items.length < 50; i--) {
+    try {
+      const obj = JSON.parse(lines[i]) as Record<string, unknown>;
+      if (principal.role !== "admin" && obj.reporter !== principal.user) continue;
+      items.push(obj);
+    } catch {
+      // skip malformed line
+    }
+  }
+  return { ok: true, repo, items };
 }

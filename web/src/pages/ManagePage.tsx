@@ -1,0 +1,422 @@
+import { useEffect, useState } from "react";
+import type { ApiClient, ColabAccount, HostItem, KaggleAccount, Principal, ResourcesResponse } from "../types";
+
+const G: Record<string, string> = { ssh: "g-live", colab: "g-ondemand", kaggle: "g-batch" };
+const LABEL: Record<string, string> = { ssh: "SSH", colab: "Colab", kaggle: "Kaggle" };
+
+export function ManagePage({
+  api,
+  me,
+  inv,
+  invalidateCaches,
+  toast,
+}: {
+  api: ApiClient;
+  me: Principal;
+  inv: ResourcesResponse | null;
+  invalidateCaches: () => void;
+  toast: (msg: string, bad?: boolean) => void;
+}) {
+  const [hosts, setHosts] = useState<HostItem[]>([]);
+  const [colab, setColab] = useState<ColabAccount[]>([]);
+  const [kaggle, setKaggle] = useState<KaggleAccount[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [showAdd, setShowAdd] = useState(false);
+
+  async function load(refresh = false) {
+    setError(null);
+    if (refresh) setRefreshing(true);
+    else setLoading(true);
+    try {
+      const [h, a] = await Promise.all([
+        api.call<{ hosts?: HostItem[] }>("GET", "/v1/hosts"),
+        api.call<{ colab?: ColabAccount[]; kaggle?: KaggleAccount[] }>(
+          "GET",
+          "/v1/accounts" + (refresh ? "?refresh=1" : "")
+        ),
+      ]);
+      setHosts(h.hosts || []);
+      setColab(a.colab || []);
+      setKaggle(a.kaggle || []);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }
+
+  useEffect(() => {
+    void load(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api]);
+
+  async function removeHost(id: string) {
+    if (!window.confirm(`移除 ${id}？`)) return;
+    try {
+      await api.call("DELETE", "/v1/hosts/" + encodeURIComponent(id));
+      toast("已移除 " + id);
+      invalidateCaches();
+      await load(false);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), true);
+    }
+  }
+
+  const live = (provider: string) => inv?.providers.find((p) => p.provider === provider);
+
+  const rows = [
+    ...hosts.map((x) => {
+      const p = live(x.provider);
+      return {
+        key: "ssh:" + x.id,
+        k: "ssh",
+        name: x.id,
+        detail: `${x.host}${x.description ? ` · ${x.description}` : ""}`,
+        ok: p ? p.status === "ready" : null,
+        err: p?.error,
+        extra: x.owner || "",
+        rmId: x.id,
+      };
+    }),
+    ...colab.map((x) => ({
+      key: "colab:" + x.name,
+      k: "colab",
+      name: x.name,
+      detail: `${x.balance_cu ?? x.balance ?? "-"} CU${x.eligible_gpus?.length ? " · " + x.eligible_gpus.join(" / ") : ""}`,
+      ok: x.ok !== false,
+      err: x.error,
+      extra: x.active ? `${x.active} 会话` : "",
+      rmId: null as string | null,
+    })),
+    ...kaggle.map((x) => ({
+      key: "kaggle:" + x.name,
+      k: "kaggle",
+      name: x.name,
+      detail: x.username || "",
+      ok: x.ok !== false,
+      err: x.error,
+      extra: "",
+      rmId: null as string | null,
+    })),
+  ];
+
+  return (
+    <>
+      <div className="head">
+        <h2>管理</h2>
+        <div className="acts">
+          <button className="btn ghost sm" type="button" disabled={refreshing} onClick={() => void load(true)}>
+            {refreshing && <span className="spin" />}
+            检查状态
+          </button>
+          <button className="btn sm" type="button" onClick={() => setShowAdd(true)}>
+            添加
+          </button>
+        </div>
+      </div>
+
+      <div className="block">
+        {loading ? (
+          <div className="empty">
+            <span className="spin" />
+          </div>
+        ) : error ? (
+          <div className="body">
+            <div className="err">{error}</div>
+          </div>
+        ) : rows.length === 0 ? (
+          <div className="empty">
+            还没有资源 ·{" "}
+            <button className="link" type="button" onClick={() => setShowAdd(true)}>
+              添加
+            </button>
+          </div>
+        ) : (
+          <div className="tbl-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>类型</th>
+                  <th>名称</th>
+                  <th>详情</th>
+                  <th>状态</th>
+                  <th />
+                  <th />
+                </tr>
+              </thead>
+              <tbody>
+                {rows.map((r) => (
+                  <tr key={r.key}>
+                    <td>
+                      <span className={`g ${G[r.k]}`} /> {LABEL[r.k]}
+                    </td>
+                    <td>
+                      <b className="nm">{r.name}</b>
+                    </td>
+                    <td className="dim mono" style={{ fontSize: 13 }}>
+                      {r.detail}
+                    </td>
+                    <td>
+                      {r.ok === null ? (
+                        <span className="hint">—</span>
+                      ) : r.ok ? (
+                        <span className="pill p-ok">正常</span>
+                      ) : (
+                        <span className="pill p-bad" title={r.err || ""}>
+                          异常
+                        </span>
+                      )}
+                    </td>
+                    <td className="dim">{r.extra}</td>
+                    <td className="right">
+                      {r.rmId && (
+                        <button className="btn sm danger" type="button" onClick={() => void removeHost(r.rmId!)}>
+                          移除
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {showAdd && (
+        <AddDrawer
+          api={api}
+          me={me}
+          onClose={() => setShowAdd(false)}
+          onDone={(msg) => {
+            toast(msg);
+            invalidateCaches();
+            setShowAdd(false);
+            void load(true);
+          }}
+          toast={toast}
+        />
+      )}
+    </>
+  );
+}
+
+function AddDrawer({
+  api,
+  me,
+  onClose,
+  onDone,
+  toast,
+}: {
+  api: ApiClient;
+  me: Principal;
+  onClose: () => void;
+  onDone: (msg: string) => void;
+  toast: (msg: string, bad?: boolean) => void;
+}) {
+  const [kind, setKind] = useState<"ssh" | "colab" | "kaggle">("ssh");
+  const [busy, setBusy] = useState(false);
+
+  // SSH fields
+  const [sshId, setSshId] = useState("");
+  const [sshHost, setSshHost] = useState("");
+  const [sshDesc, setSshDesc] = useState("");
+  const [sshOwner, setSshOwner] = useState("");
+
+  // Colab fields
+  const [cbName, setCbName] = useState("");
+  const [cbState, setCbState] = useState<string | null>(null);
+  const [cbUrl, setCbUrl] = useState<string | null>(null);
+  const [cbCode, setCbCode] = useState("");
+
+  // Kaggle fields
+  const [kgName, setKgName] = useState("");
+  const [kgUser, setKgUser] = useState("");
+  const [kgKey, setKgKey] = useState("");
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  async function submitSsh(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const body: Record<string, string> = { id: sshId.trim(), host: sshHost.trim() };
+      if (sshDesc.trim()) body.description = sshDesc.trim();
+      if (sshOwner.trim()) body.owner = sshOwner.trim();
+      await api.call("POST", "/v1/hosts", body);
+      onDone("已添加 " + body.id);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function startColab() {
+    if (!cbName.trim()) return;
+    setBusy(true);
+    try {
+      const r = await api.call<{ state: string; auth_url: string }>("POST", "/v1/accounts/colab/login/start", {
+        account: cbName.trim(),
+      });
+      setCbState(r.state);
+      setCbUrl(r.auth_url);
+      if (!api.demo) window.open(r.auth_url, "_blank", "noopener");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function completeColab() {
+    if (!cbCode.trim() || !cbState) return;
+    setBusy(true);
+    try {
+      await api.call("POST", "/v1/accounts/colab/login/complete", {
+        account: cbName.trim(),
+        state: cbState,
+        code: cbCode.trim(),
+      });
+      onDone("已添加 " + cbName.trim());
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function submitKaggle(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    try {
+      const r = await api.call<{ account: string }>("POST", "/v1/accounts/kaggle/login", {
+        account: kgName.trim(),
+        username: kgUser.trim(),
+        key: kgKey.trim(),
+      });
+      onDone("已添加 " + (r.account || kgName.trim()));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="drawer" role="dialog" aria-labelledby="drTitle">
+      <header>
+        <h3 id="drTitle">添加资源</h3>
+        <button className="btn sm ghost" type="button" aria-label="关闭" onClick={onClose}>
+          ✕
+        </button>
+      </header>
+      <div className="body form">
+        <div className="seg" role="group" aria-label="类型">
+          <button type="button" aria-pressed={kind === "ssh"} onClick={() => setKind("ssh")}>
+            <span className="g g-live" />
+            SSH 主机
+          </button>
+          <button type="button" aria-pressed={kind === "colab"} onClick={() => setKind("colab")}>
+            <span className="g g-ondemand" />
+            Colab
+          </button>
+          <button type="button" aria-pressed={kind === "kaggle"} onClick={() => setKind("kaggle")}>
+            <span className="g g-batch" />
+            Kaggle
+          </button>
+        </div>
+
+        {kind === "ssh" && (
+          <form className="form" onSubmit={(e) => void submitSsh(e)}>
+            <label className="f">
+              名称
+              <input className="in" required pattern="[A-Za-z0-9_-]+" value={sshId} onChange={(e) => setSshId(e.target.value)} placeholder="gpu-box" />
+            </label>
+            <label className="f">
+              SSH 地址
+              <input className="in mono" required value={sshHost} onChange={(e) => setSshHost(e.target.value)} placeholder="user@10.0.0.5 或 ~/.ssh/config 别名" />
+            </label>
+            <label className="f">
+              说明
+              <input className="in" value={sshDesc} onChange={(e) => setSshDesc(e.target.value)} placeholder="可选" />
+            </label>
+            <label className="f">
+              所有者
+              <input className="in" value={sshOwner} onChange={(e) => setSshOwner(e.target.value)} placeholder={me.user} />
+            </label>
+            <div>
+              <button className="btn" type="submit" disabled={busy}>
+                {busy && <span className="spin" />}
+                添加
+              </button>
+            </div>
+          </form>
+        )}
+
+        {kind === "colab" && (
+          <div className="form">
+            <label className="f">
+              名称
+              <input className="in" pattern="[A-Za-z0-9_-]+" value={cbName} onChange={(e) => setCbName(e.target.value)} placeholder="ultra3" />
+            </label>
+            <div>
+              <button className="btn" type="button" disabled={busy} onClick={() => void startColab()}>
+                {busy && <span className="spin" />}
+                用 Google 登录
+              </button>
+            </div>
+            {cbUrl && (
+              <div className="form">
+                <label className="f">
+                  授权码
+                  <input className="in mono" value={cbCode} onChange={(e) => setCbCode(e.target.value)} placeholder="粘贴 Google 页面上的授权码" />
+                </label>
+                <div className="actrow">
+                  <button className="btn" type="button" disabled={busy} onClick={() => void completeColab()}>
+                    完成
+                  </button>
+                  <a className="hint" href={cbUrl} target="_blank" rel="noopener noreferrer">
+                    重新打开授权页
+                  </a>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {kind === "kaggle" && (
+          <form className="form" onSubmit={(e) => void submitKaggle(e)}>
+            <label className="f">
+              名称
+              <input className="in" required pattern="[A-Za-z0-9_-]+" value={kgName} onChange={(e) => setKgName(e.target.value)} placeholder="main" />
+            </label>
+            <label className="f">
+              Kaggle 用户名
+              <input className="in" required value={kgUser} onChange={(e) => setKgUser(e.target.value)} />
+            </label>
+            <label className="f">
+              API key
+              <input className="in mono" type="password" required spellCheck={false} value={kgKey} onChange={(e) => setKgKey(e.target.value)} />
+            </label>
+            <div>
+              <button className="btn" type="submit" disabled={busy}>
+                {busy && <span className="spin" />}
+                添加
+              </button>
+            </div>
+          </form>
+        )}
+      </div>
+    </div>
+  );
+}

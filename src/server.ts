@@ -1,7 +1,10 @@
 // Minimal standalone Compute Gateway HTTP + Streamable HTTP MCP server.
 // Zero external runtime dependencies (Node >= 20 built-ins only).
 
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { authenticateBearer } from "./auth.js";
 import {
   acquireCompute,
@@ -14,6 +17,7 @@ import {
   getStateDir,
   importPoolAccount,
   listActiveCompute,
+  listFeedback,
   listPoolAccounts,
   listSshHosts,
   loadComputeConfig,
@@ -52,6 +56,54 @@ import type {
 
 const MAX_BODY_BYTES = 1024 * 1024;
 const MAX_UPLOAD_BODY_BYTES = 40 * 1024 * 1024;
+
+const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
+const WEB_DIST_DIR = path.resolve(SERVER_DIR, "..", "..", "web", "dist");
+
+const STATIC_MIME: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".json": "application/json; charset=utf-8",
+  ".woff2": "font/woff2",
+};
+
+function tryServeWebConsole(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): boolean {
+  if (req.method !== "GET" && req.method !== "HEAD") return false;
+  if (pathname === "/v1" || pathname.startsWith("/v1/") || pathname === "/mcp" || pathname === "/healthz") {
+    return false;
+  }
+  if (!fs.existsSync(WEB_DIST_DIR)) return false;
+
+  const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
+  let target = path.resolve(WEB_DIST_DIR, rel);
+  if (target !== WEB_DIST_DIR && !target.startsWith(WEB_DIST_DIR + path.sep)) {
+    return false;
+  }
+  if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
+    // Only SPA-fallback for non-asset routes
+    if (pathname.startsWith("/assets/")) return false;
+    target = path.join(WEB_DIST_DIR, "index.html");
+    if (!fs.existsSync(target)) return false;
+  }
+
+  const ext = path.extname(target).toLowerCase();
+  const mime = STATIC_MIME[ext] || "application/octet-stream";
+  const cacheControl = pathname.startsWith("/assets/")
+    ? "public, max-age=31536000, immutable"
+    : "no-cache";
+  const buf = fs.readFileSync(target);
+  res.writeHead(200, {
+    "Content-Type": mime,
+    "Content-Length": String(buf.length),
+    "Cache-Control": cacheControl,
+  });
+  res.end(req.method === "HEAD" ? undefined : buf);
+  return true;
+}
 
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
@@ -328,6 +380,8 @@ async function dispatchAction(
       return await uploadCompute(cfg, args as UploadInput, principal);
     case "compute_feedback":
       return await submitFeedback(cfg, args as FeedbackInput, principal);
+    case "compute_feedback_list":
+      return listFeedback(cfg, principal);
     case "compute_provider_add":
       return addSshProvider(cfg, args as unknown as AddSshProviderInput, principal);
     case "compute_provider_remove":
@@ -513,6 +567,11 @@ export function createComputeServer({
         return;
       }
 
+      // Serve static React Web Console (zero sensitive data; all /v1/* and /mcp remain default-deny Bearer auth)
+      if (tryServeWebConsole(req, res, pathname)) {
+        return;
+      }
+
       // Default-deny Bearer authentication for every other route
       const auth = authenticateBearer(stateDir, req.headers.authorization);
       if (!auth.ok) {
@@ -612,6 +671,12 @@ export function createComputeServer({
         const body = await readJsonBody(req, MAX_UPLOAD_BODY_BYTES);
         const result = await dispatchAction(stateDir, "compute_upload", body, principal);
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/feedback") {
+        const result = await dispatchAction(stateDir, "compute_feedback_list", {}, principal);
+        sendJson(res, 200, result, startedAt);
         return;
       }
 
