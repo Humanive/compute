@@ -274,6 +274,101 @@ export function importKaggleAccount(
 
 // --- Health & Doctor ---
 
+function parseDurationSec(raw: unknown): number | null {
+  if (typeof raw !== "string") return null;
+  const m = raw.trim().match(/^([0-9]+(?:\.[0-9]+)?)s$/i);
+  return m ? Number(m[1]) : null;
+}
+
+function round1(n: number): number {
+  return Math.round(n * 10) / 10;
+}
+
+async function fetchKaggleQuota(
+  stateDir: string,
+  account: string,
+  kaggleBin = ""
+): Promise<{
+  gpu_hours_left?: number;
+  gpu_hours_total?: number;
+  tpu_hours_left?: number;
+  tpu_hours_total?: number;
+  quota_refresh_time?: string;
+}> {
+  const dir = kaggleAccountDir(stateDir, account);
+  const authArgs: string[] = [];
+  if (fs.existsSync(path.join(dir, "credentials.json"))) {
+    const tokRes = await execKaggle(stateDir, account, ["auth", "print-access-token"], {
+      kaggleBin,
+      timeoutMs: 12_000,
+      retries: 1,
+    });
+    if (!tokRes.ok || !tokRes.stdout) return {};
+    authArgs.push("-H", `Authorization: Bearer ${tokRes.stdout.split(/\r?\n/).pop()!.trim()}`);
+  } else if (fs.existsSync(path.join(dir, "kaggle.json"))) {
+    try {
+      const doc = JSON.parse(fs.readFileSync(path.join(dir, "kaggle.json"), "utf8")) as {
+        username?: string;
+        key?: string;
+      };
+      if (!doc.username || !doc.key) return {};
+      authArgs.push("-u", `${doc.username}:${doc.key}`);
+    } catch {
+      return {};
+    }
+  } else {
+    return {};
+  }
+
+  try {
+    const { stdout } = await execFileAsync(
+      "curl",
+      [
+        "-sS",
+        "--max-time",
+        "10",
+        ...authArgs,
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+        "{}",
+        "https://www.kaggle.com/api/v1/kernels.KernelsApiService/GetAcceleratorQuotaStatistics",
+      ],
+      { timeout: 12_000, maxBuffer: 512 * 1024, env: process.env }
+    );
+    const data = JSON.parse(stdout || "{}") as {
+      quotaRefreshTime?: string;
+      gpuQuota?: { timeUsed?: string; timeReserved?: string; totalTimeAllowed?: string };
+      tpuQuota?: { timeUsed?: string; timeReserved?: string; totalTimeAllowed?: string };
+    };
+    const out: {
+      gpu_hours_left?: number;
+      gpu_hours_total?: number;
+      tpu_hours_left?: number;
+      tpu_hours_total?: number;
+      quota_refresh_time?: string;
+    } = {};
+    if (data.quotaRefreshTime) out.quota_refresh_time = data.quotaRefreshTime;
+
+    const gTot = parseDurationSec(data.gpuQuota?.totalTimeAllowed);
+    if (gTot && gTot > 0) {
+      const gUsed = (parseDurationSec(data.gpuQuota?.timeUsed) || 0) + (parseDurationSec(data.gpuQuota?.timeReserved) || 0);
+      out.gpu_hours_total = round1(gTot / 3600);
+      out.gpu_hours_left = round1(Math.max(0, gTot - gUsed) / 3600);
+    }
+
+    const tTot = parseDurationSec(data.tpuQuota?.totalTimeAllowed);
+    if (tTot && tTot > 0) {
+      const tUsed = (parseDurationSec(data.tpuQuota?.timeUsed) || 0) + (parseDurationSec(data.tpuQuota?.timeReserved) || 0);
+      out.tpu_hours_total = round1(tTot / 3600);
+      out.tpu_hours_left = round1(Math.max(0, tTot - tUsed) / 3600);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 export async function checkKaggleAccountHealth(
   stateDir: string,
   account: string,
@@ -283,18 +378,22 @@ export async function checkKaggleAccountHealth(
     `kaggle:${stateDir}:health:${account}`,
     async (): Promise<KaggleAccountInfo> => {
       const username = readKaggleUsername(stateDir, account) || undefined;
-      const r = await execKaggle(stateDir, account, ["kernels", "list", "--mine", "--page-size", "1"], {
-        kaggleBin,
-        timeoutMs: 20_000,
-      });
+      const [r, quota] = await Promise.all([
+        execKaggle(stateDir, account, ["kernels", "list", "--mine", "--page-size", "1"], {
+          kaggleBin,
+          timeoutMs: 20_000,
+        }),
+        fetchKaggleQuota(stateDir, account, kaggleBin),
+      ]);
       if (r.ok) {
-        return { name: account, username, ok: true, error: null };
+        return { name: account, username, ok: true, error: null, ...quota };
       }
       return {
         name: account,
         username,
         ok: false,
         error: (r.stderr || r.stdout || `exit ${r.code}`).slice(0, 200),
+        ...quota,
       };
     },
     { ttlMs: 120_000, staleMs: 600_000, forceRefresh, shouldCache: (v) => v.ok !== false }

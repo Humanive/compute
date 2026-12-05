@@ -221,6 +221,11 @@ export interface KaggleAccountInfo {
   ok?: boolean;
   error?: string | null;
   quota?: string;
+  gpu_hours_left?: number | null;
+  gpu_hours_total?: number | null;
+  tpu_hours_left?: number | null;
+  tpu_hours_total?: number | null;
+  quota_refresh_time?: string | null;
   [key: string]: unknown;
 }
 
