@@ -30,17 +30,17 @@ const dev = (
 });
 
 let hosts: HostItem[] = [
-  { id: "fuxin", provider: "ssh:fuxin", host: "localhost", isolation: "single_owner", owner: "junjie", description: "杭州 8×RTX 3090" },
+  { id: "gpu-box", provider: "ssh:gpu-box", host: "my-gpu-server", isolation: "single_owner", owner: "demo", description: "4×RTX 3090" },
 ];
-let sessions = [{ session: "work1", account: "ultra2", card: "T4", owner: "junjie" }];
-let kjobs = [{ job_id: "junjiezhou11222/compute-eval-7f3a", card: "t4x2", status: "running", owner: "junjie" }];
+let sessions = [{ session: "work1", account: "ultra2", card: "T4", owner: "demo" }];
+let kjobs = [{ job_id: "demo-user/compute-eval-7f3a", card: "t4x2", status: "running", owner: "demo" }];
 let ops = [
   {
     op_id: "op-demo1234",
     kind: "exec",
-    provider: "ssh:fuxin",
+    provider: "ssh:gpu-box",
     status: "completed",
-    owner: "junjie",
+    owner: "demo",
     started_at: new Date(Date.now() - 1800e3).toISOString(),
   },
 ];
@@ -64,12 +64,12 @@ function inventory() {
     observed_at: now(),
     providers: [
       {
-        provider: "ssh:fuxin",
+        provider: "ssh:gpu-box",
         type: "ssh",
         mode: "interactive",
-        host: "localhost",
+        host: "my-gpu-server",
         isolation: "single_owner",
-        description: "杭州 8×RTX 3090",
+        description: "4×RTX 3090",
         status: "ready",
         availability: "observed_live",
         observed_at: now(),
@@ -103,7 +103,7 @@ function inventory() {
         status: "ready",
         availability: "batch_on_demand",
         observed_at: now(),
-        accounts: [{ name: "main", username: "junjiezhou11222", ok: true, gpu_hours_left: 24, gpu_hours_total: 30 }],
+        accounts: [{ name: "main", username: "demo-user", ok: true, gpu_hours_left: 24, gpu_hours_total: 30 }],
         active_jobs: kjobs,
       },
     ],

@@ -214,7 +214,7 @@ export function App() {
                 required
                 value={base}
                 onChange={(e) => setBase(e.target.value)}
-                placeholder="https://compute.junjie.qzz.io"
+                placeholder="https://compute.example.com"
               />
             </label>
             <label className="f">

@@ -540,7 +540,7 @@ async function main(): Promise<void> {
       const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
       try {
         if (!url) {
-          const hint = current.url ? ` [${current.url}]` : " [e.g. https://compute.junjie.qzz.io]";
+          const hint = current.url ? ` [${current.url}]` : " [e.g. https://compute.example.com]";
           const ans = (await rl.question(`Gateway URL${hint}: `)).trim();
           url = ans || current.url || "";
         }

@@ -317,7 +317,7 @@ export function FeedbackPage({
                 {submitting && <span className="spin" />}
                 提交到 GitHub Issue
               </button>
-              <span className="hint">提交后 fuxin 上的 Antigravity Agent 会自动认领并修复</span>
+              <span className="hint">提交后将自动创建带 compute_feedback 标签的 GitHub Issue</span>
             </div>
           </form>
         </div>
