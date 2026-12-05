@@ -16,7 +16,7 @@ import { JobsPage } from "./pages/JobsPage";
 import { ManagePage } from "./pages/ManagePage";
 import { ResourcesPage } from "./pages/ResourcesPage";
 import { initSketchLayer } from "./sketch";
-import { store, type ColabAccount, type ComputeListResponse, type HostItem, type KaggleAccount, type Principal, type ResourcesResponse } from "./types";
+import { store, type ColabAccount, type ComputeListResponse, type FeedbackItem, type HostItem, type KaggleAccount, type Principal, type ResourcesResponse } from "./types";
 
 type Theme = "paper" | "dark" | "sketch";
 type Tab = "resources" | "jobs" | "feedback" | "manage";
@@ -61,6 +61,10 @@ export function App() {
     hosts: HostItem[];
     colab: ColabAccount[];
     kaggle: KaggleAccount[];
+  } | null>(null);
+  const [feedbackCache, setFeedbackCache] = useState<{
+    items: FeedbackItem[];
+    repo: string;
   } | null>(null);
 
   // toast
@@ -144,6 +148,10 @@ export function App() {
     ])
       .then(([h, a]) => setManageCache({ hosts: h.hosts || [], colab: a.colab || [], kaggle: a.kaggle || [] }))
       .catch(() => {});
+    api
+      .call<{ items?: FeedbackItem[]; repo?: string }>("GET", "/v1/feedback")
+      .then((r) => setFeedbackCache({ items: r.items || [], repo: r.repo || "Humanive/compute" }))
+      .catch(() => {});
   }, [me, api]);
 
   async function handleLogin(e: React.FormEvent) {
@@ -179,6 +187,7 @@ export function App() {
     setInv(null);
     setJobs(null);
     setManageCache(null);
+    setFeedbackCache(null);
     if (!window.location.hash || window.location.hash === "#") {
       window.location.hash = "#/resources";
     }
@@ -192,6 +201,7 @@ export function App() {
     setInv(null);
     setJobs(null);
     setManageCache(null);
+    setFeedbackCache(null);
     setLoginErr(null);
     window.location.hash = "";
   }
@@ -352,7 +362,15 @@ export function App() {
         {effectiveTab === "jobs" && (
           <JobsPage api={api} isAdmin={isAdmin} jobs={jobs} setJobs={setJobs} toast={toast} />
         )}
-        {effectiveTab === "feedback" && <FeedbackPage api={api} isAdmin={isAdmin} toast={toast} />}
+        {effectiveTab === "feedback" && (
+          <FeedbackPage
+            api={api}
+            isAdmin={isAdmin}
+            cache={feedbackCache}
+            setCache={setFeedbackCache}
+            toast={toast}
+          />
+        )}
         {effectiveTab === "manage" && (
           <ManagePage
             api={api}

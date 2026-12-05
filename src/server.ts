@@ -5,6 +5,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 import { authenticateBearer } from "./auth.js";
 import {
   acquireCompute,
@@ -72,6 +73,19 @@ const STATIC_MIME: Record<string, string> = {
   ".woff2": "font/woff2",
 };
 
+interface CachedAsset {
+  raw: Buffer;
+  gzip: Buffer;
+  mime: string;
+  cacheControl: string;
+  mtimeMs: number;
+}
+const STATIC_CACHE = new Map<string, CachedAsset>();
+
+function acceptsGzip(req: http.IncomingMessage): boolean {
+  return /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
+}
+
 function tryServeWebConsole(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): boolean {
   if (req.method !== "GET" && req.method !== "HEAD") return false;
   if (pathname === "/v1" || pathname.startsWith("/v1/") || pathname === "/mcp" || pathname === "/healthz") {
@@ -84,25 +98,48 @@ function tryServeWebConsole(req: http.IncomingMessage, res: http.ServerResponse,
   if (target !== WEB_DIST_DIR && !target.startsWith(WEB_DIST_DIR + path.sep)) {
     return false;
   }
-  if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
-    // Only SPA-fallback for non-asset routes
+  let stat: fs.Stats | null = null;
+  try {
+    stat = fs.statSync(target);
+  } catch {
+    stat = null;
+  }
+  if (!stat || stat.isDirectory()) {
     if (pathname.startsWith("/assets/")) return false;
     target = path.join(WEB_DIST_DIR, "index.html");
-    if (!fs.existsSync(target)) return false;
+    try {
+      stat = fs.statSync(target);
+    } catch {
+      return false;
+    }
   }
 
-  const ext = path.extname(target).toLowerCase();
-  const mime = STATIC_MIME[ext] || "application/octet-stream";
-  const cacheControl = pathname.startsWith("/assets/")
-    ? "public, max-age=31536000, immutable"
-    : "no-cache";
-  const buf = fs.readFileSync(target);
+  let entry = STATIC_CACHE.get(target);
+  if (!entry || entry.mtimeMs !== stat.mtimeMs) {
+    const ext = path.extname(target).toLowerCase();
+    const raw = fs.readFileSync(target);
+    entry = {
+      raw,
+      gzip: raw.length >= 1024 ? zlib.gzipSync(raw, { level: 6 }) : raw,
+      mime: STATIC_MIME[ext] || "application/octet-stream",
+      cacheControl: pathname.startsWith("/assets/")
+        ? "public, max-age=31536000, immutable"
+        : "no-cache",
+      mtimeMs: stat.mtimeMs,
+    };
+    STATIC_CACHE.set(target, entry);
+  }
+
+  const useGzip = entry.raw.length >= 1024 && acceptsGzip(req);
+  const body = useGzip ? entry.gzip : entry.raw;
   res.writeHead(200, {
-    "Content-Type": mime,
-    "Content-Length": String(buf.length),
-    "Cache-Control": cacheControl,
+    "Content-Type": entry.mime,
+    "Content-Length": String(body.length),
+    "Cache-Control": entry.cacheControl,
+    Vary: "Accept-Encoding",
+    ...(useGzip ? { "Content-Encoding": "gzip" } : {}),
   });
-  res.end(req.method === "HEAD" ? undefined : buf);
+  res.end(req.method === "HEAD" ? undefined : body);
   return true;
 }
 
@@ -473,14 +510,25 @@ function httpStatusOf(result: ActionResponse, fallback = 400): number {
   return typeof result.status === "number" ? result.status : fallback;
 }
 
-function sendJson(res: http.ServerResponse, status: number, obj: unknown, startedAt = 0): void {
+function sendJson(
+  res: http.ServerResponse,
+  status: number,
+  obj: unknown,
+  startedAt = 0,
+  req?: http.IncomingMessage
+): void {
   const payload = redactSecrets(JSON.stringify(obj, null, 2));
+  const raw = Buffer.from(payload, "utf8");
+  const useGzip = Boolean(req && raw.length >= 1024 && acceptsGzip(req));
+  const body = useGzip ? zlib.gzipSync(raw, { level: 5 }) : raw;
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": String(body.length),
     "Cache-Control": "no-store",
+    ...(useGzip ? { "Content-Encoding": "gzip", Vary: "Accept-Encoding" } : {}),
     ...(startedAt ? { "X-Compute-Latency-Ms": String(Date.now() - startedAt) } : {}),
   });
-  res.end(payload);
+  res.end(body);
 }
 
 async function handleMcp(
@@ -564,16 +612,25 @@ async function handleMcp(
   });
 }
 
+let keepWarmTimer: NodeJS.Timeout | null = null;
+
 export function warmGatewayCaches(stateDir: string): void {
-  const cfg = loadComputeConfig(stateDir);
-  const sysPrincipal: Principal = {
-    key_id: "warmup",
-    user: "system",
-    role: "admin",
-    allowed_providers: ["*"],
+  const runWarm = () => {
+    const cfg = loadComputeConfig(stateDir);
+    const sysPrincipal: Principal = {
+      key_id: "warmup",
+      user: "system",
+      role: "admin",
+      allowed_providers: ["*"],
+    };
+    discoverResources(cfg, sysPrincipal, { forceRefresh: true }).catch(() => {});
+    listPoolAccounts(cfg, sysPrincipal, { forceRefresh: true }).catch(() => {});
   };
-  discoverResources(cfg, sysPrincipal, { forceRefresh: true }).catch(() => {});
-  listPoolAccounts(cfg, sysPrincipal, { forceRefresh: true }).catch(() => {});
+  runWarm();
+  if (!keepWarmTimer) {
+    keepWarmTimer = setInterval(runWarm, 90_000);
+    keepWarmTimer.unref();
+  }
 }
 
 export function createComputeServer({
@@ -628,7 +685,7 @@ export function createComputeServer({
 
       if (req.method === "GET" && pathname === "/v1/resources") {
         const result = await dispatchAction(stateDir, "compute_resources", { refresh }, principal);
-        sendJson(res, 200, result, startedAt);
+        sendJson(res, 200, result, startedAt, req);
         return;
       }
 
@@ -641,7 +698,7 @@ export function createComputeServer({
 
       if (req.method === "GET" && pathname === "/v1/compute") {
         const result = await dispatchAction(stateDir, "compute_list", {}, principal);
-        sendJson(res, 200, result);
+        sendJson(res, 200, result, startedAt, req);
         return;
       }
 
@@ -740,7 +797,7 @@ export function createComputeServer({
 
       if (req.method === "GET" && pathname === "/v1/accounts") {
         const result = await dispatchAction(stateDir, "compute_accounts_list", { refresh }, principal);
-        sendJson(res, 200, result, startedAt);
+        sendJson(res, 200, result, startedAt, req);
         return;
       }
 

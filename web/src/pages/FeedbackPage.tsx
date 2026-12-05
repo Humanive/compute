@@ -48,10 +48,14 @@ function catPillClass(cat: string): string {
 export function FeedbackPage({
   api,
   isAdmin,
+  cache,
+  setCache,
   toast,
 }: {
   api: ApiClient;
   isAdmin: boolean;
+  cache: { items: FeedbackItem[]; repo: string } | null;
+  setCache: (v: { items: FeedbackItem[]; repo: string }) => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
   const [category, setCategory] = useState<Category>("bug");
@@ -63,17 +67,16 @@ export function FeedbackPage({
   const [submitting, setSubmitting] = useState(false);
   const [lastCreated, setLastCreated] = useState<{ issue_number?: number; issue_url?: string; images_uploaded?: number } | null>(null);
 
-  const [items, setItems] = useState<FeedbackItem[]>([]);
-  const [repo, setRepo] = useState("Humanive/compute");
-  const [loadingList, setLoadingList] = useState(true);
+  const items = cache?.items || [];
+  const repo = cache?.repo || "Humanive/compute";
+  const [loadingList, setLoadingList] = useState(!cache);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   async function loadHistory() {
-    setLoadingList(true);
+    if (!cache) setLoadingList(true);
     try {
       const r = await api.call<{ items?: FeedbackItem[]; repo?: string }>("GET", "/v1/feedback");
-      setItems(r.items || []);
-      if (r.repo) setRepo(r.repo);
+      setCache({ items: r.items || [], repo: r.repo || "Humanive/compute" });
     } catch {
       // keep existing
     } finally {
@@ -82,7 +85,7 @@ export function FeedbackPage({
   }
 
   useEffect(() => {
-    void loadHistory();
+    if (!cache) void loadHistory();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [api]);
 
