@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { authenticateBearer, createKey, isProviderAllowed, listKeys, revokeKey } from "../src/auth.js";
 import {
   colabTokenPath,
@@ -778,5 +779,34 @@ process.exit(1);
     assert.match(String(failedSync.error), /HTTP 503/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("FeedbackPage keeps UI copy concise without verbose implementation hints", () => {
+  const feedbackPagePath = fileURLToPath(new URL("../../web/src/pages/FeedbackPage.tsx", import.meta.url));
+  const source = fs.readFileSync(feedbackPagePath, "utf8");
+
+  // Verbose / internal implementation explanations removed
+  for (const noisy of [
+    "自动标签",
+    "服务端自动脱敏凭据",
+    "feedback-assets",
+    "提交后将自动创建",
+    "提交到 GitHub Issue",
+  ]) {
+    assert.equal(source.includes(noisy), false, `expected FeedbackPage not to contain verbose hint: ${noisy}`);
+  }
+
+  // Concise labels and core UX affordances preserved
+  for (const expected of [
+    "提交反馈",
+    "标题",
+    "描述",
+    "日志 / 上下文",
+    "点击上传、拖拽或粘贴截图",
+    "onPaste={handlePaste}",
+    'aria-label="反馈类型"',
+  ]) {
+    assert.equal(source.includes(expected), true, `expected FeedbackPage to preserve UX element: ${expected}`);
   }
 });

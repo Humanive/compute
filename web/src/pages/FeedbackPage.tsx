@@ -7,8 +7,10 @@ const CATEGORIES: Array<{ id: Category; label: string }> = [
   { id: "bug", label: "Bug" },
   { id: "gap", label: "体验缺口" },
   { id: "feature", label: "新需求" },
-  { id: "feedback", label: "其他反馈" },
+  { id: "feedback", label: "其他" },
 ];
+
+const CATEGORY_LABELS: Record<string, string> = Object.fromEntries(CATEGORIES.map((c) => [c.id, c.label]));
 
 const MAX_IMAGES = 5;
 const MAX_BYTES = 5 * 1024 * 1024;
@@ -191,27 +193,21 @@ export function FeedbackPage({
       <div className="block">
         <header>
           <h3>提交反馈</h3>
-          <div className="tag-row">
-            <span className="hint">自动标签：</span>
-            <span className="pill p-ok">compute_feedback</span>
-            <span className={`pill ${catPillClass(category)}`}>{category}</span>
+          <div className="seg" role="group" aria-label="反馈类型">
+            {CATEGORIES.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                aria-pressed={category === c.id}
+                onClick={() => setCategory(c.id)}
+              >
+                {c.label}
+              </button>
+            ))}
           </div>
         </header>
         <div className="body">
           <form className="form" onSubmit={(e) => void handleSubmit(e)}>
-            <div className="seg" role="group" aria-label="反馈类型">
-              {CATEGORIES.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  aria-pressed={category === c.id}
-                  onClick={() => setCategory(c.id)}
-                >
-                  {c.label}
-                </button>
-              ))}
-            </div>
-
             <label className="f">
               标题
               <input
@@ -219,34 +215,34 @@ export function FeedbackPage({
                 required
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="例如：Colab 申请 A100 时希望看到当前正在重试的账号"
+                placeholder="简述问题或建议"
               />
             </label>
 
             <label className="f">
-              详细描述 / 复现步骤
+              描述
               <textarea
                 className="in"
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
-                placeholder="描述遇到的问题、期望行为或复现步骤（支持直接 Cmd+V / Ctrl+V 粘贴截图）"
+                placeholder="问题详情或复现步骤"
               />
             </label>
 
             <label className="f">
-              补充上下文 / 报错日志（可选，服务端自动脱敏凭据）
+              日志 / 上下文
               <textarea
                 className="in mono"
                 style={{ minHeight: 72 }}
                 value={context}
                 onChange={(e) => setContext(e.target.value)}
-                placeholder="可粘贴命令输出或 op_id"
+                placeholder="可选，粘贴命令输出或 op_id"
               />
             </label>
 
-            <div className="f" style={{ display: "grid", gap: 6 }}>
-              <span style={{ fontSize: 13, fontWeight: 550, color: "var(--ink-3)" }}>
-                截图附件（最多 {MAX_IMAGES} 张，单张 ≤ 5 MB，自动上传至私有仓库 feedback-assets 分支）
+            <div className="f-group">
+              <span className="f-label">
+                截图{images.length > 0 ? ` (${images.length}/${MAX_IMAGES})` : ""}
               </span>
               <input
                 ref={fileInputRef}
@@ -261,7 +257,15 @@ export function FeedbackPage({
               />
               <div
                 className={`dropzone${dragOver ? " over" : ""}`}
+                role="button"
+                tabIndex={0}
                 onClick={() => fileInputRef.current?.click()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
                 onDragOver={(e) => {
                   e.preventDefault();
                   setDragOver(true);
@@ -273,7 +277,7 @@ export function FeedbackPage({
                   if (e.dataTransfer.files) void addFiles(e.dataTransfer.files);
                 }}
               >
-                点击选择图片、拖拽到此处，或直接按 <code>Cmd+V</code> / <code>Ctrl+V</code> 粘贴截图
+                点击上传、拖拽或粘贴截图
               </div>
               {images.length > 0 && (
                 <div className="thumbs">
@@ -300,13 +304,13 @@ export function FeedbackPage({
             {lastCreated && (
               <div className="ok-box">
                 <span>
-                  已提交反馈
-                  {lastCreated.images_uploaded ? `（已上传 ${lastCreated.images_uploaded} 张截图）` : ""}
-                  {lastCreated.issue_number ? ` · GitHub Issue #${lastCreated.issue_number}` : ""}
+                  已提交
+                  {lastCreated.issue_number ? ` #${lastCreated.issue_number}` : ""}
+                  {lastCreated.images_uploaded ? ` · ${lastCreated.images_uploaded} 张截图` : ""}
                 </span>
                 {lastCreated.issue_url && (
                   <a href={lastCreated.issue_url} target="_blank" rel="noopener noreferrer">
-                    打开 Issue ↗
+                    查看 Issue ↗
                   </a>
                 )}
               </div>
@@ -315,9 +319,8 @@ export function FeedbackPage({
             <div className="actrow">
               <button className="btn" type="submit" disabled={submitting}>
                 {submitting && <span className="spin" />}
-                提交到 GitHub Issue
+                提交反馈
               </button>
-              <span className="hint">提交后将自动创建带 compute_feedback 标签的 GitHub Issue</span>
             </div>
           </form>
         </div>
@@ -335,7 +338,7 @@ export function FeedbackPage({
             <span className="spin" />
           </div>
         ) : items.length === 0 ? (
-          <div className="empty">还没有提交过反馈</div>
+          <div className="empty">暂无反馈</div>
         ) : (
           <div className="tbl-wrap">
             <table>
@@ -353,7 +356,9 @@ export function FeedbackPage({
                 {items.map((it, idx) => (
                   <tr key={`${it.timestamp}-${idx}`}>
                     <td>
-                      <span className={`pill ${catPillClass(it.category)}`}>{it.category}</span>
+                      <span className={`pill ${catPillClass(it.category)}`}>
+                        {CATEGORY_LABELS[it.category] || it.category}
+                      </span>
                     </td>
                     <td className="nm">{it.title}</td>
                     {isAdmin && <td className="dim">{it.reporter}</td>}
