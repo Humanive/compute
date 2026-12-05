@@ -456,6 +456,13 @@ export interface ReleaseInput {
   target?: string;
 }
 
+export interface UploadInput {
+  provider?: string;
+  target?: string;
+  remote_dir?: string;
+  archive_base64?: string;
+}
+
 export interface ActionResponse {
   ok?: boolean;
   status?: number | string;

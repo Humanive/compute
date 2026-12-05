@@ -3,6 +3,7 @@
 // - Local server & key admin: `compute serve`, `compute key create|list|revoke`
 // - Remote daily client: `compute providers`, `compute resources`, `compute match`, `compute request`, `compute exec`, ...
 
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -24,6 +25,7 @@ Daily Compute:
   compute request <card> [-s name] [--provider colab] [--probe] [--sync|--async]
   compute request --gpu <model> [--vram-gb N] [--count N] [--mode interactive|batch|any] [--dry-run] [--include-partial]
   compute exec <provider> <command...> [-t target] [--card t4x2] [--async] [--wait] [--timeout N]
+  compute upload <provider> <local_path> [remote_dir] [-t target]
   compute ps | list
   compute status <op_id | provider target>
   compute logs <job_id> [--tail N]
@@ -226,6 +228,19 @@ async function apiRequest<T = ActionResponse>(
     ...(bodyStr !== null ? { "Content-Type": "application/json", "Content-Length": String(Buffer.byteLength(bodyStr)) } : {}),
   };
 
+  const isReadOnly = method.toUpperCase() === "GET";
+  const primaryTimeoutMs = isReadOnly ? (fallbackUrl ? 15_000 : 60_000) : 180_000;
+  const isSafeConnectError = (err: unknown): boolean => {
+    const code = err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code || "") : "";
+    const msg = err instanceof Error ? err.message : String(err);
+    // Never retry POST/DELETE after request was sent and merely timed out waiting for execution!
+    if (!isReadOnly && /timed out/i.test(msg)) return false;
+    return (
+      isReadOnly ||
+      ["ECONNREFUSED", "ENOTFOUND", "EHOSTUNREACH", "ENETUNREACH", "ECONNRESET", "EPIPE"].includes(code)
+    );
+  };
+
   let res: { status: number; text: string };
   try {
     res = await sendHttpRequest(
@@ -234,18 +249,18 @@ async function apiRequest<T = ActionResponse>(
       headers,
       bodyStr,
       caFile,
-      fallbackUrl ? 15_000 : 120_000
+      primaryTimeoutMs
     );
     // Fallback on gateway/upstream unavailability (502/503/504) if fallback_url is configured
     if (fallbackUrl && fallbackUrl !== primaryUrl && (res.status === 502 || res.status === 503 || res.status === 504)) {
       console.error(`[compute] primary returned HTTP ${res.status}, falling back to ${fallbackUrl}`);
-      res = await sendHttpRequest(`${fallbackUrl}${route}`, method, headers, bodyStr, "");
+      res = await sendHttpRequest(`${fallbackUrl}${route}`, method, headers, bodyStr, "", primaryTimeoutMs);
     }
   } catch (err) {
-    if (fallbackUrl && fallbackUrl !== primaryUrl) {
+    if (fallbackUrl && fallbackUrl !== primaryUrl && isSafeConnectError(err)) {
       const msg = err instanceof Error ? err.message : String(err);
       console.error(`[compute] primary unreachable (${msg}), falling back to ${fallbackUrl}`);
-      res = await sendHttpRequest(`${fallbackUrl}${route}`, method, headers, bodyStr, "");
+      res = await sendHttpRequest(`${fallbackUrl}${route}`, method, headers, bodyStr, "", primaryTimeoutMs);
     } else {
       throw err;
     }
@@ -683,6 +698,47 @@ async function main(): Promise<void> {
       if (flags.wait) body.wait = true;
       if (strFlag(flags, "timeout")) body.timeout_sec = Number(strFlag(flags, "timeout"));
       out = await req("POST", "/v1/exec", body);
+      break;
+    }
+    case "upload": {
+      const [provider, localPath, remoteDir] = pos;
+      if (!provider || !localPath) {
+        throw new Error("Usage: compute upload <provider> <local_path> [remote_dir] [-t target]");
+      }
+      const absLocal = path.resolve(expandHome(localPath));
+      if (!fs.existsSync(absLocal)) throw new Error(`Local path not found: ${absLocal}`);
+      const parent = path.dirname(absLocal);
+      const base = path.basename(absLocal);
+      const tarBuf = execFileSync(
+        "tar",
+        [
+          "--exclude=.git",
+          "--exclude=node_modules",
+          "--exclude=__pycache__",
+          "--exclude=.venv",
+          "--exclude=dist",
+          "-czf",
+          "-",
+          "-C",
+          parent,
+          base,
+        ],
+        {
+          maxBuffer: 30 * 1024 * 1024,
+          env: { ...process.env, COPYFILE_DISABLE: "1" },
+        }
+      );
+      if (tarBuf.length > 25 * 1024 * 1024) {
+        throw new Error(`Compressed upload is ${(tarBuf.length / (1024 * 1024)).toFixed(1)} MB (limit: 25 MB)`);
+      }
+      const targetFlag = strFlag(flags, "t") || strFlag(flags, "target");
+      const body: Record<string, unknown> = {
+        provider,
+        archive_base64: tarBuf.toString("base64"),
+        ...(targetFlag ? { target: targetFlag } : {}),
+        ...(remoteDir ? { remote_dir: remoteDir } : {}),
+      };
+      out = await req("POST", "/v1/upload", body);
       break;
     }
     case "status": {

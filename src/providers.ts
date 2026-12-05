@@ -24,6 +24,7 @@ import {
   colabPs,
   colabStatus,
   colabStop,
+  colabUploadArchive,
   completeColabOAuth,
   importColabAccount,
   startColabOAuth,
@@ -64,6 +65,7 @@ import type {
   ResolvedSshTarget,
   SshHostConfig,
   StatusInput,
+  UploadInput,
 } from "./types.js";
 
 const execFileAsync = promisify(execFile);
@@ -1083,4 +1085,113 @@ export async function releaseCompute(
     return { ...r };
   }
   return { ok: false, status: 400, error: `Provider '${provider}' does not require manual release` };
+}
+
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+function extractArchiveViaPipe(
+  cmd: string,
+  args: string[],
+  archiveBuf: Buffer,
+  timeoutMs = 90_000
+): Promise<CmdResult> {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { env: baseEnv(), stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const finish = (r: CmdResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish({ ok: false, code: 124, stdout: redactSecrets(stdout.trim()), stderr: "Upload timed out" });
+    }, timeoutMs);
+    child.stdout.on("data", (d: Buffer) => { stdout += d.toString("utf8"); });
+    child.stderr.on("data", (d: Buffer) => { stderr += d.toString("utf8"); });
+    child.on("error", (err) => finish({ ok: false, code: 1, stdout: "", stderr: redactSecrets(err.message) }));
+    child.on("close", (code) =>
+      finish({
+        ok: code === 0,
+        code: typeof code === "number" ? code : 1,
+        stdout: redactSecrets(stdout.trim()),
+        stderr: redactSecrets(stderr.trim()),
+      })
+    );
+    child.stdin.on("error", () => {});
+    child.stdin.end(archiveBuf);
+  });
+}
+
+export async function uploadCompute(
+  cfg: ComputeConfig,
+  { provider, target, remote_dir, archive_base64 }: UploadInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (!provider || !archive_base64) {
+    return { ok: false, status: 400, error: "provider and archive_base64 are required" };
+  }
+  const archiveBuf = Buffer.from(archive_base64, "base64");
+  if (archiveBuf.length === 0) {
+    return { ok: false, status: 400, error: "Empty archive payload" };
+  }
+  if (archiveBuf.length > MAX_UPLOAD_BYTES) {
+    return {
+      ok: false,
+      status: 413,
+      error: `Upload archive exceeds ${Math.round(MAX_UPLOAD_BYTES / (1024 * 1024))} MB limit`,
+    };
+  }
+  if (remote_dir && /[\r\n\0]/.test(remote_dir)) {
+    return { ok: false, status: 400, error: "Invalid remote_dir" };
+  }
+
+  if (provider.startsWith("ssh:") || provider === "ssh") {
+    const id = provider.startsWith("ssh:") ? provider.slice(4) : target;
+    const match = cfg.ssh_hosts.find((h) => h.id === id);
+    if (!match) return { ok: false, status: 404, error: `SSH host '${id ?? ""}' is not in authorized ssh_hosts` };
+    const resolved = resolveSshTarget(match, principal);
+    if (!resolved.ok) return resolved;
+
+    const destDir = remote_dir
+      ? resolved.workdir && !remote_dir.startsWith("/")
+        ? path.posix.join(resolved.workdir, remote_dir)
+        : remote_dir
+      : resolved.workdir || "$HOME/compute-uploads";
+    const destExpr = destDir.startsWith("$HOME") ? `"${destDir}"` : shellQuote(destDir);
+    const extractCmd = `mkdir -p ${destExpr} && tar -xzf - -C ${destExpr}`;
+
+    const r = isLocalHost(resolved.host)
+      ? await extractArchiveViaPipe("sh", ["-c", extractCmd], archiveBuf)
+      : await extractArchiveViaPipe(
+          "ssh",
+          ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", resolved.host, extractCmd],
+          archiveBuf
+        );
+    if (!r.ok) return { ok: false, status: 400, error: r.stderr || r.stdout || "SSH upload failed" };
+    return {
+      ok: true,
+      provider: `ssh:${id}`,
+      isolation: resolved.isolation,
+      remote_dir: destDir,
+      bytes: archiveBuf.length,
+    };
+  }
+
+  if (provider === "colab") {
+    if (!isProviderAllowed(principal, "colab")) {
+      return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'colab'.` };
+    }
+    if (!target) return { ok: false, status: 400, error: "target (Colab session name) is required" };
+    const own = checkOwnership(cfg.state_dir, `colab:${target}`, principal);
+    if (!own.allowed) return { ok: false, status: own.status, error: own.error };
+    return await colabUploadArchive(cfg.state_dir, target, archiveBuf, remote_dir || "/content", {
+      colabBin: cfg.colab_bin,
+    });
+  }
+
+  return { ok: false, status: 400, error: `Upload currently supports 'ssh:<id>' and 'colab' (got '${provider}')` };
 }

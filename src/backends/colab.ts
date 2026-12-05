@@ -748,6 +748,47 @@ export async function colabStop(
   return await execColab(findColabBin(colabBin), ["stop", "-s", session], env, 30_000);
 }
 
+export async function colabUploadArchive(
+  stateDir: string,
+  session: string,
+  archiveBuf: Buffer,
+  remoteDir: string,
+  { colabBin = "" } = {}
+): Promise<ActionResponse> {
+  const acct = findSessionAccount(stateDir, session);
+  if (!acct) {
+    return { ok: false, status: 404, error: `Colab session '${session}' not found in any account` };
+  }
+  const bin = findColabBin(colabBin);
+  const env = buildColabEnv(stateDir, acct);
+  const tmpArchive = path.join(os.tmpdir(), `compute-up-${crypto.randomBytes(6).toString("hex")}.tar.gz`);
+  const remoteTmp = `/tmp/_compute_up_${crypto.randomBytes(4).toString("hex")}.tar.gz`;
+  const destDir = remoteDir || "/content";
+
+  fs.writeFileSync(tmpArchive, archiveBuf, { mode: 0o600 });
+  try {
+    const up = await execColab(bin, ["upload", "-s", session, tmpArchive, remoteTmp], env, 120_000);
+    if (!up.ok) {
+      return { ok: false, status: 400, error: up.stderr || up.stdout || "colab upload failed" };
+    }
+    const extractCmd = `mkdir -p ${shellQuote(destDir)} && tar -xzf ${shellQuote(remoteTmp)} -C ${shellQuote(destDir)} && rm -f ${shellQuote(remoteTmp)} && ls -la ${shellQuote(destDir)} | head -n 20`;
+    const ex = await colabExec(stateDir, session, extractCmd, { colabBin, timeoutMs: 60_000 });
+    if (!ex.ok) {
+      return { ok: false, status: 400, error: ex.stderr || ex.stdout || "Failed to extract uploaded archive on Colab" };
+    }
+    return {
+      ok: true,
+      provider: "colab",
+      session,
+      remote_dir: destDir,
+      bytes: archiveBuf.length,
+      listing: ex.stdout,
+    };
+  } finally {
+    try { fs.unlinkSync(tmpArchive); } catch {}
+  }
+}
+
 // --- Relay Sync & Adopt + Hardware Verification ---
 
 function shellQuote(s: string): string {

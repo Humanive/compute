@@ -23,6 +23,7 @@ import {
   removeSshProvider,
   resolveSshTarget,
   startColabLogin,
+  uploadCompute,
 } from "../src/providers.js";
 import { COLAB_CATALOG, KAGGLE_CATALOG, matchResources, parseSshProbeOutput } from "../src/resources.js";
 import { createComputeServer } from "../src/server.js";
@@ -423,6 +424,37 @@ test("native Colab PKCE complete persists token.json (0600) and card/accel parse
       skipStatusCheck: true,
     });
     assert.equal(replay.ok, false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("uploadCompute enforces SSH single-owner and Colab ownership isolation", async () => {
+  const dir = mkTmpDir();
+  try {
+    const owner: Principal = { key_id: "k1", user: "owner", role: "admin", allowed_providers: ["*"] };
+    const bob: Principal = { key_id: "k2", user: "bob", role: "user", allowed_providers: ["*"] };
+    const cfg = loadComputeConfig(dir);
+    addSshProvider(cfg, { id: "localbox", host: "localhost", owner: "owner" }, owner);
+    const updatedCfg = loadComputeConfig(dir);
+    recordOwnership(dir, "colab:s1", "owner", { provider: "colab" });
+
+    const dummyArchive = Buffer.from("not-a-real-tar").toString("base64");
+    const bobSsh = await uploadCompute(
+      updatedCfg,
+      { provider: "ssh:localbox", archive_base64: dummyArchive },
+      bob
+    );
+    assert.equal(bobSsh.ok, false);
+    assert.equal(bobSsh.status, 403);
+
+    const bobColab = await uploadCompute(
+      updatedCfg,
+      { provider: "colab", target: "s1", archive_base64: dummyArchive },
+      bob
+    );
+    assert.equal(bobColab.ok, false);
+    assert.equal(bobColab.status, 403);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

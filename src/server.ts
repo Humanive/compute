@@ -23,6 +23,7 @@ import {
   releaseCompute,
   removeSshProvider,
   startColabLogin,
+  uploadCompute,
 } from "./providers.js";
 import { discoverResources, matchResources } from "./resources.js";
 import type {
@@ -44,9 +45,11 @@ import type {
   ReleaseInput,
   RemoveSshProviderInput,
   StatusInput,
+  UploadInput,
 } from "./types.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 40 * 1024 * 1024;
 
 export const MCP_TOOLS: readonly McpToolDefinition[] = [
   {
@@ -303,6 +306,8 @@ async function dispatchAction(
       return await pullComputeOutput(cfg, { provider: "kaggle", ...(args as PullInput) }, principal);
     case "compute_release":
       return await releaseCompute(cfg, { provider: "colab", ...(args as ReleaseInput) }, principal);
+    case "compute_upload":
+      return await uploadCompute(cfg, args as UploadInput, principal);
     case "compute_provider_add":
       return addSshProvider(cfg, args as unknown as AddSshProviderInput, principal);
     case "compute_provider_remove":
@@ -334,13 +339,16 @@ function httpError(message: string, status: number): HttpError {
   return err;
 }
 
-function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+function readJsonBody(
+  req: http.IncomingMessage,
+  maxBytes = MAX_BODY_BYTES
+): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const chunks: Buffer[] = [];
     req.on("data", (chunk: Buffer) => {
       size += chunk.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > maxBytes) {
         reject(httpError("Request body too large", 413));
         req.destroy();
         return;
@@ -576,7 +584,14 @@ export function createComputeServer({
       if (req.method === "POST" && pathname === "/v1/release") {
         const body = await readJsonBody(req);
         const result = await dispatchAction(stateDir, "compute_release", body, principal);
-        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/upload") {
+        const body = await readJsonBody(req, MAX_UPLOAD_BODY_BYTES);
+        const result = await dispatchAction(stateDir, "compute_upload", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
         return;
       }
 
