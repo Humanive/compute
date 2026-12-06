@@ -93,6 +93,47 @@ export function listKeys(stateDir: string): PublicKeyRecord[] {
   return loadKeys(stateDir).map(({ token_sha256: _hash, ...pub }) => pub);
 }
 
+export function updateKey(
+  stateDir: string,
+  keyId: string,
+  patch: { role?: "admin" | "user"; allowed_providers?: string[]; label?: string }
+): { ok: true; key: PublicKeyRecord } | { ok: false; status: number; error: string } {
+  const keys = loadKeys(stateDir);
+  const idx = keys.findIndex((k) => k.id === keyId);
+  if (idx < 0) return { ok: false, status: 404, error: `Key '${keyId}' not found` };
+  const target = { ...keys[idx] };
+  if (patch.role !== undefined) {
+    if (patch.role !== "admin" && patch.role !== "user") {
+      return { ok: false, status: 400, error: "Invalid role (must be 'admin' or 'user')" };
+    }
+    if (target.role === "admin" && patch.role === "user") {
+      const adminCount = keys.filter((k) => k.role === "admin").length;
+      if (adminCount <= 1) {
+        return { ok: false, status: 400, error: "Cannot demote the last admin key" };
+      }
+    }
+    target.role = patch.role;
+  }
+  if (patch.allowed_providers !== undefined) {
+    const providers = Array.isArray(patch.allowed_providers)
+      ? patch.allowed_providers.map((s) => String(s).trim()).filter(Boolean)
+      : [];
+    if (providers.length === 0) {
+      return { ok: false, status: 400, error: "allowed_providers cannot be empty" };
+    }
+    target.allowed_providers = providers;
+  }
+  if (patch.label !== undefined) {
+    const lbl = String(patch.label).trim();
+    if (lbl) target.label = lbl;
+    else delete target.label;
+  }
+  keys[idx] = target;
+  saveKeys(stateDir, keys);
+  const { token_sha256: _hash, ...pub } = target;
+  return { ok: true, key: pub };
+}
+
 export function revokeKey(stateDir: string, keyId: string): RevokeKeyResult {
   const keys = loadKeys(stateDir);
   const next = keys.filter((k) => k.id !== keyId);

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { KeysPanel } from "../components/KeysPanel";
 import type { ApiClient, ColabAccount, HostItem, KaggleAccount, Principal, ResourcesResponse } from "../types";
 
 const G: Record<string, string> = { ssh: "g-live", colab: "g-ondemand", kaggle: "g-batch" };
@@ -132,10 +133,12 @@ export function ManagePage({
             检查状态
           </button>
           <button className="btn sm" type="button" onClick={() => setShowAdd(true)}>
-            添加
+            添加资源
           </button>
         </div>
       </div>
+
+      {isAdmin && <KeysPanel api={api} me={me} toast={toast} />}
 
       <div className="block">
         {loading ? (

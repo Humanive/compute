@@ -2548,3 +2548,81 @@ process.exit(1);
     fs.rmSync(clientOut, { recursive: true, force: true });
   }
 });
+
+test("admin /v1/keys CRUD enforces admin role, prevents self-lockout, and returns one-time token unredacted", async () => {
+  const dir = mkTmpDir();
+  const server = createComputeServer({ stateDir: dir });
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const adminKey = createKey(dir, { user: "owner", role: "admin", allowed_providers: ["*"] });
+    const memberKey = createKey(dir, { user: "alice", role: "user", allowed_providers: ["*"] });
+
+    // Member gets 403 on list & create
+    const mList = await fetch(`${baseUrl}/v1/keys`, {
+      headers: { Authorization: `Bearer ${memberKey.token}` },
+    });
+    assert.equal(mList.status, 403);
+
+    const mCreate = await fetch(`${baseUrl}/v1/keys`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${memberKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ user: "bob", role: "user" }),
+    });
+    assert.equal(mCreate.status, 403);
+
+    // Admin creates a new key and receives the unredacted cgw_ token once
+    const createdRes = await fetch(`${baseUrl}/v1/keys`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ user: "bob", role: "user", allowed_providers: ["colab", "kaggle"] }),
+    });
+    assert.equal(createdRes.status, 200);
+    const createdDoc = (await createdRes.json()) as { ok: boolean; key: { id: string; user: string; token: string } };
+    assert.equal(createdDoc.ok, true);
+    assert.match(createdDoc.key.token, /^cgw_[a-f0-9]{48}$/);
+
+    // New key works immediately for /v1/me
+    const meRes = await fetch(`${baseUrl}/v1/me`, {
+      headers: { Authorization: `Bearer ${createdDoc.key.token}` },
+    });
+    assert.equal(meRes.status, 200);
+
+    // Admin cannot self-revoke or demote the last admin
+    const selfRevoke = await fetch(`${baseUrl}/v1/keys/${adminKey.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${adminKey.token}` },
+    });
+    assert.equal(selfRevoke.status, 400);
+
+    const demoteLast = await fetch(`${baseUrl}/v1/keys/${adminKey.id}`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ role: "user" }),
+    });
+    assert.equal(demoteLast.status, 400);
+
+    // Admin promotes bob to admin, then revokes bob
+    const promote = await fetch(`${baseUrl}/v1/keys/${createdDoc.key.id}`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ role: "admin" }),
+    });
+    assert.equal(promote.status, 200);
+
+    const revoke = await fetch(`${baseUrl}/v1/keys/${createdDoc.key.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${adminKey.token}` },
+    });
+    assert.equal(revoke.status, 200);
+
+    const afterRevoke = await fetch(`${baseUrl}/v1/me`, {
+      headers: { Authorization: `Bearer ${createdDoc.key.token}` },
+    });
+    assert.equal(afterRevoke.status, 401);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
