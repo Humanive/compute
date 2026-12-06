@@ -477,6 +477,87 @@ export interface AcquireInput {
   include_partially_occupied?: boolean;
 }
 
+export interface KaggleBundleFile {
+  path: string;
+  content?: string;
+  content_base64?: string;
+}
+
+export interface KaggleSubmitInput {
+  command?: string;
+  script_file?: string;
+  script_content?: string;
+  script_base64?: string;
+  args?: string[];
+  files?: KaggleBundleFile[];
+  archive_base64?: string;
+  card?: string;
+  name?: string;
+  account?: string;
+  kernel_type?: "script" | "notebook";
+  language?: "python" | "r";
+  dataset_sources?: string[];
+  competition_sources?: string[];
+  kernel_sources?: string[];
+  model_sources?: string[];
+  enable_internet?: boolean;
+  timeout_sec?: number;
+}
+
+export interface KaggleDatasetSummary {
+  ref: string;
+  title: string;
+  size?: string;
+  size_bytes?: number | null;
+  last_updated?: string;
+  download_count?: number | null;
+  vote_count?: number | null;
+  usability_rating?: number | null;
+  [key: string]: unknown;
+}
+
+export interface KaggleDatasetFile {
+  name: string;
+  size?: string;
+  size_bytes?: number | null;
+  creation_date?: string;
+  [key: string]: unknown;
+}
+
+export interface KaggleDatasetSearchInput {
+  search?: string;
+  user?: string;
+  mine?: boolean;
+  sort_by?: string;
+  file_type?: string;
+  license?: string;
+  tags?: string | string[];
+  min_size?: number;
+  max_size?: number;
+  page?: number;
+  page_size?: number;
+  page_token?: string;
+  account?: string;
+}
+
+export interface KaggleDatasetFilesInput {
+  dataset?: string;
+  page_size?: number;
+  page_token?: string;
+  account?: string;
+}
+
+export interface KaggleDatasetDownloadInput {
+  dataset?: string;
+  file?: string;
+  unzip?: boolean;
+  force?: boolean;
+  read_file?: string;
+  async_mode?: boolean;
+  account?: string;
+  timeout_sec?: number;
+}
+
 export interface ExecInput {
   provider?: string;
   target?: string;
@@ -485,6 +566,21 @@ export interface ExecInput {
   wait?: boolean;
   async_mode?: boolean;
   timeout_sec?: number;
+  // Optional Kaggle script/file submission fields
+  script_file?: string;
+  script_content?: string;
+  script_base64?: string;
+  args?: string[];
+  files?: KaggleBundleFile[];
+  archive_base64?: string;
+  account?: string;
+  kernel_type?: "script" | "notebook";
+  language?: "python" | "r";
+  dataset_sources?: string[];
+  competition_sources?: string[];
+  kernel_sources?: string[];
+  model_sources?: string[];
+  enable_internet?: boolean;
 }
 
 export interface StatusInput {
@@ -505,6 +601,8 @@ export interface PullInput {
   provider?: string;
   target?: string;
   file?: string | null;
+  remote_path?: string;
+  include_archive?: boolean;
 }
 
 export interface ReleaseInput {
@@ -539,13 +637,19 @@ export interface ActionResponse {
   [key: string]: unknown;
 }
 
+export interface McpToolProperty {
+  type: string;
+  description: string;
+  items?: Record<string, unknown>;
+}
+
 export interface McpToolDefinition {
   name: string;
   description: string;
   inputSchema: {
     type: "object";
     required?: string[];
-    properties: Record<string, { type: string; description: string }>;
+    properties: Record<string, McpToolProperty>;
     additionalProperties: false;
   };
 }

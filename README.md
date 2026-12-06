@@ -86,20 +86,29 @@ compute match --vram-gb 20 --mode interactive
 compute match --gpu T4 --count 2 --mode batch
 compute request --gpu 3090 --vram-gb 20 --dry-run
 
-# SSH execution (sync or async with live log streaming)
+# SSH execution (sync or async with live log streaming) & file transfer
 compute exec ssh:gpu-box "nvidia-smi --query-gpu=name --format=csv,noheader"
 compute exec ssh:gpu-box "python train.py" --async --follow
 compute logs <op_id> --follow
+compute upload ssh:gpu-box ./src /tmp/work
+compute pull ssh:gpu-box /tmp/work/results ./results   # alias: `compute download`
 
 # Colab interactive session lifecycle (including polite --watch for scarce GPUs)
 compute request T4 -s work1
 compute request A100 --watch --interval 60 --max-wait 1800 --follow
 compute cancel <op_id>
 compute exec colab "nvidia-smi" -t work1
+compute upload colab ./src /content/work -t work1
+compute pull colab /content/work/metrics.json ./metrics.json -t work1
 compute release work1
 
-# Kaggle batch job lifecycle
+# Kaggle batch job lifecycle (commands, scripts/notebooks/files, and datasets)
 compute exec kaggle "nvidia-smi > /kaggle/working/gpu.txt" --card t4x2
+compute kaggle submit ./train.py --file ./utils.py --dataset owner/dataset --card t4x2
+compute kaggle submit ./notebook.ipynb --card tpuv5e8
+compute kaggle datasets search "mnist" --sort-by votes --page-size 10
+compute kaggle datasets files owner/dataset
+compute kaggle datasets download owner/dataset --unzip --out ./data
 compute status kaggle <job_id>
 compute logs <job_id>
 compute pull <job_id> --file gpu.txt

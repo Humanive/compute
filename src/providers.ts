@@ -22,6 +22,7 @@ import {
   colabExec,
   colabGrab,
   colabPs,
+  colabPullArchive,
   colabStatus,
   colabStop,
   colabUploadArchive,
@@ -33,13 +34,18 @@ import {
 import {
   checkKaggleAccountHealth,
   importKaggleAccount,
+  kaggleDatasetDownload,
+  kaggleDatasetFiles,
+  kaggleDatasetsSearch,
   kaggleDoctor,
   kaggleLogs,
   kagglePs,
   kagglePull,
   kaggleStatus,
   kaggleSubmit,
+  normalizeSafeRelativePath,
   saveKaggleCredentials,
+  validateKaggleDatasetRef,
 } from "./backends/kaggle.js";
 import type {
   AccountImportInput,
@@ -55,7 +61,11 @@ import type {
   ColabLoginStartInput,
   ComputeConfig,
   ExecInput,
+  KaggleDatasetDownloadInput,
+  KaggleDatasetFilesInput,
+  KaggleDatasetSearchInput,
   KaggleLoginInput,
+  KaggleSubmitInput,
   LogsInput,
   OwnershipCheckResult,
   OwnershipRecord,
@@ -347,6 +357,12 @@ export function resolveSshTarget(entry: SshHostConfig, principal: Principal): Re
 
 function shellQuote(s: string): string {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
+}
+
+function shellPathExpr(p: string): string {
+  if (p === "~") return '"$HOME"';
+  if (p.startsWith("~/")) return `"$HOME/"${shellQuote(p.slice(2))}`;
+  return shellQuote(p);
 }
 
 function wrapWithWorkdir(command: string, workdir: string | null): string {
@@ -1468,12 +1484,305 @@ export async function acquireCompute(
   return { ok: false, status: 400, error: `Unsupported provider '${provider}'` };
 }
 
-export async function execCompute(
+function sanitizeKaggleResponse(res: ActionResponse): ActionResponse {
+  return {
+    ...res,
+    ...(typeof res.output === "string" ? { output: redactSecrets(res.output) } : {}),
+    ...(typeof res.error === "string" ? { error: redactSecrets(res.error) } : {}),
+  };
+}
+
+export async function submitKaggleCompute(
   cfg: ComputeConfig,
-  { provider, target, command, card = "t4x2", async_mode = false, timeout_sec = 120 }: ExecInput,
+  input: KaggleSubmitInput,
   principal: Principal
 ): Promise<ActionResponse> {
-  if (!provider || !command) {
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use 'kaggle'.`,
+    };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  const res = sanitizeKaggleResponse(
+    await kaggleSubmit(cfg.state_dir, {
+      ...input,
+      kaggleBin: cfg.kaggle_bin,
+    })
+  );
+  if (res.ok && typeof res.job_id === "string") {
+    recordOwnership(cfg.state_dir, `kaggle:${res.job_id}`, principal.user, {
+      provider: "kaggle",
+      kernel_ref: typeof res.kernel_ref === "string" ? res.kernel_ref : undefined,
+    });
+  }
+  return res;
+}
+
+function safeUserDirSegment(user: string): string {
+  const cleaned = String(user || "user").replace(/[^a-z0-9_-]/gi, "_");
+  return cleaned || "user";
+}
+
+export function kaggleDatasetDestDir(
+  stateDir: string,
+  user: string,
+  owner: string,
+  slug: string
+): string {
+  const base = path.resolve(stateDir, "datasets", safeUserDirSegment(user));
+  const dest = path.resolve(base, `${owner}__${slug}`);
+  if (dest !== base && !dest.startsWith(base + path.sep)) {
+    throw new Error("Invalid dataset destination path");
+  }
+  return dest;
+}
+
+export async function searchKaggleDatasets(
+  cfg: ComputeConfig,
+  input: KaggleDatasetSearchInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use 'kaggle'.`,
+    };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  return sanitizeKaggleResponse(
+    await kaggleDatasetsSearch(cfg.state_dir, {
+      ...input,
+      kaggleBin: cfg.kaggle_bin,
+    })
+  );
+}
+
+export async function listKaggleDatasetFiles(
+  cfg: ComputeConfig,
+  input: KaggleDatasetFilesInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use 'kaggle'.`,
+    };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  return sanitizeKaggleResponse(
+    await kaggleDatasetFiles(cfg.state_dir, {
+      ...input,
+      kaggleBin: cfg.kaggle_bin,
+    })
+  );
+}
+
+function readDatasetFilePreview(
+  destDir: string,
+  relFile: string
+): { file: string; content: string } | { file_error: string } {
+  const norm = normalizeSafeRelativePath(relFile);
+  if (!norm) return { file_error: `Invalid file path '${relFile}'` };
+  if (!fs.existsSync(destDir)) return { file_error: "Dataset directory not found" };
+  const realRoot = fs.realpathSync(destDir);
+  const candidate = path.resolve(destDir, norm);
+  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+    return { file_error: `File '${norm}' escapes dataset directory` };
+  }
+  if (!fs.existsSync(candidate)) {
+    return { file_error: `File '${norm}' not found in output_dir` };
+  }
+  const realTarget = fs.realpathSync(candidate);
+  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+    return { file_error: `File '${norm}' escapes dataset directory` };
+  }
+  const st = fs.statSync(realTarget);
+  if (!st.isFile()) {
+    return { file_error: `'${norm}' is not a regular file` };
+  }
+  const raw = fs.readFileSync(realTarget, "utf8");
+  return { file: norm, content: redactSecrets(raw.slice(0, 16_000)) };
+}
+
+export async function downloadKaggleDataset(
+  cfg: ComputeConfig,
+  {
+    dataset = "",
+    file = "",
+    unzip = false,
+    force = false,
+    read_file = "",
+    async_mode = false,
+    account = "",
+    timeout_sec = 180,
+  }: KaggleDatasetDownloadInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use 'kaggle'.`,
+    };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  const valid = validateKaggleDatasetRef(dataset);
+  if (!valid.ok) {
+    return { ok: false, status: 400, error: valid.error };
+  }
+  const destDir = kaggleDatasetDestDir(cfg.state_dir, principal.user, valid.owner, valid.slug);
+  const timeoutMs = Math.max(5, Math.min(600, Number(timeout_sec) || 180)) * 1000;
+
+  const runDownload = async (): Promise<ActionResponse> => {
+    const res = sanitizeKaggleResponse(
+      await kaggleDatasetDownload(cfg.state_dir, {
+        dataset: valid.ref,
+        destDir,
+        file,
+        unzip: Boolean(unzip),
+        force: Boolean(force),
+        account,
+        timeoutMs,
+        kaggleBin: cfg.kaggle_bin,
+      })
+    );
+    if (res.ok === false) return res;
+    const extra: Record<string, unknown> = {
+      mount_hint: `Pass dataset_sources: ["${valid.ref}"] when submitting a Kaggle job to mount at /kaggle/input/${valid.slug}`,
+    };
+    if (read_file) {
+      Object.assign(extra, readDatasetFilePreview(destDir, read_file));
+    }
+    return { ...res, ...extra };
+  };
+
+  if (async_mode) {
+    const started = startAsyncTask(cfg.state_dir, {
+      kind: "kaggle_dataset_download",
+      provider: "kaggle",
+      owner: principal.user,
+      extraMeta: { dataset: valid.ref, ...(file ? { file } : {}) },
+      task: runDownload,
+    });
+    return { ...started };
+  }
+
+  return await runDownload();
+}
+
+export type ResolvedKaggleDatasetArtifact =
+  | { ok: true; kind: "file"; filePath: string; filename: string }
+  | { ok: true; kind: "dir"; dirPath: string; archiveName: string }
+  | { ok: false; status: number; error: string };
+
+export function resolveKaggleDatasetArtifact(
+  cfg: ComputeConfig,
+  { dataset = "", file = "" }: { dataset?: string; file?: string },
+  principal: Principal
+): ResolvedKaggleDatasetArtifact {
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use 'kaggle'.`,
+    };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  const valid = validateKaggleDatasetRef(dataset);
+  if (!valid.ok) {
+    return { ok: false, status: 400, error: valid.error };
+  }
+  const destDir = kaggleDatasetDestDir(cfg.state_dir, principal.user, valid.owner, valid.slug);
+  if (!fs.existsSync(destDir)) {
+    return {
+      ok: false,
+      status: 404,
+      error: `Dataset '${valid.ref}' has not been downloaded for '${principal.user}' yet`,
+    };
+  }
+  const realRoot = fs.realpathSync(destDir);
+  if (file && String(file).trim()) {
+    const norm = normalizeSafeRelativePath(String(file));
+    if (!norm) {
+      return { ok: false, status: 400, error: `Invalid file path '${file}'` };
+    }
+    const candidate = path.resolve(destDir, norm);
+    if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+      return { ok: false, status: 400, error: `File '${norm}' escapes dataset directory` };
+    }
+    if (!fs.existsSync(candidate)) {
+      return { ok: false, status: 404, error: `File '${norm}' not found in dataset '${valid.ref}'` };
+    }
+    const realTarget = fs.realpathSync(candidate);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      return { ok: false, status: 400, error: `File '${norm}' escapes dataset directory` };
+    }
+    const st = fs.statSync(realTarget);
+    if (!st.isFile()) {
+      return { ok: false, status: 400, error: `'${norm}' is not a regular file` };
+    }
+    return { ok: true, kind: "file", filePath: realTarget, filename: path.basename(realTarget) };
+  }
+  return {
+    ok: true,
+    kind: "dir",
+    dirPath: realRoot,
+    archiveName: `${valid.owner}-${valid.slug}.tar.gz`,
+  };
+}
+
+export async function execCompute(
+  cfg: ComputeConfig,
+  input: ExecInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  const { provider, target, command, card = "t4x2", async_mode = false, timeout_sec = 120 } = input;
+  if (!provider) {
+    return { ok: false, status: 400, error: "provider and command are required" };
+  }
+
+  if (provider === "kaggle") {
+    return await submitKaggleCompute(
+      cfg,
+      {
+        command,
+        script_file: input.script_file,
+        script_content: input.script_content,
+        script_base64: input.script_base64,
+        args: input.args,
+        files: input.files,
+        archive_base64: input.archive_base64,
+        card,
+        name: target || "",
+        account: input.account,
+        kernel_type: input.kernel_type,
+        language: input.language,
+        dataset_sources: input.dataset_sources,
+        competition_sources: input.competition_sources,
+        kernel_sources: input.kernel_sources,
+        model_sources: input.model_sources,
+        enable_internet: input.enable_internet,
+        ...(input.timeout_sec !== undefined ? { timeout_sec: input.timeout_sec } : {}),
+      },
+      principal
+    );
+  }
+
+  if (!command) {
     return { ok: false, status: 400, error: "provider and command are required" };
   }
 
@@ -1546,26 +1855,6 @@ export async function execCompute(
     return await runTask();
   }
 
-  if (provider === "kaggle") {
-    if (!isProviderAllowed(principal, "kaggle")) {
-      return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'kaggle'.` };
-    }
-    if (!cfg.kaggle_enabled) return { ok: false, status: 400, error: "Kaggle provider is disabled" };
-    const res = await kaggleSubmit(cfg.state_dir, {
-      command,
-      card,
-      name: target || "",
-      kaggleBin: cfg.kaggle_bin,
-    });
-    if (res.ok && typeof res.job_id === "string") {
-      recordOwnership(cfg.state_dir, `kaggle:${res.job_id}`, principal.user, {
-        provider: "kaggle",
-        kernel_ref: typeof res.kernel_ref === "string" ? res.kernel_ref : undefined,
-      });
-    }
-    return res;
-  }
-
   return { ok: false, status: 400, error: `Unsupported provider '${provider}'` };
 }
 
@@ -1619,12 +1908,270 @@ export async function getComputeLogs(
   };
 }
 
+const MAX_PULL_BYTES = 25 * 1024 * 1024;
+const MAX_PREVIEW_CHARS = 16_000;
+
+export function validateArchiveEntries(entries: string[]): { ok: true } | { ok: false; error: string } {
+  if (entries.length === 0) {
+    return { ok: false, error: "Archive contains no entries" };
+  }
+  for (const raw of entries) {
+    const entry = raw.replace(/\/+$/, "");
+    if (!entry) continue;
+    if (entry.startsWith("/") || entry.startsWith("\\")) {
+      return { ok: false, error: `Unsafe absolute path in archive: ${raw}` };
+    }
+    const parts = entry.split(/[/\\]+/);
+    if (parts.includes("..")) {
+      return { ok: false, error: `Unsafe path traversal in archive: ${raw}` };
+    }
+  }
+  return { ok: true };
+}
+
+interface CaptureArchiveResult {
+  ok: boolean;
+  code: number;
+  archiveBuf: Buffer;
+  stderr: string;
+  tooLarge: boolean;
+  timedOut: boolean;
+}
+
+function captureArchiveViaPipe(
+  cmd: string,
+  args: string[],
+  { maxBytes = MAX_PULL_BYTES, timeoutMs = 90_000 } = {}
+): Promise<CaptureArchiveResult> {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { env: baseEnv(), stdio: ["ignore", "pipe", "pipe"] });
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let stderr = "";
+    let tooLarge = false;
+    let timedOut = false;
+    let settled = false;
+    const finish = (r: CaptureArchiveResult) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(r);
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+      finish({
+        ok: false,
+        code: 124,
+        archiveBuf: Buffer.alloc(0),
+        stderr: redactSecrets(stderr.trim() || "Download timed out"),
+        tooLarge: false,
+        timedOut: true,
+      });
+    }, timeoutMs);
+
+    child.stdout.on("data", (d: Buffer) => {
+      if (tooLarge || timedOut) return;
+      totalBytes += d.length;
+      if (totalBytes > maxBytes) {
+        tooLarge = true;
+        child.kill("SIGKILL");
+        return;
+      }
+      chunks.push(d);
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      if (stderr.length < 65_536) {
+        stderr += d.toString("utf8");
+      }
+    });
+    child.on("error", (err) =>
+      finish({
+        ok: false,
+        code: 1,
+        archiveBuf: Buffer.alloc(0),
+        stderr: redactSecrets(err.message),
+        tooLarge: false,
+        timedOut: false,
+      })
+    );
+    child.on("close", (code) => {
+      if (tooLarge) {
+        finish({
+          ok: false,
+          code: 1,
+          archiveBuf: Buffer.alloc(0),
+          stderr: `Download archive exceeds ${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MB limit`,
+          tooLarge: true,
+          timedOut: false,
+        });
+        return;
+      }
+      finish({
+        ok: code === 0,
+        code: typeof code === "number" ? code : 1,
+        archiveBuf: code === 0 ? Buffer.concat(chunks) : Buffer.alloc(0),
+        stderr: redactSecrets(stderr.trim()),
+        tooLarge: false,
+        timedOut,
+      });
+    });
+  });
+}
+
+async function listTarEntries(
+  archiveBuf: Buffer
+): Promise<{ ok: true; entries: string[] } | { ok: false; error: string }> {
+  const r = await extractArchiveViaPipe("tar", ["-tzf", "-"], archiveBuf, 30_000);
+  if (!r.ok) {
+    return { ok: false, error: r.stderr || "Failed to inspect downloaded archive" };
+  }
+  const entries = r.stdout
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const valid = validateArchiveEntries(entries);
+  if (!valid.ok) return valid;
+  return { ok: true, entries };
+}
+
+function readTarFileEntry(
+  archiveBuf: Buffer,
+  entry: string,
+  maxBytes = 64 * 1024
+): Promise<Buffer | null> {
+  return new Promise((resolve) => {
+    const child = spawn("tar", ["-xzOf", "-", "--", entry], {
+      env: baseEnv(),
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let truncated = false;
+    let settled = false;
+    const finish = (buf: Buffer | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(buf);
+    };
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      finish(total > 0 ? Buffer.concat(chunks) : null);
+    }, 30_000);
+    child.stdout.on("data", (d: Buffer) => {
+      if (truncated) return;
+      if (total + d.length > maxBytes) {
+        const remain = maxBytes - total;
+        if (remain > 0) chunks.push(d.subarray(0, remain));
+        total = maxBytes;
+        truncated = true;
+        child.kill("SIGKILL");
+        return;
+      }
+      chunks.push(d);
+      total += d.length;
+    });
+    child.on("error", () => finish(null));
+    child.on("close", (code) => {
+      if (code === 0 || truncated) {
+        finish(Buffer.concat(chunks));
+      } else {
+        finish(null);
+      }
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(archiveBuf);
+  });
+}
+
+function isLikelyBinary(buf: Buffer): boolean {
+  const len = Math.min(buf.length, 8192);
+  for (let i = 0; i < len; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function matchArchiveEntry(entries: string[], requested: string): string | null {
+  const fileEntries = entries.filter((e) => !e.endsWith("/"));
+  const normReq = requested.replace(/^\.\//, "").replace(/^\/+/, "");
+  const exact = fileEntries.find((e) => e.replace(/^\.\//, "") === normReq);
+  if (exact) return exact;
+  const suffix = fileEntries.find((e) => e.replace(/^\.\//, "").endsWith(`/${normReq}`));
+  if (suffix) return suffix;
+  const base = path.posix.basename(normReq);
+  return fileEntries.find((e) => path.posix.basename(e) === base) || null;
+}
+
+async function finalizeArchivePull(params: {
+  provider: string;
+  remotePath: string;
+  kind: "file" | "directory";
+  name: string;
+  archiveBuf: Buffer;
+  includeArchive: boolean;
+  previewFile: string | null;
+  extraMeta?: Record<string, unknown>;
+}): Promise<ActionResponse> {
+  const { provider, remotePath, kind, name, archiveBuf, includeArchive, previewFile, extraMeta = {} } = params;
+  const listed = await listTarEntries(archiveBuf);
+  if (!listed.ok) {
+    return { ok: false, status: 400, error: redactSecrets(listed.error) };
+  }
+  const fileEntries = listed.entries.filter((e) => !e.endsWith("/"));
+  const files = fileEntries.length > 0 ? fileEntries : listed.entries;
+
+  const resp: ActionResponse = {
+    ok: true,
+    provider,
+    ...extraMeta,
+    remote_path: remotePath,
+    kind,
+    name,
+    files,
+    bytes: archiveBuf.length,
+  };
+  if (includeArchive) {
+    resp.archive_base64 = archiveBuf.toString("base64");
+  }
+
+  const targetEntry = previewFile
+    ? matchArchiveEntry(listed.entries, previewFile)
+    : !includeArchive && kind === "file"
+      ? fileEntries[0] || null
+      : null;
+
+  if (previewFile && !targetEntry) {
+    resp.file_error = `File '${path.basename(previewFile)}' not found in pulled archive`;
+  } else if (targetEntry) {
+    const contentBuf = await readTarFileEntry(archiveBuf, targetEntry);
+    if (contentBuf !== null) {
+      resp.file = targetEntry;
+      if (isLikelyBinary(contentBuf)) {
+        resp.binary = true;
+      } else {
+        resp.content = redactSecrets(contentBuf.toString("utf8").slice(0, MAX_PREVIEW_CHARS));
+      }
+    }
+  }
+
+  return resp;
+}
+
 export async function pullComputeOutput(
   cfg: ComputeConfig,
-  { provider, target, file = null }: PullInput,
-  principal: Principal
+  { provider = "kaggle", target, file = null, remote_path, include_archive = true }: PullInput,
+  principal: Principal,
+  { maxBytes = MAX_PULL_BYTES }: { maxBytes?: number } = {}
 ): Promise<ActionResponse> {
-  if (provider === "kaggle" && target) {
+  if (provider === "kaggle") {
+    if (!isProviderAllowed(principal, "kaggle")) {
+      return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'kaggle'.` };
+    }
+    if (!target) {
+      return { ok: false, status: 400, error: "target (Kaggle job_id) is required" };
+    }
     const own = checkOwnership(cfg.state_dir, `kaggle:${target}`, principal);
     if (!own.allowed) return { ok: false, status: own.status, error: own.error };
     const dest = path.join(cfg.state_dir, "outputs", target.replace(/[^a-z0-9_-]/gi, "_"));
@@ -1638,14 +2185,154 @@ export async function pullComputeOutput(
       if (fs.existsSync(fp)) {
         const content = fs.readFileSync(fp, "utf8");
         resp.file = safe;
-        resp.content = redactSecrets(content.slice(0, 16_000));
+        resp.content = redactSecrets(content.slice(0, MAX_PREVIEW_CHARS));
       } else {
         resp.file_error = `File '${safe}' not found in output_dir`;
       }
     }
     return resp;
   }
-  return { ok: false, status: 400, error: "pull currently supports provider='kaggle' with target=<job_id>" };
+
+  if (provider.startsWith("ssh:") || provider === "ssh") {
+    const id = provider.startsWith("ssh:") ? provider.slice(4) : target;
+    const match = cfg.ssh_hosts.find((h) => h.id === id);
+    if (!match) {
+      return { ok: false, status: 404, error: `SSH host '${id ?? ""}' is not in authorized ssh_hosts` };
+    }
+    const resolved = resolveSshTarget(match, principal);
+    if (!resolved.ok) return resolved;
+
+    const rawRemote = String(remote_path || file || "").trim();
+    const previewFile = remote_path && file ? String(file).trim() : null;
+    if (!rawRemote) {
+      return { ok: false, status: 400, error: "remote_path is required for SSH pull" };
+    }
+    if (/[\r\n\0]/.test(rawRemote)) {
+      return { ok: false, status: 400, error: "Invalid remote_path" };
+    }
+
+    const effectiveRemote =
+      resolved.workdir && !rawRemote.startsWith("/") && rawRemote !== "~" && !rawRemote.startsWith("~/")
+        ? path.posix.join(resolved.workdir, rawRemote)
+        : rawRemote;
+
+    const packCmd = [
+      `p=${shellPathExpr(effectiveRemote)}`,
+      'if [ ! -e "$p" ]; then printf \'NOT_FOUND:%s\\n\' "$p" >&2; exit 44; fi',
+      'if [ -d "$p" ]; then kind=directory; p=$(cd -- "$p" && pwd) || exit 1; else kind=file; fi',
+      'dir=$(dirname -- "$p")',
+      'base=$(basename -- "$p")',
+      'if [ "$base" = "/" ] || [ "$base" = "." ] || [ "$base" = ".." ]; then printf \'INVALID_PATH:%s\\n\' "$p" >&2; exit 42; fi',
+      'printf \'COMPUTE_PULL_KIND=%s\\nCOMPUTE_PULL_BASE=%s\\nCOMPUTE_PULL_PATH=%s\\n\' "$kind" "$base" "$p" >&2',
+      'tar -czf - -C "$dir" -- "$base"',
+    ].join("\n");
+
+    const r = isLocalHost(resolved.host)
+      ? await captureArchiveViaPipe("sh", ["-c", packCmd], { maxBytes })
+      : await captureArchiveViaPipe(
+          "ssh",
+          ["-o", "ConnectTimeout=8", "-o", "BatchMode=yes", resolved.host, packCmd],
+          { maxBytes }
+        );
+
+    if (r.tooLarge) {
+      return { ok: false, status: 413, error: r.stderr };
+    }
+    if (r.timedOut) {
+      return { ok: false, status: 504, error: "SSH download timed out" };
+    }
+    if (!r.ok) {
+      const lines = r.stderr.split(/\r?\n/).filter(Boolean);
+      const notFoundLine = lines.find((l) => l.startsWith("NOT_FOUND:"));
+      if (r.code === 44 || notFoundLine) {
+        const missing = notFoundLine ? notFoundLine.slice("NOT_FOUND:".length) : effectiveRemote;
+        return { ok: false, status: 404, error: redactSecrets(`Remote path not found: ${missing}`) };
+      }
+      const invalidLine = lines.find((l) => l.startsWith("INVALID_PATH:"));
+      if (r.code === 42 || invalidLine) {
+        return { ok: false, status: 400, error: redactSecrets(`Invalid remote_path: ${effectiveRemote}`) };
+      }
+      const cleanedErr = lines
+        .filter(
+          (l) =>
+            !l.startsWith("COMPUTE_PULL_KIND=") &&
+            !l.startsWith("COMPUTE_PULL_BASE=") &&
+            !l.startsWith("COMPUTE_PULL_PATH=")
+        )
+        .join("\n")
+        .trim();
+      return { ok: false, status: 400, error: redactSecrets(cleanedErr || "SSH download failed") };
+    }
+    if (r.archiveBuf.length === 0) {
+      return { ok: false, status: 400, error: "SSH download returned an empty archive" };
+    }
+
+    const stderrLines = r.stderr.split(/\r?\n/);
+    const kindLine = stderrLines.find((l) => l.startsWith("COMPUTE_PULL_KIND="));
+    const baseLine = stderrLines.find((l) => l.startsWith("COMPUTE_PULL_BASE="));
+    const pathLine = stderrLines.find((l) => l.startsWith("COMPUTE_PULL_PATH="));
+    const kind: "file" | "directory" =
+      kindLine?.slice("COMPUTE_PULL_KIND=".length) === "directory" ? "directory" : "file";
+    const resolvedRemotePath = pathLine?.slice("COMPUTE_PULL_PATH=".length) || effectiveRemote;
+    const name = baseLine?.slice("COMPUTE_PULL_BASE=".length) || path.posix.basename(resolvedRemotePath);
+
+    return await finalizeArchivePull({
+      provider: `ssh:${id}`,
+      remotePath: resolvedRemotePath,
+      kind,
+      name,
+      archiveBuf: r.archiveBuf,
+      includeArchive: Boolean(include_archive),
+      previewFile,
+      extraMeta: { isolation: resolved.isolation },
+    });
+  }
+
+  if (provider === "colab" || provider.startsWith("colab:")) {
+    if (!isProviderAllowed(principal, "colab")) {
+      return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'colab'.` };
+    }
+    const session = provider.startsWith("colab:") ? provider.slice(6) : target;
+    if (!session) {
+      return { ok: false, status: 400, error: "target (Colab session name) is required" };
+    }
+    const own = checkOwnership(cfg.state_dir, `colab:${session}`, principal);
+    if (!own.allowed) return { ok: false, status: own.status, error: own.error };
+
+    const rawRemote = String(remote_path || file || "").trim();
+    const previewFile = remote_path && file ? String(file).trim() : null;
+    if (!rawRemote) {
+      return { ok: false, status: 400, error: "remote_path is required for Colab pull" };
+    }
+    if (/[\r\n\0]/.test(rawRemote)) {
+      return { ok: false, status: 400, error: "Invalid remote_path" };
+    }
+
+    const pulled = await colabPullArchive(cfg.state_dir, session, rawRemote, {
+      colabBin: cfg.colab_bin,
+      maxBytes,
+    });
+    if (!pulled.ok) {
+      return { ok: false, status: pulled.status, error: redactSecrets(pulled.error) };
+    }
+
+    return await finalizeArchivePull({
+      provider: "colab",
+      remotePath: pulled.remote_path,
+      kind: pulled.kind,
+      name: pulled.name,
+      archiveBuf: pulled.archiveBuf,
+      includeArchive: Boolean(include_archive),
+      previewFile,
+      extraMeta: { session: pulled.session },
+    });
+  }
+
+  return {
+    ok: false,
+    status: 400,
+    error: `Unsupported provider '${provider}' for pull (supported: 'kaggle', 'colab', 'ssh:<id>')`,
+  };
 }
 
 export async function releaseCompute(
@@ -1774,7 +2461,11 @@ export async function uploadCompute(
     });
   }
 
-  return { ok: false, status: 400, error: `Upload currently supports 'ssh:<id>' and 'colab' (got '${provider}')` };
+  return {
+    ok: false,
+    status: 400,
+    error: `Upload supports 'ssh:<id>' and 'colab' (got '${provider}'; for Kaggle batch jobs, submit files via 'compute kaggle submit' or 'compute exec kaggle --script/--file')`,
+  };
 }
 
 const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);

@@ -14,10 +14,34 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { gatewayCache } from "../cache.js";
-import type { ActionResponse, CmdResult, KaggleAccountInfo } from "../types.js";
+import type {
+  ActionResponse,
+  CmdResult,
+  KaggleAccountInfo,
+  KaggleBundleFile,
+  KaggleDatasetFile,
+  KaggleDatasetFilesInput,
+  KaggleDatasetSearchInput,
+  KaggleDatasetSummary,
+  KaggleSubmitInput,
+} from "../types.js";
 
 const execFileAsync = promisify(execFile);
 const VALID_ACCOUNT_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/i;
+const KAGGLE_REF_SEGMENT_RE = /^[a-z0-9][a-z0-9._-]{0,127}$/i;
+const KAGGLE_USER_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
+const KAGGLE_TAG_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const VALID_SORT_BY = new Set(["hottest", "votes", "updated", "active"]);
+const VALID_FILE_TYPES: Record<string, string> = {
+  all: "all",
+  csv: "csv",
+  sqlite: "sqlite",
+  json: "json",
+  bigquery: "bigQuery",
+};
+const VALID_LICENSES = new Set(["all", "cc", "gpl", "odb", "other"]);
+export const MAX_KAGGLE_BUNDLE_BYTES = Math.floor(1.5 * 1024 * 1024);
+const MAX_KAGGLE_BUNDLE_FILES = 100;
 
 export interface KaggleAccelSpec {
   canonical: "T4x2" | "TPUv5e8" | "CPU";
@@ -69,6 +93,9 @@ export interface KaggleJobRecord {
   accel: string;
   status: string;
   created_at: string;
+  code_file?: string;
+  kernel_type?: "script" | "notebook";
+  dataset_sources?: string[];
 }
 
 function loadKaggleJobs(stateDir: string): Record<string, KaggleJobRecord> {
@@ -727,6 +754,665 @@ export async function kaggleDoctor(
   return { accounts };
 }
 
+// --- Validation, CSV Parsing & Account Selection Helpers ---
+
+export function validateKaggleDatasetRef(
+  raw: string
+): { ok: true; ref: string; owner: string; slug: string } | { ok: false; error: string } {
+  const trimmed = String(raw || "").trim();
+  const parts = trimmed.split("/");
+  if (
+    parts.length !== 2 ||
+    !KAGGLE_REF_SEGMENT_RE.test(parts[0]) ||
+    !KAGGLE_REF_SEGMENT_RE.test(parts[1]) ||
+    parts[0].includes("..") ||
+    parts[1].includes("..")
+  ) {
+    return {
+      ok: false,
+      error: `Invalid Kaggle dataset ref '${trimmed}' (expected '<owner>/<dataset-slug>')`,
+    };
+  }
+  return { ok: true, ref: `${parts[0]}/${parts[1]}`, owner: parts[0], slug: parts[1] };
+}
+
+export function normalizeSafeRelativePath(raw: string): string | null {
+  const s = String(raw || "").trim();
+  if (!s || s.length > 200) return null;
+  if (/[\0\r\n\\]/.test(s) || s.startsWith("/")) return null;
+  const parts = s.split("/");
+  if (parts.some((p) => !p || p === "." || p === "..")) return null;
+  return parts.join("/");
+}
+
+function validateSourceList(
+  raw: unknown,
+  kind: "dataset" | "competition" | "kernel" | "model"
+): { ok: true; items: string[] } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, items: [] };
+  const arr = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : null;
+  if (!arr) return { ok: false, error: `${kind}_sources must be an array of strings` };
+
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of arr) {
+    const item = String(entry || "").trim();
+    if (!item) continue;
+    if (kind === "dataset" || kind === "kernel") {
+      const parts = item.split("/");
+      if (
+        parts.length !== 2 ||
+        !KAGGLE_REF_SEGMENT_RE.test(parts[0]) ||
+        !KAGGLE_REF_SEGMENT_RE.test(parts[1]) ||
+        item.includes("..")
+      ) {
+        return { ok: false, error: `Invalid ${kind}_source '${item}' (expected '<owner>/<slug>')` };
+      }
+    } else if (kind === "competition") {
+      if (!KAGGLE_REF_SEGMENT_RE.test(item) || item.includes("..")) {
+        return { ok: false, error: `Invalid competition_source '${item}'` };
+      }
+    } else {
+      const parts = item.split("/");
+      if (
+        parts.length < 2 ||
+        parts.length > 5 ||
+        parts.some((p) => !KAGGLE_REF_SEGMENT_RE.test(p) || p.includes(".."))
+      ) {
+        return { ok: false, error: `Invalid model_source '${item}'` };
+      }
+    }
+    if (!seen.has(item)) {
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  return { ok: true, items: out };
+}
+
+function resolveKaggleAccountList(
+  stateDir: string,
+  account = ""
+): { ok: true; accounts: string[] } | { ok: false; status: number; error: string } {
+  const acct = String(account || "").trim();
+  const configured = listKaggleAccounts(stateDir);
+  if (acct) {
+    if (!VALID_ACCOUNT_RE.test(acct)) {
+      return { ok: false, status: 400, error: "Invalid Kaggle account name (use letters, digits, -, _)" };
+    }
+    if (!configured.includes(acct)) {
+      return { ok: false, status: 404, error: `Kaggle account '${acct}' not found` };
+    }
+    return { ok: true, accounts: [acct] };
+  }
+  if (configured.length === 0) {
+    return {
+      ok: false,
+      status: 400,
+      error: "No Kaggle accounts configured. Run `compute account login kaggle <name>`.",
+    };
+  }
+  return { ok: true, accounts: configured };
+}
+
+export function parseCsvRows(csvText: string): string[][] {
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let field = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < csvText.length; i++) {
+    const ch = csvText[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (csvText[i + 1] === '"') {
+          field += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else {
+        field += ch;
+      }
+    } else if (ch === '"') {
+      inQuotes = true;
+    } else if (ch === ",") {
+      row.push(field);
+      field = "";
+    } else if (ch === "\n") {
+      row.push(field);
+      if (row.some((cell) => cell.length > 0)) rows.push(row);
+      row = [];
+      field = "";
+    } else if (ch !== "\r") {
+      field += ch;
+    }
+  }
+  if (field.length > 0 || row.length > 0) {
+    row.push(field);
+    if (row.some((cell) => cell.length > 0)) rows.push(row);
+  }
+  return rows;
+}
+
+export function parseSizeToBytes(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw >= 0 ? Math.round(raw) : null;
+  }
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  if (/^\d+$/.test(s)) return Number(s);
+  const m = s.match(/^(\d+(?:\.\d+)?)\s*(B|KB|KIB|MB|MIB|GB|GIB|TB|TIB)$/i);
+  if (!m) return null;
+  const num = Number(m[1]);
+  if (!Number.isFinite(num)) return null;
+  const unit = m[2].toUpperCase();
+  const mult: Record<string, number> = {
+    B: 1,
+    KB: 1024,
+    KIB: 1024,
+    MB: 1024 ** 2,
+    MIB: 1024 ** 2,
+    GB: 1024 ** 3,
+    GIB: 1024 ** 3,
+    TB: 1024 ** 4,
+    TIB: 1024 ** 4,
+  };
+  return Math.round(num * (mult[unit] || 1));
+}
+
+function parseOptionalNumber(raw: unknown): number | null {
+  if (typeof raw === "number") return Number.isFinite(raw) ? raw : null;
+  const s = String(raw ?? "").trim();
+  if (!s) return null;
+  const n = Number(s);
+  return Number.isFinite(n) ? n : null;
+}
+
+function preprocessKaggleTabularOutput(stdout: string): { text: string; nextPageToken?: string } {
+  let nextPageToken: string | undefined;
+  const kept: string[] = [];
+  for (const line of String(stdout || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (kept.length > 0) kept.push(line);
+      continue;
+    }
+    const tokenMatch = trimmed.match(/^Next Page Token\s*=\s*(.+)$/i);
+    if (tokenMatch) {
+      nextPageToken = tokenMatch[1].trim();
+      continue;
+    }
+    if (kept.length === 0 && /^Warning:/i.test(trimmed)) {
+      continue;
+    }
+    kept.push(line);
+  }
+  return { text: kept.join("\n").trim(), ...(nextPageToken ? { nextPageToken } : {}) };
+}
+
+function normCsvKey(h: string): string {
+  return h.trim().toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+export function parseKaggleDatasetsCsv(
+  stdout: string
+): { datasets: KaggleDatasetSummary[]; next_page_token?: string } {
+  const { text, nextPageToken } = preprocessKaggleTabularOutput(stdout);
+  if (!text || /^No datasets found/i.test(text)) {
+    return { datasets: [], ...(nextPageToken ? { next_page_token: nextPageToken } : {}) };
+  }
+
+  if (text.startsWith("[") || text.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { datasets?: unknown[] }).datasets)
+          ? (parsed as { datasets: unknown[] }).datasets
+          : null;
+      if (arr) {
+        const datasets: KaggleDatasetSummary[] = arr
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .map((item) => {
+            const sizeRaw = item.size ?? item.totalBytes ?? item.total_bytes;
+            return {
+              ref: String(item.ref || ""),
+              title: String(item.title || ""),
+              ...(sizeRaw !== undefined ? { size: String(sizeRaw) } : {}),
+              size_bytes: parseSizeToBytes(sizeRaw),
+              ...(item.lastUpdated || item.last_updated
+                ? { last_updated: String(item.lastUpdated ?? item.last_updated) }
+                : {}),
+              download_count: parseOptionalNumber(item.downloadCount ?? item.download_count),
+              vote_count: parseOptionalNumber(item.voteCount ?? item.vote_count),
+              usability_rating: parseOptionalNumber(item.usabilityRating ?? item.usability_rating),
+            };
+          })
+          .filter((d) => d.ref);
+        return { datasets, ...(nextPageToken ? { next_page_token: nextPageToken } : {}) };
+      }
+    } catch {
+      // fall through to CSV parsing
+    }
+  }
+
+  const rows = parseCsvRows(text);
+  if (rows.length < 2) {
+    return { datasets: [], ...(nextPageToken ? { next_page_token: nextPageToken } : {}) };
+  }
+  const headers = rows[0].map(normCsvKey);
+  const datasets: KaggleDatasetSummary[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    const obj: Record<string, string> = {};
+    for (let c = 0; c < headers.length; c++) {
+      obj[headers[c]] = (r[c] ?? "").trim();
+    }
+    const ref = obj.ref || "";
+    if (!ref) continue;
+    const sizeStr = obj.size || obj.totalbytes || "";
+    datasets.push({
+      ref,
+      title: obj.title || ref,
+      ...(sizeStr ? { size: sizeStr } : {}),
+      size_bytes: parseSizeToBytes(sizeStr),
+      ...(obj.lastupdated ? { last_updated: obj.lastupdated } : {}),
+      download_count: parseOptionalNumber(obj.downloadcount),
+      vote_count: parseOptionalNumber(obj.votecount),
+      usability_rating: parseOptionalNumber(obj.usabilityrating),
+    });
+  }
+  return { datasets, ...(nextPageToken ? { next_page_token: nextPageToken } : {}) };
+}
+
+export function parseKaggleDatasetFilesCsv(
+  stdout: string
+): { files: KaggleDatasetFile[]; next_page_token?: string } {
+  const { text, nextPageToken } = preprocessKaggleTabularOutput(stdout);
+  if (!text || /^No files found/i.test(text)) {
+    return { files: [], ...(nextPageToken ? { next_page_token: nextPageToken } : {}) };
+  }
+
+  if (text.startsWith("[") || text.startsWith("{")) {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      const arr = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === "object" && Array.isArray((parsed as { files?: unknown[] }).files)
+          ? (parsed as { files: unknown[] }).files
+          : null;
+      if (arr) {
+        const files: KaggleDatasetFile[] = arr
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .map((item) => {
+            const sizeRaw = item.size ?? item.totalBytes ?? item.total_bytes;
+            return {
+              name: String(item.name || item.ref || ""),
+              ...(sizeRaw !== undefined ? { size: String(sizeRaw) } : {}),
+              size_bytes: parseSizeToBytes(sizeRaw),
+              ...(item.creationDate || item.creation_date
+                ? { creation_date: String(item.creationDate ?? item.creation_date) }
+                : {}),
+            };
+          })
+          .filter((f) => f.name);
+        return { files, ...(nextPageToken ? { next_page_token: nextPageToken } : {}) };
+      }
+    } catch {
+      // fall through to CSV parsing
+    }
+  }
+
+  const rows = parseCsvRows(text);
+  if (rows.length < 2) {
+    return { files: [], ...(nextPageToken ? { next_page_token: nextPageToken } : {}) };
+  }
+  const headers = rows[0].map(normCsvKey);
+  const files: KaggleDatasetFile[] = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    const obj: Record<string, string> = {};
+    for (let c = 0; c < headers.length; c++) {
+      obj[headers[c]] = (r[c] ?? "").trim();
+    }
+    const name = obj.name || obj.ref || "";
+    if (!name) continue;
+    const sizeStr = obj.size || obj.totalbytes || "";
+    files.push({
+      name,
+      ...(sizeStr ? { size: sizeStr } : {}),
+      size_bytes: parseSizeToBytes(sizeStr),
+      ...(obj.creationdate ? { creation_date: obj.creationdate } : {}),
+    });
+  }
+  return { files, ...(nextPageToken ? { next_page_token: nextPageToken } : {}) };
+}
+
+export interface PreparedKaggleKernelPayload {
+  ok: true;
+  codeFile: string;
+  codeContent: Buffer;
+  kernelType: "script" | "notebook";
+  language: "python" | "r";
+  mode: "direct_script" | "direct_notebook" | "wrapper";
+  bundledFiles: string[];
+  hasArchive: boolean;
+  datasetSources: string[];
+  competitionSources: string[];
+  kernelSources: string[];
+  modelSources: string[];
+  enableInternet: boolean;
+  timeoutSec?: number;
+}
+
+function buildKaggleWrapperScript({
+  command,
+  scriptFile,
+  scriptArgs,
+  files,
+  archiveBase64,
+}: {
+  command: string;
+  scriptFile: string | null;
+  scriptArgs: string[];
+  files: Array<{ path: string; buf: Buffer }>;
+  archiveBase64: string | null;
+}): string {
+  const lines: string[] = [
+    "import base64, io, json, os, pathlib, subprocess, sys, tarfile",
+    "",
+    "ROOT = pathlib.Path.cwd().resolve()",
+    "",
+    "def _safe_dest(rel):",
+    '    rel = str(rel).replace("\\\\", "/").lstrip("/")',
+    "    if not rel:",
+    '        raise ValueError("Empty path")',
+    "    p = (ROOT / rel).resolve()",
+    "    if p != ROOT and ROOT not in p.parents:",
+    '        raise ValueError(f"Unsafe relative path: {rel}")',
+    "    return p",
+  ];
+
+  if (archiveBase64) {
+    lines.push(
+      "",
+      `ARCHIVE_B64 = ${JSON.stringify(archiveBase64)}`,
+      'with tarfile.open(fileobj=io.BytesIO(base64.b64decode(ARCHIVE_B64)), mode="r:gz") as tf:',
+      "    for m in tf.getmembers():",
+      '        name = m.name.lstrip("./")',
+      "        if not name:",
+      "            continue",
+      "        if m.issym() or m.islnk():",
+      "            continue",
+      "        dest = _safe_dest(name)",
+      "        if m.isdir():",
+      "            dest.mkdir(parents=True, exist_ok=True)",
+      "        elif m.isfile():",
+      "            dest.parent.mkdir(parents=True, exist_ok=True)",
+      "            src = tf.extractfile(m)",
+      "            if src is not None:",
+      '                with open(dest, "wb") as out_f:',
+      "                    out_f.write(src.read())",
+      "                if m.mode & 0o111:",
+      "                    os.chmod(dest, 0o755)"
+    );
+  }
+
+  if (files.length > 0) {
+    const encodedFiles = files.map((f) => [f.path, f.buf.toString("base64")]);
+    lines.push(
+      "",
+      `FILES_JSON = ${JSON.stringify(JSON.stringify(encodedFiles))}`,
+      "for rel_path, b64_data in json.loads(FILES_JSON):",
+      "    dest = _safe_dest(rel_path)",
+      "    dest.parent.mkdir(parents=True, exist_ok=True)",
+      '    dest.write_bytes(base64.b64decode(b64_data))'
+    );
+  }
+
+  if (command) {
+    const cmdB64 = Buffer.from(command, "utf8").toString("base64");
+    lines.push(
+      "",
+      `cmd = base64.b64decode(${JSON.stringify(cmdB64)}).decode("utf-8")`,
+      'print(f"[compute-kaggle] running: {cmd}", flush=True)',
+      "r = subprocess.run(cmd, shell=True)",
+      "sys.exit(r.returncode)"
+    );
+  } else if (scriptFile) {
+    const ext = path.posix.extname(scriptFile).toLowerCase();
+    lines.push(
+      "",
+      `SCRIPT_FILE = ${JSON.stringify(scriptFile)}`,
+      `SCRIPT_ARGS = json.loads(${JSON.stringify(JSON.stringify(scriptArgs))})`,
+      "script_path = _safe_dest(SCRIPT_FILE)",
+      "if not script_path.exists():",
+      '    print(f"[compute-kaggle] entry script not found: {SCRIPT_FILE}", file=sys.stderr, flush=True)',
+      "    sys.exit(2)"
+    );
+    if (ext === ".py") {
+      lines.push("exec_cmd = [sys.executable, str(script_path), *SCRIPT_ARGS]");
+    } else if (ext === ".sh" || ext === ".bash") {
+      lines.push('exec_cmd = ["bash", str(script_path), *SCRIPT_ARGS]');
+    } else if (ext === ".r") {
+      lines.push('exec_cmd = ["Rscript", str(script_path), *SCRIPT_ARGS]');
+    } else if (ext === ".ipynb") {
+      lines.push('exec_cmd = ["jupyter", "nbconvert", "--to", "notebook", "--execute", "--inplace", str(script_path)]');
+    } else {
+      lines.push("os.chmod(script_path, 0o755)", "exec_cmd = [str(script_path), *SCRIPT_ARGS]");
+    }
+    lines.push(
+      'print(f"[compute-kaggle] running: {exec_cmd}", flush=True)',
+      "r = subprocess.run(exec_cmd)",
+      "sys.exit(r.returncode)"
+    );
+  }
+
+  return lines.join("\n") + "\n";
+}
+
+export function prepareKaggleKernelPayload(
+  input: KaggleSubmitInput
+): PreparedKaggleKernelPayload | { ok: false; status: number; error: string } {
+  const command = typeof input.command === "string" ? input.command.trim() : "";
+
+  let scriptFile: string | null = null;
+  if (input.script_file !== undefined && input.script_file !== null && String(input.script_file).trim() !== "") {
+    scriptFile = normalizeSafeRelativePath(String(input.script_file));
+    if (!scriptFile) {
+      return { ok: false, status: 400, error: `Invalid script_file path '${String(input.script_file)}'` };
+    }
+  }
+
+  let scriptBuf: Buffer | null = null;
+  if (typeof input.script_base64 === "string" && input.script_base64.trim()) {
+    scriptBuf = Buffer.from(input.script_base64.replace(/\s+/g, ""), "base64");
+  } else if (typeof input.script_content === "string") {
+    scriptBuf = Buffer.from(input.script_content, "utf8");
+  }
+
+  if (scriptBuf !== null && !scriptFile) {
+    scriptFile =
+      input.kernel_type === "notebook"
+        ? "notebook.ipynb"
+        : input.language === "r"
+          ? "script.R"
+          : "script.py";
+  }
+
+  const parsedFiles: Array<{ path: string; buf: Buffer }> = [];
+  if (input.files !== undefined) {
+    if (!Array.isArray(input.files)) {
+      return { ok: false, status: 400, error: "files must be an array of { path, content | content_base64 }" };
+    }
+    if (input.files.length > MAX_KAGGLE_BUNDLE_FILES) {
+      return { ok: false, status: 400, error: `At most ${MAX_KAGGLE_BUNDLE_FILES} bundled files allowed` };
+    }
+    for (const f of input.files as KaggleBundleFile[]) {
+      const safeRel = normalizeSafeRelativePath(f?.path || "");
+      if (!safeRel) {
+        return { ok: false, status: 400, error: `Invalid file path '${String(f?.path || "")}'` };
+      }
+      let buf: Buffer | null = null;
+      if (typeof f?.content_base64 === "string" && f.content_base64.trim()) {
+        buf = Buffer.from(f.content_base64.replace(/\s+/g, ""), "base64");
+      } else if (typeof f?.content === "string") {
+        buf = Buffer.from(f.content, "utf8");
+      }
+      if (!buf) {
+        return { ok: false, status: 400, error: `Bundled file '${safeRel}' requires content or content_base64` };
+      }
+      parsedFiles.push({ path: safeRel, buf });
+    }
+  }
+
+  let archiveBuf: Buffer | null = null;
+  let archiveBase64Clean: string | null = null;
+  if (typeof input.archive_base64 === "string" && input.archive_base64.trim()) {
+    const cleaned = input.archive_base64.replace(/\s+/g, "");
+    archiveBuf = Buffer.from(cleaned, "base64");
+    if (archiveBuf.length === 0) {
+      return { ok: false, status: 400, error: "Empty archive_base64 payload" };
+    }
+    archiveBase64Clean = archiveBuf.toString("base64");
+  }
+
+  const totalRawBytes =
+    (scriptBuf?.length || 0) +
+    parsedFiles.reduce((acc, f) => acc + f.buf.length, 0) +
+    (archiveBuf?.length || 0);
+  if (totalRawBytes > MAX_KAGGLE_BUNDLE_BYTES) {
+    return {
+      ok: false,
+      status: 413,
+      error: `Kaggle script/file bundle is ${(totalRawBytes / (1024 * 1024)).toFixed(2)} MB (limit: ${(MAX_KAGGLE_BUNDLE_BYTES / (1024 * 1024)).toFixed(1)} MB). For large data, attach a Kaggle Dataset via dataset_sources.`,
+    };
+  }
+
+  const scriptArgs: string[] = [];
+  if (input.args !== undefined) {
+    if (!Array.isArray(input.args)) {
+      return { ok: false, status: 400, error: "args must be an array of strings" };
+    }
+    for (const a of input.args) {
+      const s = String(a);
+      if (s.includes("\0")) return { ok: false, status: 400, error: "Invalid NUL character in args" };
+      scriptArgs.push(s);
+    }
+  }
+
+  if (input.kernel_type !== undefined && input.kernel_type !== "script" && input.kernel_type !== "notebook") {
+    return { ok: false, status: 400, error: "kernel_type must be 'script' or 'notebook'" };
+  }
+  if (input.language !== undefined && input.language !== "python" && input.language !== "r") {
+    return { ok: false, status: 400, error: "language must be 'python' or 'r'" };
+  }
+
+  let timeoutSec: number | undefined;
+  if (input.timeout_sec !== undefined && input.timeout_sec !== null) {
+    const n = Number(input.timeout_sec);
+    if (!Number.isFinite(n) || n < 1 || n > 43_200) {
+      return { ok: false, status: 400, error: "timeout_sec must be between 1 and 43200 seconds" };
+    }
+    timeoutSec = Math.round(n);
+  }
+
+  const dsRes = validateSourceList(input.dataset_sources, "dataset");
+  if (!dsRes.ok) return { ok: false, status: 400, error: dsRes.error };
+  const compRes = validateSourceList(input.competition_sources, "competition");
+  if (!compRes.ok) return { ok: false, status: 400, error: compRes.error };
+  const kernRes = validateSourceList(input.kernel_sources, "kernel");
+  if (!kernRes.ok) return { ok: false, status: 400, error: kernRes.error };
+  const modRes = validateSourceList(input.model_sources, "model");
+  if (!modRes.ok) return { ok: false, status: 400, error: modRes.error };
+
+  const hasRunnable =
+    Boolean(command) ||
+    scriptBuf !== null ||
+    Boolean(scriptFile && (parsedFiles.some((f) => f.path === scriptFile) || archiveBuf !== null));
+  if (!hasRunnable) {
+    return {
+      ok: false,
+      status: 400,
+      error: "Provide command, script_content/script_base64, or files/archive_base64 with script_file or command",
+    };
+  }
+
+  const enableInternet = input.enable_internet !== false;
+  const ext = scriptFile ? path.posix.extname(scriptFile).toLowerCase() : "";
+  const isDirectCandidate =
+    scriptBuf !== null &&
+    Boolean(scriptFile) &&
+    parsedFiles.length === 0 &&
+    !archiveBuf &&
+    !command &&
+    scriptArgs.length === 0 &&
+    (ext === ".py" || ext === ".ipynb" || ext === ".r");
+
+  if (isDirectCandidate && scriptFile && scriptBuf) {
+    const kernelType = input.kernel_type || (ext === ".ipynb" ? "notebook" : "script");
+    const language = input.language || (ext === ".r" ? "r" : "python");
+    if (kernelType === "notebook" || ext === ".ipynb") {
+      try {
+        const parsedNb: unknown = JSON.parse(scriptBuf.toString("utf8"));
+        if (!parsedNb || typeof parsedNb !== "object" || Array.isArray(parsedNb)) {
+          return { ok: false, status: 400, error: "Invalid .ipynb notebook JSON" };
+        }
+      } catch {
+        return { ok: false, status: 400, error: "Invalid .ipynb notebook JSON" };
+      }
+    }
+    const codeFile = path.posix.basename(scriptFile);
+    return {
+      ok: true,
+      codeFile,
+      codeContent: scriptBuf,
+      kernelType,
+      language,
+      mode: kernelType === "notebook" ? "direct_notebook" : "direct_script",
+      bundledFiles: [codeFile],
+      hasArchive: false,
+      datasetSources: dsRes.items,
+      competitionSources: compRes.items,
+      kernelSources: kernRes.items,
+      modelSources: modRes.items,
+      enableInternet,
+      ...(timeoutSec ? { timeoutSec } : {}),
+    };
+  }
+
+  const combinedFiles: Array<{ path: string; buf: Buffer }> = [...parsedFiles];
+  if (scriptFile && scriptBuf !== null && !combinedFiles.some((f) => f.path === scriptFile)) {
+    combinedFiles.push({ path: scriptFile, buf: scriptBuf });
+  }
+
+  const wrapperSource = buildKaggleWrapperScript({
+    command,
+    scriptFile,
+    scriptArgs,
+    files: combinedFiles,
+    archiveBase64: archiveBase64Clean,
+  });
+
+  return {
+    ok: true,
+    codeFile: "run_job.py",
+    codeContent: Buffer.from(wrapperSource, "utf8"),
+    kernelType: "script",
+    language: "python",
+    mode: "wrapper",
+    bundledFiles: combinedFiles.map((f) => f.path),
+    hasArchive: Boolean(archiveBase64Clean),
+    datasetSources: dsRes.items,
+    competitionSources: compRes.items,
+    kernelSources: kernRes.items,
+    modelSources: modRes.items,
+    enableInternet,
+    ...(timeoutSec ? { timeoutSec } : {}),
+  };
+}
+
 // --- Submit, List, Status, Logs, Pull ---
 
 export function kagglePs(stateDir: string): KaggleJobRecord[] {
@@ -735,29 +1421,28 @@ export function kagglePs(stateDir: string): KaggleJobRecord[] {
 
 export async function kaggleSubmit(
   stateDir: string,
-  {
-    command,
-    card = "t4x2",
-    name = "",
-    kaggleBin = "",
-  }: { command: string; card?: string; name?: string; kaggleBin?: string }
+  input: KaggleSubmitInput & { kaggleBin?: string }
 ): Promise<ActionResponse> {
-  const accounts = listKaggleAccounts(stateDir);
-  if (accounts.length === 0) {
-    return {
-      ok: false,
-      status: 400,
-      error: "No Kaggle accounts configured. Run `compute account login kaggle <name>`.",
-    };
-  }
+  const acctRes = resolveKaggleAccountList(stateDir, input.account);
+  if (!acctRes.ok) return acctRes;
 
-  const accel = parseKaggleAccel(card);
+  const payload = prepareKaggleKernelPayload(input);
+  if (!payload.ok) return payload;
+
+  const accel = parseKaggleAccel(input.card || "t4x2");
   const ts = new Date().toISOString().replace(/[-:T]/g, "").slice(4, 14);
-  const baseSlug = (name || `cgw-sh-${ts}`).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-|-$/g, "");
-  const slug = `cgw-${baseSlug}`.slice(0, 48);
+  const defaultPrefix = input.script_file
+    ? path.posix.basename(input.script_file, path.posix.extname(input.script_file))
+    : "sh";
+  const baseSlug = (input.name || `${defaultPrefix}-${ts}`)
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || `job-${ts}`;
+  const slug = (baseSlug.startsWith("cgw-") ? baseSlug : `cgw-${baseSlug}`).slice(0, 48).replace(/-+$/, "");
 
+  const kaggleBin = input.kaggleBin || "";
   let lastErr = "No healthy Kaggle account available";
-  for (const acct of accounts) {
+  for (const acct of acctRes.accounts) {
     const username = readKaggleUsername(stateDir, acct);
     if (!username) {
       lastErr = `Account '${acct}' missing username in credentials`;
@@ -766,36 +1451,29 @@ export async function kaggleSubmit(
 
     const staging = fs.mkdtempSync(path.join(os.tmpdir(), "compute-kaggle-"));
     try {
-      const b64 = Buffer.from(command, "utf8").toString("base64");
-      const pyScript = [
-        "import base64, subprocess, sys",
-        `cmd = base64.b64decode("${b64}").decode("utf-8")`,
-        'print(f"[compute-kaggle] running: {cmd}", flush=True)',
-        "r = subprocess.run(cmd, shell=True)",
-        "sys.exit(r.returncode)",
-      ].join("\n");
-      fs.writeFileSync(path.join(staging, "run_job.py"), pyScript, "utf8");
+      fs.writeFileSync(path.join(staging, payload.codeFile), payload.codeContent);
 
       const kernelRef = `${username}/${slug}`;
       const metadata = {
         id: kernelRef,
         title: slug.replace(/-/g, " "),
-        code_file: "run_job.py",
-        language: "python",
-        kernel_type: "script",
+        code_file: payload.codeFile,
+        language: payload.language,
+        kernel_type: payload.kernelType,
         is_private: "true",
         enable_gpu: accel.enableGpu ? "true" : "false",
         enable_tpu: accel.enableTpu ? "true" : "false",
-        enable_internet: "true",
-        dataset_sources: [],
-        competition_sources: [],
-        kernel_sources: [],
-        model_sources: [],
+        enable_internet: payload.enableInternet ? "true" : "false",
+        dataset_sources: payload.datasetSources,
+        competition_sources: payload.competitionSources,
+        kernel_sources: payload.kernelSources,
+        model_sources: payload.modelSources,
       };
       fs.writeFileSync(path.join(staging, "kernel-metadata.json"), JSON.stringify(metadata, null, 2), "utf8");
 
       const pushArgs = ["kernels", "push", "-p", staging];
       if (accel.cliValue) pushArgs.push("--accelerator", accel.cliValue);
+      if (payload.timeoutSec) pushArgs.push("-t", String(payload.timeoutSec));
 
       const r = await execKaggle(stateDir, acct, pushArgs, { kaggleBin, timeoutMs: 90_000 });
       if (r.ok) {
@@ -808,10 +1486,20 @@ export async function kaggleSubmit(
           accel: accel.canonical,
           status: "QUEUED",
           created_at: new Date().toISOString(),
+          code_file: payload.codeFile,
+          kernel_type: payload.kernelType,
+          ...(payload.datasetSources.length > 0 ? { dataset_sources: payload.datasetSources } : {}),
         };
         jobs[slug] = rec;
         saveKaggleJobs(stateDir, jobs);
-        return { ok: true, ...rec, output: r.stdout };
+        return {
+          ok: true,
+          ...rec,
+          mode: payload.mode,
+          bundled_files: payload.bundledFiles,
+          has_archive: payload.hasArchive,
+          output: r.stdout,
+        };
       }
       lastErr = (r.stderr || r.stdout || `exit ${r.code}`).slice(0, 260);
     } finally {
@@ -892,4 +1580,272 @@ export async function kagglePull(
     kaggleBin,
     timeoutMs: 60_000,
   });
+}
+
+// --- Dataset Search, Files, and Download Helpers ---
+
+export function listDownloadedFiles(
+  rootDir: string,
+  maxEntries = 500
+): Array<{ path: string; size_bytes: number }> {
+  if (!fs.existsSync(rootDir)) return [];
+  const results: Array<{ path: string; size_bytes: number }> = [];
+  const realRoot = fs.realpathSync(rootDir);
+
+  const walk = (dir: string, relPrefix: string): void => {
+    if (results.length >= maxEntries) return;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (results.length >= maxEntries) return;
+      const full = path.join(dir, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isSymbolicLink()) continue;
+      if (ent.isDirectory()) {
+        try {
+          const rp = fs.realpathSync(full);
+          if (rp !== realRoot && !rp.startsWith(realRoot + path.sep)) continue;
+        } catch {
+          continue;
+        }
+        walk(full, rel);
+      } else if (ent.isFile()) {
+        try {
+          const st = fs.statSync(full);
+          results.push({ path: rel, size_bytes: st.size });
+        } catch {
+          // skip vanished file
+        }
+      }
+    }
+  };
+
+  walk(rootDir, "");
+  return results;
+}
+
+export async function kaggleDatasetsSearch(
+  stateDir: string,
+  input: KaggleDatasetSearchInput & { kaggleBin?: string } = {}
+): Promise<ActionResponse> {
+  const acctRes = resolveKaggleAccountList(stateDir, input.account);
+  if (!acctRes.ok) return acctRes;
+
+  const args: string[] = ["datasets", "list", "-v"];
+
+  if (input.search !== undefined && String(input.search).trim()) {
+    const q = String(input.search).replace(/[\0\r\n]+/g, " ").trim();
+    if (q) args.push(`--search=${q}`);
+  }
+  if (input.user !== undefined && String(input.user).trim()) {
+    const u = String(input.user).trim();
+    if (!KAGGLE_USER_RE.test(u)) {
+      return { ok: false, status: 400, error: `Invalid Kaggle user '${u}'` };
+    }
+    args.push("--user", u);
+  }
+  if (input.mine) {
+    args.push("--mine");
+  }
+  if (input.sort_by !== undefined && String(input.sort_by).trim()) {
+    const s = String(input.sort_by).trim().toLowerCase();
+    if (!VALID_SORT_BY.has(s)) {
+      return { ok: false, status: 400, error: "sort_by must be one of: hottest, votes, updated, active" };
+    }
+    args.push("--sort-by", s);
+  }
+  if (input.file_type !== undefined && String(input.file_type).trim()) {
+    const ft = VALID_FILE_TYPES[String(input.file_type).trim().toLowerCase()];
+    if (!ft) {
+      return { ok: false, status: 400, error: "file_type must be one of: all, csv, sqlite, json, bigQuery" };
+    }
+    args.push("--file-type", ft);
+  }
+  if (input.license !== undefined && String(input.license).trim()) {
+    const lic = String(input.license).trim().toLowerCase();
+    if (!VALID_LICENSES.has(lic)) {
+      return { ok: false, status: 400, error: "license must be one of: all, cc, gpl, odb, other" };
+    }
+    args.push("--license", lic);
+  }
+  if (input.tags !== undefined && input.tags !== null) {
+    const rawTags = Array.isArray(input.tags) ? input.tags : String(input.tags).split(",");
+    const cleanTags: string[] = [];
+    for (const t of rawTags) {
+      const s = String(t || "").trim();
+      if (!s) continue;
+      if (!KAGGLE_TAG_RE.test(s)) {
+        return { ok: false, status: 400, error: `Invalid Kaggle tag '${s}'` };
+      }
+      cleanTags.push(s);
+    }
+    if (cleanTags.length > 0) args.push("--tags", cleanTags.join(","));
+  }
+  if (input.min_size !== undefined && input.min_size !== null) {
+    const n = Number(input.min_size);
+    if (!Number.isFinite(n) || n < 0) {
+      return { ok: false, status: 400, error: "min_size must be a non-negative number of bytes" };
+    }
+    args.push("--min-size", String(Math.round(n)));
+  }
+  if (input.max_size !== undefined && input.max_size !== null) {
+    const n = Number(input.max_size);
+    if (!Number.isFinite(n) || n < 0) {
+      return { ok: false, status: 400, error: "max_size must be a non-negative number of bytes" };
+    }
+    args.push("--max-size", String(Math.round(n)));
+  }
+  if (input.page !== undefined && input.page !== null) {
+    const p = Number(input.page);
+    if (!Number.isFinite(p) || p < 1 || p > 1000) {
+      return { ok: false, status: 400, error: "page must be between 1 and 1000" };
+    }
+    args.push("-p", String(Math.round(p)));
+  }
+  if (input.page_size !== undefined && input.page_size !== null) {
+    const ps = Number(input.page_size);
+    if (!Number.isFinite(ps) || ps < 1 || ps > 200) {
+      return { ok: false, status: 400, error: "page_size must be between 1 and 200" };
+    }
+    args.push("--page-size", String(Math.round(ps)));
+  }
+  if (input.page_token !== undefined && String(input.page_token).trim()) {
+    const pt = String(input.page_token).replace(/[\0\r\n]+/g, "").trim();
+    if (pt) args.push(`--page-token=${pt}`);
+  }
+
+  const kaggleBin = input.kaggleBin || "";
+  let lastErr = "No healthy Kaggle account available";
+  for (const acct of acctRes.accounts) {
+    const r = await execKaggle(stateDir, acct, args, { kaggleBin, timeoutMs: 30_000 });
+    if (r.ok) {
+      const parsed = parseKaggleDatasetsCsv(r.stdout);
+      return {
+        ok: true,
+        account: acct,
+        count: parsed.datasets.length,
+        datasets: parsed.datasets,
+        ...(parsed.next_page_token ? { next_page_token: parsed.next_page_token } : {}),
+      };
+    }
+    lastErr = (r.stderr || r.stdout || `exit ${r.code}`).slice(0, 260);
+  }
+  return { ok: false, status: 400, error: lastErr };
+}
+
+export async function kaggleDatasetFiles(
+  stateDir: string,
+  input: KaggleDatasetFilesInput & { kaggleBin?: string }
+): Promise<ActionResponse> {
+  const valid = validateKaggleDatasetRef(input.dataset || "");
+  if (!valid.ok) return { ok: false, status: 400, error: valid.error };
+
+  const acctRes = resolveKaggleAccountList(stateDir, input.account);
+  if (!acctRes.ok) return acctRes;
+
+  const args: string[] = ["datasets", "files", "-v", valid.ref];
+  if (input.page_size !== undefined && input.page_size !== null) {
+    const ps = Number(input.page_size);
+    if (!Number.isFinite(ps) || ps < 1 || ps > 200) {
+      return { ok: false, status: 400, error: "page_size must be between 1 and 200" };
+    }
+    args.push("--page-size", String(Math.round(ps)));
+  }
+  if (input.page_token !== undefined && String(input.page_token).trim()) {
+    const pt = String(input.page_token).replace(/[\0\r\n]+/g, "").trim();
+    if (pt) args.push(`--page-token=${pt}`);
+  }
+
+  const kaggleBin = input.kaggleBin || "";
+  let lastErr = "No healthy Kaggle account available";
+  for (const acct of acctRes.accounts) {
+    const r = await execKaggle(stateDir, acct, args, { kaggleBin, timeoutMs: 30_000 });
+    if (r.ok) {
+      const parsed = parseKaggleDatasetFilesCsv(r.stdout);
+      return {
+        ok: true,
+        account: acct,
+        dataset: valid.ref,
+        count: parsed.files.length,
+        files: parsed.files,
+        ...(parsed.next_page_token ? { next_page_token: parsed.next_page_token } : {}),
+      };
+    }
+    lastErr = (r.stderr || r.stdout || `exit ${r.code}`).slice(0, 260);
+  }
+  const is404 = /\b404\b|not found/i.test(lastErr);
+  return { ok: false, status: is404 ? 404 : 400, dataset: valid.ref, error: lastErr };
+}
+
+export async function kaggleDatasetDownload(
+  stateDir: string,
+  {
+    dataset,
+    destDir,
+    file = "",
+    unzip = false,
+    force = false,
+    account = "",
+    timeoutMs = 180_000,
+    kaggleBin = "",
+  }: {
+    dataset: string;
+    destDir: string;
+    file?: string;
+    unzip?: boolean;
+    force?: boolean;
+    account?: string;
+    timeoutMs?: number;
+    kaggleBin?: string;
+  }
+): Promise<ActionResponse> {
+  const valid = validateKaggleDatasetRef(dataset);
+  if (!valid.ok) return { ok: false, status: 400, error: valid.error };
+
+  let safeFile = "";
+  if (file && String(file).trim()) {
+    const norm = normalizeSafeRelativePath(String(file));
+    if (!norm || norm.startsWith("-")) {
+      return { ok: false, status: 400, error: `Invalid dataset file name '${file}'` };
+    }
+    safeFile = norm;
+  }
+
+  const acctRes = resolveKaggleAccountList(stateDir, account);
+  if (!acctRes.ok) return acctRes;
+
+  fs.mkdirSync(destDir, { recursive: true, mode: 0o700 });
+
+  const args: string[] = ["datasets", "download", valid.ref, "-p", destDir, "-q"];
+  if (safeFile) args.push(`--file-name=${safeFile}`);
+  if (unzip) args.push("--unzip");
+  if (force) args.push("--force");
+
+  let lastErr = "No healthy Kaggle account available";
+  for (const acct of acctRes.accounts) {
+    const r = await execKaggle(stateDir, acct, args, {
+      kaggleBin,
+      timeoutMs,
+      retries: 1,
+    });
+    if (r.ok) {
+      const files = listDownloadedFiles(destDir);
+      return {
+        ok: true,
+        account: acct,
+        dataset: valid.ref,
+        output_dir: destDir,
+        unzipped: Boolean(unzip),
+        files,
+        ...(r.stdout ? { output: r.stdout } : {}),
+      };
+    }
+    lastErr = (r.stderr || r.stdout || `exit ${r.code}`).slice(0, 260);
+  }
+  const is404 = /\b404\b|not found/i.test(lastErr);
+  return { ok: false, status: is404 ? 404 : 400, dataset: valid.ref, error: lastErr };
 }
