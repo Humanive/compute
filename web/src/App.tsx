@@ -15,6 +15,7 @@ import {
 import { DEMO_ME } from "./demo";
 import { LANGS, type MessageKey } from "./i18n";
 import { useI18n } from "./i18n-context";
+import { applyManageMutation, applyResourcesMutation, type ManageCache, type ManageMutation } from "./manageCache";
 import { ConnectPage } from "./pages/ConnectPage";
 import { FeedbackPage } from "./pages/FeedbackPage";
 import { JobsPage } from "./pages/JobsPage";
@@ -69,25 +70,30 @@ export function App() {
       return null;
     }
   });
-  const setInv = useCallback((v: ResourcesResponse | null) => {
-    setInvState(v);
-    try {
-      if (v) sessionStorage.setItem("compute.inv", JSON.stringify(v));
-      else sessionStorage.removeItem("compute.inv");
-    } catch {
-      // ignore
-    }
-  }, []);
+  const setInv = useCallback(
+    (next: ResourcesResponse | null | ((prev: ResourcesResponse | null) => ResourcesResponse | null)) => {
+      setInvState((prev) => {
+        const value = typeof next === "function" ? next(prev) : next;
+        try {
+          if (value) sessionStorage.setItem("compute.inv", JSON.stringify(value));
+          else sessionStorage.removeItem("compute.inv");
+        } catch {
+          // ignore
+        }
+        return value;
+      });
+    },
+    []
+  );
   const [jobs, setJobs] = useState<ComputeListResponse | null>(null);
-  const [manageCache, setManageCache] = useState<{
-    hosts: HostItem[];
-    colab: ColabAccount[];
-    kaggle: KaggleAccount[];
-  } | null>(null);
+  const [manageCache, setManageCache] = useState<ManageCache | null>(null);
   const [feedbackCache, setFeedbackCache] = useState<{
     items: FeedbackItem[];
     repo: string;
   } | null>(null);
+  const invSeqRef = useRef(0);
+  const jobsSeqRef = useRef(0);
+  const managePrewarmSeqRef = useRef(0);
 
   // toast
   const [toastState, setToastState] = useState<{ msg: string; bad: boolean } | null>(null);
@@ -160,25 +166,59 @@ export function App() {
   // background pre-warm on login so every tab switches in 0ms
   useEffect(() => {
     if (!me) return;
+    const invSeq = ++invSeqRef.current;
     api
       .call<ResourcesResponse>("GET", "/v1/resources")
-      .then((d) => setInv(d))
+      .then((d) => {
+        if (invSeq === invSeqRef.current) setInv(d);
+      })
       .catch(() => {});
+    const jobsSeq = ++jobsSeqRef.current;
     api
       .call<ComputeListResponse>("GET", "/v1/compute")
-      .then((d) => setJobs(d))
+      .then((d) => {
+        if (jobsSeq === jobsSeqRef.current) setJobs(d);
+      })
       .catch(() => {});
+    const manageSeq = ++managePrewarmSeqRef.current;
     Promise.all([
       api.call<{ hosts?: HostItem[] }>("GET", "/v1/hosts"),
       api.call<{ colab?: ColabAccount[]; kaggle?: KaggleAccount[] }>("GET", "/v1/accounts"),
     ])
-      .then(([h, a]) => setManageCache({ hosts: h.hosts || [], colab: a.colab || [], kaggle: a.kaggle || [] }))
+      .then(([h, a]) => {
+        if (manageSeq === managePrewarmSeqRef.current) {
+          setManageCache({ hosts: h.hosts || [], colab: a.colab || [], kaggle: a.kaggle || [] });
+        }
+      })
       .catch(() => {});
     api
       .call<{ items?: FeedbackItem[]; repo?: string }>("GET", "/v1/feedback")
       .then((r) => setFeedbackCache({ items: r.items || [], repo: r.repo || "Humanive/compute" }))
       .catch(() => {});
-  }, [me, api]);
+  }, [me, api, setInv]);
+
+  const handleManageMutated = useCallback(
+    (mutation: ManageMutation) => {
+      managePrewarmSeqRef.current += 1;
+      setManageCache((prev) => applyManageMutation(prev, mutation));
+      setInv((prev) => applyResourcesMutation(prev, mutation));
+      const invSeq = ++invSeqRef.current;
+      api
+        .call<ResourcesResponse>("GET", "/v1/resources")
+        .then((d) => {
+          if (invSeq === invSeqRef.current) setInv(d);
+        })
+        .catch(() => {});
+      const jobsSeq = ++jobsSeqRef.current;
+      api
+        .call<ComputeListResponse>("GET", "/v1/compute")
+        .then((d) => {
+          if (jobsSeq === jobsSeqRef.current) setJobs(d);
+        })
+        .catch(() => {});
+    },
+    [api, setInv]
+  );
 
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
@@ -433,11 +473,7 @@ export function App() {
             inv={inv}
             cache={manageCache}
             setCache={setManageCache}
-            invalidateCaches={() => {
-              setInv(null);
-              setJobs(null);
-              setManageCache(null);
-            }}
+            onMutated={handleManageMutated}
             toast={toast}
           />
         )}

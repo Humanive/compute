@@ -8,6 +8,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { authenticateBearer, createKey, isProviderAllowed, listKeys, revokeKey } from "../src/auth.js";
+import { gatewayCache, SwrCache } from "../src/cache.js";
 import {
   colabGrab,
   colabTokenPath,
@@ -52,7 +53,9 @@ import {
   pullComputeOutput,
   recordOwnership,
   redactSecrets,
+  removePoolAccount,
   removeSshProvider,
+  renamePoolAccount,
   resolveSshTarget,
   startColabLogin,
   submitFeedback,
@@ -2874,5 +2877,264 @@ test("Web Console provides SVG favicon (including /favicon.ico fallback) and com
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(stateDir, { recursive: true, force: true });
     fs.rmSync(webDistDir, { recursive: true, force: true });
+  }
+});
+
+test("SwrCache.delete evicts exact key only and guards against stale in-flight writes (#26)", async () => {
+  const cache = new SwrCache();
+  let callsFoo = 0;
+  let callsFoo2 = 0;
+
+  const r1 = await cache.getOrFetch(
+    "colab:/s:status:foo",
+    async () => ({ n: ++callsFoo }),
+    { ttlMs: 60_000 }
+  );
+  const r2 = await cache.getOrFetch(
+    "colab:/s:status:foo2",
+    async () => ({ n: ++callsFoo2 }),
+    { ttlMs: 60_000 }
+  );
+  assert.equal(r1.value.n, 1);
+  assert.equal(r2.value.n, 1);
+
+  // Exact delete must evict "foo" without touching prefix-sharing "foo2"
+  cache.delete("colab:/s:status:foo");
+
+  const r2Cached = await cache.getOrFetch(
+    "colab:/s:status:foo2",
+    async () => ({ n: ++callsFoo2 }),
+    { ttlMs: 60_000 }
+  );
+  assert.equal(r2Cached.cached, true);
+  assert.equal(callsFoo2, 1);
+
+  const r1Fresh = await cache.getOrFetch(
+    "colab:/s:status:foo",
+    async () => ({ n: ++callsFoo }),
+    { ttlMs: 60_000 }
+  );
+  assert.equal(r1Fresh.cached, false);
+  assert.equal(callsFoo, 2);
+
+  // In-flight fetch started before delete must not repopulate cache after delete
+  cache.delete("colab:/s:status:foo");
+  let resolveSlow!: (v: { n: number }) => void;
+  const slowPromise = cache.getOrFetch(
+    "colab:/s:status:foo",
+    () =>
+      new Promise<{ n: number }>((resolve) => {
+        resolveSlow = resolve;
+      }),
+    { ttlMs: 60_000 }
+  );
+  cache.delete("colab:/s:status:foo");
+  resolveSlow({ n: 999 });
+  await slowPromise;
+
+  let freshAfterDelete = 0;
+  const rAfter = await cache.getOrFetch(
+    "colab:/s:status:foo",
+    async () => ({ n: ++freshAfterDelete }),
+    { ttlMs: 60_000 }
+  );
+  assert.equal(rAfter.cached, false);
+  assert.equal(rAfter.value.n, 1);
+});
+
+test("removePoolAccount and renamePoolAccount evict only affected account cache entries (#26)", async () => {
+  const stateDir = mkTmpDir();
+  try {
+    const cfg = loadComputeConfig(stateDir);
+    const admin: Principal = { key_id: "k1", user: "admin", role: "admin", allowed_providers: ["*"] };
+    for (const name of ["acct1", "acct2", "acct3"]) {
+      const dir = path.join(stateDir, "accounts", "colab", name);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "token.json"), "{}");
+      await gatewayCache.getOrFetch(
+        `colab:${stateDir}:status:${name}`,
+        async () => ({ name, ok: true, balance_cu: 100 }),
+        { ttlMs: 60_000 }
+      );
+    }
+
+    // Remove acct1 -> only acct1 is evicted; acct2 and acct3 remain cached
+    const rm = removePoolAccount(cfg, { kind: "colab", account: "acct1" }, admin);
+    assert.equal(rm.ok, true);
+    let probed1 = 0;
+    let probed2 = 0;
+    const res1 = await gatewayCache.getOrFetch(
+      `colab:${stateDir}:status:acct1`,
+      async () => ({ name: "acct1", n: ++probed1 }),
+      { ttlMs: 60_000 }
+    );
+    const res2 = await gatewayCache.getOrFetch(
+      `colab:${stateDir}:status:acct2`,
+      async () => ({ name: "acct2", n: ++probed2 }),
+      { ttlMs: 60_000 }
+    );
+    assert.equal(res1.cached, false);
+    assert.equal(probed1, 1);
+    assert.equal(res2.cached, true);
+    assert.equal(probed2, 0);
+
+    // Rename acct2 -> acct2_new evicts acct2 while leaving acct3 cached
+    const rn = renamePoolAccount(cfg, { kind: "colab", account: "acct2", new_name: "acct2_new" }, admin);
+    assert.equal(rn.ok, true);
+    let probed3 = 0;
+    const res2After = await gatewayCache.getOrFetch(
+      `colab:${stateDir}:status:acct2`,
+      async () => ({ name: "acct2", n: ++probed2 }),
+      { ttlMs: 60_000 }
+    );
+    const res3 = await gatewayCache.getOrFetch(
+      `colab:${stateDir}:status:acct3`,
+      async () => ({ name: "acct3", n: ++probed3 }),
+      { ttlMs: 60_000 }
+    );
+    assert.equal(res2After.cached, false);
+    assert.equal(res3.cached, true);
+    assert.equal(probed3, 0);
+  } finally {
+    gatewayCache.invalidate(`colab:${stateDir}:`);
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test("Web Console avoids blank/empty flash after adding, deleting, or renaming resources (#26)", async () => {
+  const ts = await import("typescript");
+  const webRoot = fileURLToPath(new URL("../../web", import.meta.url));
+  const manageCacheSrc = fs.readFileSync(path.join(webRoot, "src/manageCache.ts"), "utf8");
+  const appTsx = fs.readFileSync(path.join(webRoot, "src/App.tsx"), "utf8");
+  const manageTsx = fs.readFileSync(path.join(webRoot, "src/pages/ManagePage.tsx"), "utf8");
+  const keysTsx = fs.readFileSync(path.join(webRoot, "src/components/KeysPanel.tsx"), "utf8");
+  const resourcesTsx = fs.readFileSync(path.join(webRoot, "src/pages/ResourcesPage.tsx"), "utf8");
+  const jobsTsx = fs.readFileSync(path.join(webRoot, "src/pages/JobsPage.tsx"), "utf8");
+
+  const tmpDir = mkTmpDir();
+  try {
+    const js = ts.transpileModule(manageCacheSrc, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const modFile = path.join(tmpDir, "manageCache.mjs");
+    fs.writeFileSync(modFile, js);
+
+    type TestManageCache = {
+      hosts: Array<{ id: string; provider: string; host: string; description?: string }>;
+      colab: Array<{ name: string; balance_cu?: number }>;
+      kaggle: Array<{ name: string; username?: string }>;
+    };
+    type TestResources = {
+      ok: boolean;
+      observed_at: string;
+      providers: Array<{
+        provider: string;
+        type: string;
+        status: string;
+        accounts?: Array<{ name: string; balance_cu?: number; username?: string }>;
+        active_sessions?: Array<{ session: string; account?: string }>;
+      }>;
+    };
+
+    const mod = (await import(`file://${modFile}`)) as {
+      isInitialLoading: <T>(data: T | null, error: string | null) => boolean;
+      applyManageMutation: (cache: TestManageCache | null, mutation: unknown) => TestManageCache | null;
+      applyResourcesMutation: (inv: TestResources | null, mutation: unknown) => TestResources | null;
+    };
+
+    // 1. Initial-loading invariant: null cache with no error is ALWAYS loading, never empty state
+    assert.equal(mod.isInitialLoading(null, null), true);
+    assert.equal(mod.isInitialLoading(null, "boom"), false);
+    assert.equal(mod.isInitialLoading({ hosts: [], colab: [], kaggle: [] }, null), false);
+
+    // 2. Mutations preserve untouched entries and never reset cache to null
+    assert.equal(mod.applyManageMutation(null, { kind: "remove_host", id: "h1" }), null);
+
+    let cache: TestManageCache = {
+      hosts: [{ id: "h1", provider: "ssh:h1", host: "box1" }, { id: "h2", provider: "ssh:h2", host: "box2" }],
+      colab: [{ name: "c1", balance_cu: 100 }, { name: "c2", balance_cu: 200 }],
+      kaggle: [{ name: "k1", username: "u1" }],
+    };
+
+    cache = mod.applyManageMutation(cache, { kind: "remove_account", accountKind: "colab", account: "c1" })!;
+    assert.deepEqual(cache.colab.map((a) => a.name), ["c2"]);
+    assert.equal(cache.hosts.length, 2);
+    assert.equal(cache.kaggle.length, 1);
+
+    cache = mod.applyManageMutation(cache, {
+      kind: "upsert_colab",
+      account: { name: "c3", balance_cu: 350 },
+    })!;
+    assert.deepEqual(cache.colab.map((a) => a.name), ["c2", "c3"]);
+
+    cache = mod.applyManageMutation(cache, {
+      kind: "rename_account",
+      accountKind: "colab",
+      account: "c2",
+      newName: "c2-renamed",
+    })!;
+    assert.deepEqual(cache.colab.map((a) => a.name), ["c2-renamed", "c3"]);
+
+    cache = mod.applyManageMutation(cache, { kind: "remove_host", id: "h1" })!;
+    assert.deepEqual(cache.hosts.map((h) => h.id), ["h2"]);
+
+    cache = mod.applyManageMutation(cache, {
+      kind: "upsert_host",
+      host: { id: "h3", provider: "ssh:h3", host: "box3" },
+    })!;
+    assert.deepEqual(cache.hosts.map((h) => h.id), ["h2", "h3"]);
+
+    // 3. Resources cache stays consistent without blanking to null
+    let inv: TestResources = {
+      ok: true,
+      observed_at: "2026-12-06T00:00:00.000Z",
+      providers: [
+        { provider: "ssh:h1", type: "ssh", status: "ready" },
+        { provider: "ssh:h2", type: "ssh", status: "ready" },
+        {
+          provider: "colab",
+          type: "colab-pool",
+          status: "ready",
+          accounts: [{ name: "c1", balance_cu: 100 }, { name: "c2", balance_cu: 200 }],
+          active_sessions: [{ session: "s1", account: "c2" }],
+        },
+        {
+          provider: "kaggle",
+          type: "kaggle-pool",
+          status: "ready",
+          accounts: [{ name: "k1", username: "u1" }],
+        },
+      ],
+    };
+    inv = mod.applyResourcesMutation(inv, { kind: "remove_host", id: "h1" })!;
+    assert.equal(inv.providers.some((p) => p.provider === "ssh:h1"), false);
+    assert.equal(inv.providers.some((p) => p.provider === "ssh:h2"), true);
+
+    inv = mod.applyResourcesMutation(inv, { kind: "remove_account", accountKind: "colab", account: "c1" })!;
+    const colabProv = inv.providers.find((p) => p.type === "colab-pool")!;
+    assert.deepEqual(colabProv.accounts?.map((a) => a.name), ["c2"]);
+
+    inv = mod.applyResourcesMutation(inv, {
+      kind: "rename_account",
+      accountKind: "colab",
+      account: "c2",
+      newName: "c2-renamed",
+    })!;
+    const colabRenamed = inv.providers.find((p) => p.type === "colab-pool")!;
+    assert.deepEqual(colabRenamed.accounts?.map((a) => a.name), ["c2-renamed"]);
+    assert.equal(colabRenamed.active_sessions?.[0]?.account, "c2-renamed");
+
+    // 4. Regression checks: no destructive cache nulling or forced full-pool refresh on manage mutations
+    assert.equal(appTsx.includes("invalidateCaches"), false);
+    assert.equal(appTsx.includes("applyManageMutation"), true);
+    assert.equal(appTsx.includes("applyResourcesMutation"), true);
+    assert.equal(manageTsx.includes("if (refresh || cache)"), false);
+    assert.equal(manageTsx.includes("isInitialLoading(cache, error)"), true);
+    assert.equal(manageTsx.includes("void load(false);"), true);
+    assert.equal(keysTsx.includes("isInitialLoading(keys, error)"), true);
+    assert.equal(resourcesTsx.includes("isInitialLoading(inv, error)"), true);
+    assert.equal(jobsTsx.includes("isInitialLoading(jobs, error)"), true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

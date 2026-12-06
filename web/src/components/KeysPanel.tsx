@@ -1,5 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n-context";
+import { isInitialLoading } from "../manageCache";
 import { buildOnboardingMarkdown } from "../onboarding";
 import type { ApiClient, KeyItem, Principal } from "../types";
 
@@ -47,12 +48,13 @@ export function KeysPanel({
   toast: (msg: string, bad?: boolean) => void;
 }) {
   const { lang, t, ago } = useI18n();
-  const [keys, setKeys] = useState<KeyItem[]>([]);
+  const [keys, setKeys] = useState<KeyItem[] | null>(null);
   const [vault, setVault] = useState<Record<string, string>>(loadMintedVault);
-  const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [showCreate, setShowCreate] = useState(false);
+  const loadSeqRef = useRef(0);
+  const showLoading = isInitialLoading(keys, error);
 
   // Create modal state
   const [user, setUser] = useState("");
@@ -63,15 +65,15 @@ export function KeysPanel({
   const [created, setCreated] = useState<CreatedKeyResponse | null>(null);
 
   async function load() {
+    const seq = ++loadSeqRef.current;
     setError(null);
-    setLoading(true);
     try {
       const r = await api.call<{ keys?: KeyItem[] }>("GET", "/v1/keys");
+      if (seq !== loadSeqRef.current) return;
       setKeys(r.keys || []);
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
     }
   }
 
@@ -93,8 +95,10 @@ export function KeysPanel({
       });
       setVault(saveMintedToken(r.key.id, r.key.token));
       setCreated(r.key);
+      const { token: _token, ...pubKey } = r.key;
+      setKeys((prev) => (prev ? [...prev, pubKey] : [pubKey]));
       toast(t("keys.createdToast", { user: r.key.user }));
-      await load();
+      void load();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -108,8 +112,9 @@ export function KeysPanel({
     if (!window.confirm(t("keys.confirmRole", { user: k.user, id: k.id, role: nextRoleLabel }))) return;
     try {
       await api.call("PATCH", `/v1/keys/${encodeURIComponent(k.id)}`, { role: nextRole });
+      setKeys((prev) => (prev ? prev.map((x) => (x.id === k.id ? { ...x, role: nextRole } : x)) : prev));
       toast(t("keys.updatedRole", { user: k.user, role: nextRoleLabel }));
-      await load();
+      void load();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     }
@@ -122,8 +127,12 @@ export function KeysPanel({
       setVault(saveMintedToken(r.key.id, r.key.token));
       setCreated(r.key);
       setShowCreate(true);
+      const { token: _token, ...pubKey } = r.key;
+      setKeys((prev) =>
+        prev ? prev.map((x) => (x.id === k.id ? { ...x, ...pubKey } : x)) : [pubKey]
+      );
       toast(t("keys.rotatedToast", { user: k.user }));
-      await load();
+      void load();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     }
@@ -134,8 +143,9 @@ export function KeysPanel({
     try {
       await api.call("DELETE", `/v1/keys/${encodeURIComponent(k.id)}`);
       setVault(removeMintedToken(k.id));
+      setKeys((prev) => (prev ? prev.filter((x) => x.id !== k.id) : prev));
       toast(t("keys.revokedToast", { user: k.user }));
-      await load();
+      void load();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     }
@@ -159,16 +169,17 @@ export function KeysPanel({
     setShowCreate(true);
   }
 
+  const keyList = keys || [];
   const origin = api.demo ? window.location.origin : api.base || window.location.origin;
   const q = query.trim().toLowerCase();
   const visibleKeys = q
-    ? keys.filter(
+    ? keyList.filter(
         (k) =>
           k.user.toLowerCase().includes(q) ||
           k.id.toLowerCase().includes(q) ||
           k.role.toLowerCase().includes(q)
       )
-    : keys;
+    : keyList;
 
   return (
     <>
@@ -176,7 +187,7 @@ export function KeysPanel({
         <header>
           <h3>{t("keys.title")}</h3>
           <div className="acts" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
-            {keys.length > 4 && (
+            {keyList.length > 4 && (
               <input
                 className="in manage-search"
                 value={query}
@@ -184,14 +195,14 @@ export function KeysPanel({
                 placeholder={t("keys.searchPlaceholder")}
               />
             )}
-            <span className="sub">{t("keys.activeCount", { n: visibleKeys.length })}</span>
+            {keys && <span className="sub">{t("keys.activeCount", { n: visibleKeys.length })}</span>}
             <button className="btn sm" type="button" onClick={openCreate}>
               {t("keys.createBtn")}
             </button>
           </div>
         </header>
 
-        {loading ? (
+        {showLoading ? (
           <div className="empty">
             <span className="spin" />
           </div>

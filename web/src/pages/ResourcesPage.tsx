@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useI18n } from "../i18n-context";
+import { isInitialLoading } from "../manageCache";
 import { gb, store, type ApiClient, type ProviderInventory, type ResourcesResponse } from "../types";
 
 type FilterKind = "all" | "ssh" | "colab" | "kaggle";
@@ -45,22 +46,20 @@ export function ResourcesPage({
   onNavigate: (tab: string) => void;
 }) {
   const { t, ago } = useI18n();
-  const [loading, setLoading] = useState(!inv);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<FilterKind>(() => (store.get("invFilter") as FilterKind) || "all");
+  const showLoading = isInitialLoading(inv, error);
 
   async function load(forceRefresh: boolean) {
     setError(null);
-    if (forceRefresh) setRefreshing(true);
-    else setLoading(true);
+    if (inv) setRefreshing(true);
     try {
       const data = await api.call<ResourcesResponse>("GET", "/v1/resources" + (forceRefresh ? "?refresh=1" : ""));
       setInv(data);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
       setRefreshing(false);
     }
   }
@@ -125,7 +124,7 @@ export function ResourcesPage({
         </div>
       )}
 
-      {loading && (
+      {showLoading && (
         <div className="block">
           <div className="empty">
             <span className="spin" />
@@ -133,7 +132,7 @@ export function ResourcesPage({
         </div>
       )}
 
-      {!loading && error && (
+      {!showLoading && error && (
         <div className="block">
           <div className="body">
             <div className="err">{error}</div>
@@ -141,7 +140,7 @@ export function ResourcesPage({
         </div>
       )}
 
-      {!loading && !error && providers.length === 0 && (
+      {!showLoading && !error && providers.length === 0 && (
         <div className="block">
           <div className="empty">
             {t("resources.empty")}
@@ -157,7 +156,7 @@ export function ResourcesPage({
         </div>
       )}
 
-      {!loading &&
+      {!showLoading &&
         !error &&
         visible.map((p) => {
           if (p.type === "ssh") return <SshBlock key={p.provider} p={p} />;

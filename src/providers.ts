@@ -615,7 +615,10 @@ export function renamePoolAccount(
     delete ownerMap[oldKey];
     saveOwnership(cfg.state_dir, ownerMap);
   }
-  gatewayCache.invalidate(`${kind}:${cfg.state_dir}:`);
+  const accountCacheKey = (name: string) =>
+    kind === "colab" ? `colab:${cfg.state_dir}:status:${name}` : `kaggle:${cfg.state_dir}:health:${name}`;
+  gatewayCache.delete(accountCacheKey(account));
+  gatewayCache.delete(accountCacheKey(nextName));
   return { ok: true, kind, old_name: account, account: nextName };
 }
 
@@ -644,7 +647,9 @@ export function removePoolAccount(
     delete ownerMap[ownKey];
     saveOwnership(cfg.state_dir, ownerMap);
   }
-  gatewayCache.invalidate(`${kind}:${cfg.state_dir}:`);
+  gatewayCache.delete(
+    kind === "colab" ? `colab:${cfg.state_dir}:status:${account}` : `kaggle:${cfg.state_dir}:health:${account}`
+  );
   return { ok: true, kind, removed: account };
 }
 
