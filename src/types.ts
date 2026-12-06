@@ -488,6 +488,8 @@ export interface PullInput {
   provider?: string;
   target?: string;
   file?: string | null;
+  remote_path?: string;
+  include_archive?: boolean;
 }
 
 export interface ReleaseInput {

@@ -1039,6 +1039,174 @@ export async function colabUploadArchive(
   }
 }
 
+export type ColabPullArchiveResult =
+  | {
+      ok: true;
+      provider: "colab";
+      session: string;
+      account: string;
+      remote_path: string;
+      kind: "file" | "directory";
+      name: string;
+      archiveBuf: Buffer;
+    }
+  | { ok: false; status: number; error: string };
+
+interface ColabPackMeta {
+  ok?: boolean;
+  status?: number;
+  error?: string;
+  resolved_path?: string;
+  kind?: "file" | "directory";
+  name?: string;
+  bytes?: number;
+}
+
+export async function colabPullArchive(
+  stateDir: string,
+  session: string,
+  remotePath: string,
+  { colabBin = "", maxBytes = 25 * 1024 * 1024 } = {}
+): Promise<ColabPullArchiveResult> {
+  const acct = findSessionAccount(stateDir, session);
+  if (!acct) {
+    return { ok: false, status: 404, error: `Colab session '${session}' not found in any account` };
+  }
+  const bin = findColabBin(colabBin);
+  const env = buildColabEnv(stateDir, acct);
+  const tmpArchive = path.join(os.tmpdir(), `compute-pull-${crypto.randomBytes(6).toString("hex")}.tar.gz`);
+  const remoteTmp = `/tmp/_compute_pull_${crypto.randomBytes(4).toString("hex")}.tar.gz`;
+  const b64Cfg = Buffer.from(
+    JSON.stringify({ remote_path: remotePath, remote_tmp: remoteTmp, max_bytes: maxBytes }),
+    "utf8"
+  ).toString("base64");
+
+  const packPy = [
+    "import base64, json, os, sys, tarfile",
+    `cfg = json.loads(base64.b64decode("${b64Cfg}").decode("utf-8"))`,
+    'raw_path = cfg["remote_path"]',
+    'out_tar = cfg["remote_tmp"]',
+    'max_bytes = int(cfg["max_bytes"])',
+    "p = os.path.expanduser(raw_path)",
+    "if not os.path.isabs(p):",
+    '    p = os.path.join("/content", p)',
+    "p = os.path.normpath(p)",
+    "if not os.path.exists(p):",
+    '    print("COMPUTE_PULL_META:" + json.dumps({"ok": False, "status": 404, "error": f"Remote path not found: {p}"}))',
+    "    sys.exit(0)",
+    'if p == "/":',
+    '    print("COMPUTE_PULL_META:" + json.dumps({"ok": False, "status": 400, "error": "Refusing to pull filesystem root \'/\'" }))',
+    "    sys.exit(0)",
+    'kind = "directory" if os.path.isdir(p) else "file"',
+    "name = os.path.basename(p)",
+    "class SizeLimitError(Exception):",
+    "    pass",
+    "class LimitedWriter:",
+    "    def __init__(self, f, limit):",
+    "        self.f = f",
+    "        self.limit = limit",
+    "        self.written = 0",
+    "    def write(self, b):",
+    "        self.written += len(b)",
+    "        if self.written > self.limit:",
+    "            raise SizeLimitError()",
+    "        return self.f.write(b)",
+    "    def flush(self):",
+    "        self.f.flush()",
+    "    def tell(self):",
+    "        return self.written",
+    "try:",
+    '    with open(out_tar, "wb") as raw_f:',
+    "        lw = LimitedWriter(raw_f, max_bytes)",
+    '        with tarfile.open(fileobj=lw, mode="w:gz") as tf:',
+    "            tf.add(p, arcname=name)",
+    "    size = os.path.getsize(out_tar)",
+    '    print("COMPUTE_PULL_META:" + json.dumps({"ok": True, "resolved_path": p, "kind": kind, "name": name, "bytes": size}))',
+    "except SizeLimitError:",
+    "    try:",
+    "        os.unlink(out_tar)",
+    "    except OSError:",
+    "        pass",
+    "    limit_mb = max(1, round(max_bytes / (1024 * 1024)))",
+    '    print("COMPUTE_PULL_META:" + json.dumps({"ok": False, "status": 413, "error": f"Download archive exceeds {limit_mb} MB limit"}))',
+    "except Exception as e:",
+    "    try:",
+    "        os.unlink(out_tar)",
+    "    except OSError:",
+    "        pass",
+    '    print("COMPUTE_PULL_META:" + json.dumps({"ok": False, "status": 400, "error": str(e)}))',
+  ].join("\n");
+
+  let remoteCreated = false;
+  try {
+    const pack = await runColabPython(bin, session, packPy, env, 90_000);
+    const metaLine = (pack.stdout || "")
+      .split(/\r?\n/)
+      .find((line) => line.startsWith("COMPUTE_PULL_META:"));
+    if (!metaLine) {
+      return {
+        ok: false,
+        status: 400,
+        error: pack.stderr || pack.stdout || "Failed to pack remote path on Colab",
+      };
+    }
+    let meta: ColabPackMeta;
+    try {
+      meta = JSON.parse(metaLine.slice("COMPUTE_PULL_META:".length)) as ColabPackMeta;
+    } catch {
+      return { ok: false, status: 400, error: "Invalid pack metadata from Colab session" };
+    }
+    if (!meta.ok) {
+      return {
+        ok: false,
+        status: typeof meta.status === "number" ? meta.status : 400,
+        error: meta.error || "Failed to pack remote path on Colab",
+      };
+    }
+    remoteCreated = true;
+
+    const dl = await execColab(bin, ["download", "-s", session, remoteTmp, tmpArchive], env, 120_000);
+    if (!dl.ok || !fs.existsSync(tmpArchive)) {
+      return { ok: false, status: 400, error: dl.stderr || dl.stdout || "colab download failed" };
+    }
+
+    const archiveBuf = fs.readFileSync(tmpArchive);
+    if (archiveBuf.length === 0) {
+      return { ok: false, status: 400, error: "Colab download returned an empty archive" };
+    }
+    if (archiveBuf.length > maxBytes) {
+      return {
+        ok: false,
+        status: 413,
+        error: `Download archive exceeds ${Math.max(1, Math.round(maxBytes / (1024 * 1024)))} MB limit`,
+      };
+    }
+
+    return {
+      ok: true,
+      provider: "colab",
+      session,
+      account: acct,
+      remote_path: meta.resolved_path || remotePath,
+      kind: meta.kind === "directory" ? "directory" : "file",
+      name: meta.name || path.posix.basename(meta.resolved_path || remotePath),
+      archiveBuf,
+    };
+  } finally {
+    try { fs.unlinkSync(tmpArchive); } catch {}
+    if (remoteCreated) {
+      const cleanupPy = [
+        "import os",
+        "try:",
+        `    os.unlink(${JSON.stringify(remoteTmp)})`,
+        "except OSError:",
+        "    pass",
+      ].join("\n");
+      await runColabPython(bin, session, cleanupPy, env, 15_000).catch(() => {});
+    }
+  }
+}
+
 // --- Relay Sync & Adopt + Hardware Verification ---
 
 function shellQuote(s: string): string {

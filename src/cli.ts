@@ -12,7 +12,7 @@ import path from "node:path";
 import process from "node:process";
 import readline from "node:readline/promises";
 import { createKey, listKeys, revokeKey } from "./auth.js";
-import { getStateDir } from "./providers.js";
+import { getStateDir, validateArchiveEntries } from "./providers.js";
 import { createComputeServer, warmGatewayCaches } from "./server.js";
 import type { ActionResponse, ResourceInventory, Role } from "./types.js";
 
@@ -29,7 +29,8 @@ Daily Compute:
   compute ps | list
   compute status <op_id | provider target>
   compute logs <job_id> [--tail N]
-  compute pull <job_id> [--file name]
+  compute pull | download <job_id> [--file name]
+  compute pull | download <ssh:id|colab> <remote_path> [local_path] [-t target] [-o local_path]
   compute release <session> [--provider colab]
   compute feedback <title...> [--body "..."] [--type bug|feature|gap|feedback] [--image <path>[,path2]] [--context "..."]
 
@@ -155,6 +156,87 @@ function loadClientConfig(flags: Record<string, FlagValue> = {}): {
 
 function expandHome(p: string): string {
   return p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p;
+}
+
+function extractPulledArchive(
+  archiveBase64: string,
+  localPathRaw: string | undefined,
+  kind: "file" | "directory",
+  entryName: string
+): string {
+  const archiveBuf = Buffer.from(archiveBase64, "base64");
+  if (archiveBuf.length === 0) {
+    throw new Error("Received empty archive from gateway");
+  }
+  const listOut = execFileSync("tar", ["-tzf", "-"], {
+    input: archiveBuf,
+    maxBuffer: 4 * 1024 * 1024,
+  }).toString("utf8");
+  const entries = listOut
+    .split(/\r?\n/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const valid = validateArchiveEntries(entries);
+  if (!valid.ok) {
+    throw new Error(valid.error);
+  }
+
+  const firstTop = entries[0].replace(/^\.\//, "").replace(/\/+$/, "").split("/")[0];
+  const candidateBase = path.basename(entryName || "");
+  const safeName =
+    candidateBase && candidateBase !== "." && candidateBase !== ".." ? candidateBase : firstTop;
+  if (!safeName || safeName === "." || safeName === "..") {
+    throw new Error("Unable to determine archive root name");
+  }
+
+  const trimmedDest = localPathRaw?.trim() || "";
+  const hasExplicitDest = Boolean(trimmedDest);
+  const trailingSlash = trimmedDest.endsWith("/") || trimmedDest.endsWith(path.sep);
+  const absDest = path.resolve(expandHome(trimmedDest || "."));
+  const destExists = fs.existsSync(absDest);
+  const destIsDir = destExists && fs.statSync(absDest).isDirectory();
+
+  if (kind === "directory" && destExists && !destIsDir) {
+    throw new Error(`Cannot extract directory into existing file: ${absDest}`);
+  }
+
+  if (!hasExplicitDest || destIsDir || trailingSlash) {
+    fs.mkdirSync(absDest, { recursive: true });
+    execFileSync("tar", ["-xzf", "-", "-C", absDest], {
+      input: archiveBuf,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    return path.join(absDest, safeName);
+  }
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "compute-pull-"));
+  try {
+    execFileSync("tar", ["-xzf", "-", "-C", tmpDir], {
+      input: archiveBuf,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    let extractedRoot = path.join(tmpDir, safeName);
+    if (!fs.existsSync(extractedRoot)) {
+      const fallbackEntry = entries.find((e) => !e.endsWith("/")) || entries[0];
+      const resolvedFallback = path.resolve(tmpDir, fallbackEntry);
+      if (!resolvedFallback.startsWith(tmpDir + path.sep)) {
+        throw new Error("Unsafe extracted archive path");
+      }
+      extractedRoot = resolvedFallback;
+    }
+    fs.mkdirSync(path.dirname(absDest), { recursive: true });
+    if (kind === "file") {
+      fs.copyFileSync(extractedRoot, absDest);
+      try {
+        fs.chmodSync(absDest, fs.statSync(extractedRoot).mode & 0o777);
+      } catch {}
+    } else {
+      fs.cpSync(extractedRoot, absDest, { recursive: true, verbatimSymlinks: true });
+    }
+    return absDest;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 }
 
 function sendHttpRequest(
@@ -771,15 +853,80 @@ async function main(): Promise<void> {
       out = await req("GET", `/v1/logs?${qs.toString()}`);
       break;
     }
-    case "pull": {
-      if (!pos[0]) throw new Error("Usage: compute pull <job_id> [--file name]");
+    case "pull":
+    case "download": {
+      const providerFlag = strFlag(flags, "provider");
+      const targetFlag = strFlag(flags, "t") || strFlag(flags, "target") || strFlag(flags, "s") || strFlag(flags, "session");
       const fileFlag = strFlag(flags, "file");
+      const outFlag = strFlag(flags, "o") || strFlag(flags, "out");
+
+      const first = pos[0];
+      if (!first && !providerFlag) {
+        throw new Error(
+          "Usage: compute pull <job_id> [--file name] OR compute pull <ssh:id|colab> <remote_path> [local_path] [-t target] [-o local_path]"
+        );
+      }
+
+      const isExplicitProvider =
+        !providerFlag &&
+        Boolean(
+          first === "kaggle" ||
+            first === "colab" ||
+            first === "ssh" ||
+            first?.startsWith("ssh:") ||
+            first?.startsWith("colab:")
+        );
+      const provider = providerFlag || (isExplicitProvider ? first : "kaggle");
+      const restPos = isExplicitProvider ? pos.slice(1) : pos;
+
+      if (provider === "kaggle") {
+        const jobId = targetFlag || restPos[0];
+        if (!jobId) throw new Error("Usage: compute pull <job_id> [--file name]");
+        const body: Record<string, unknown> = {
+          provider: "kaggle",
+          target: jobId,
+          ...(fileFlag ? { file: fileFlag } : {}),
+        };
+        out = await req("POST", "/v1/pull", body);
+        break;
+      }
+
+      if (provider === "colab" && !targetFlag) {
+        throw new Error("Usage: compute pull colab <remote_path> [local_path] -t <session>");
+      }
+      if (provider === "ssh" && !targetFlag) {
+        throw new Error(
+          "Usage: compute pull ssh:<id> <remote_path> [local_path] (or compute pull ssh <remote_path> [local_path] -t <id>)"
+        );
+      }
+
+      const remotePath = restPos[0] || fileFlag;
+      if (!remotePath) {
+        throw new Error(
+          "Usage: compute pull <ssh:id|colab> <remote_path> [local_path] [-t target] [-o local_path]"
+        );
+      }
+      const localPath = outFlag || restPos[1];
       const body: Record<string, unknown> = {
-        provider: "kaggle",
-        target: pos[0],
-        ...(fileFlag ? { file: fileFlag } : {}),
+        provider,
+        remote_path: remotePath,
+        include_archive: true,
+        ...(targetFlag ? { target: targetFlag } : {}),
+        ...(fileFlag && restPos[0] ? { file: fileFlag } : {}),
       };
-      out = await req("POST", "/v1/pull", body);
+      const pulled = await req<ActionResponse>("POST", "/v1/pull", body);
+      if (pulled && typeof pulled === "object" && typeof pulled.archive_base64 === "string") {
+        const savedTo = extractPulledArchive(
+          pulled.archive_base64,
+          localPath,
+          pulled.kind === "directory" ? "directory" : "file",
+          String(pulled.name || path.posix.basename(remotePath))
+        );
+        const { archive_base64: _discard, ...summary } = pulled;
+        out = { ...summary, saved_to: savedTo };
+      } else {
+        out = pulled;
+      }
       break;
     }
     case "release":
