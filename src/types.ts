@@ -154,6 +154,9 @@ export interface AsyncOpStarted {
   provider: string;
   owner: string | null;
   poll_with: string;
+  logs_with: string;
+  cancel_with: string;
+  watch?: boolean;
 }
 
 export interface ColabAttemptRecord {
@@ -176,6 +179,13 @@ export interface AsyncOpProgress {
   last_error?: string | null;
   fast_fallback?: boolean;
   fallback_cards?: string[];
+  watch?: boolean;
+  watch_round?: number;
+  watch_max_rounds?: number | null;
+  watch_interval_sec?: number;
+  watch_deadline?: string | null;
+  next_retry_at?: string | null;
+  wait_sec?: number | null;
   updated_at: string;
   attempts?: ColabAttemptRecord[];
 }
@@ -185,7 +195,7 @@ export interface AsyncOpState {
   kind: string;
   provider: string;
   owner: string | null;
-  status: "running" | "completed" | "failed";
+  status: "running" | "completed" | "failed" | "cancelled";
   started_at: string;
   updated_at?: string;
   finished_at: string | null;
@@ -453,6 +463,11 @@ export interface AcquireInput {
   retries?: number;
   retry_backoff_sec?: number;
   request_timeout_sec?: number;
+  // Polite watch mode for scarce Colab GPUs
+  watch?: boolean;
+  watch_interval_sec?: number;
+  watch_max_wait_sec?: number;
+  watch_max_rounds?: number;
   // Cross-provider match fields
   gpu?: string;
   min_vram_gb?: number;
@@ -575,9 +590,11 @@ export interface StatusInput {
 }
 
 export interface LogsInput {
+  op_id?: string;
   provider?: string;
   target?: string;
   tail?: number;
+  offset?: number;
 }
 
 export interface PullInput {

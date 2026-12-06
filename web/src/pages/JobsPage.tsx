@@ -1,5 +1,5 @@
-import { useEffect, useState } from "react";
-import { ago, type ApiClient, type ComputeListResponse } from "../types";
+import { useEffect, useRef, useState } from "react";
+import { ago, type ApiClient, type AsyncOpProgressInfo, type ComputeListResponse } from "../types";
 
 const G: Record<string, string> = { ssh: "g-live", colab: "g-ondemand", kaggle: "g-batch" };
 const STATUS_CN: Record<string, string> = {
@@ -102,16 +102,25 @@ export function JobsPage({
     ...(jobs?.async_ops || [])
       .slice()
       .reverse()
-      .map((o) => ({
-        key: "op:" + o.op_id,
-        k: o.provider.startsWith("ssh:") ? "ssh" : o.provider,
-        id: o.op_id,
-        spec: o.provider.replace(/^ssh:/, ""),
-        status: o.status,
-        who: o.owner,
-        when: o.started_at,
-        action: "op" as const,
-      })),
+      .map((o) => {
+        const p = o.progress;
+        const watchHint =
+          p?.watch && o.status === "running"
+            ? `watch #${p.watch_round || 1}${p.phase === "waiting" && p.wait_sec ? ` · ${p.wait_sec}s` : ""}`
+            : p?.phase && o.status === "running"
+              ? p.phase
+              : "";
+        return {
+          key: "op:" + o.op_id,
+          k: o.provider.startsWith("ssh:") ? "ssh" : o.provider,
+          id: o.op_id,
+          spec: [o.provider.replace(/^ssh:/, ""), p?.card || "", watchHint].filter(Boolean).join(" · "),
+          status: o.status,
+          who: o.owner,
+          when: o.started_at,
+          action: "op" as const,
+        };
+      }),
   ];
 
   rows.sort((a, b) => (/run|queue|pend/i.test(a.status) ? 0 : 1) - (/run|queue|pend/i.test(b.status) ? 0 : 1));
@@ -242,10 +251,29 @@ export function JobsPage({
       </div>
 
       {drawer && (
-        <JobDrawer api={api} kind={drawer.kind} id={drawer.id} onClose={() => setDrawer(null)} toast={toast} />
+        <JobDrawer
+          api={api}
+          kind={drawer.kind}
+          id={drawer.id}
+          onClose={() => setDrawer(null)}
+          onChanged={() => void load(true)}
+          toast={toast}
+        />
       )}
     </>
   );
+}
+
+interface OpLogsPayload {
+  ok?: boolean;
+  status?: string;
+  done?: boolean;
+  logs?: string;
+  stdout?: string;
+  next_offset?: number;
+  total_bytes?: number;
+  progress?: AsyncOpProgressInfo | null;
+  error?: string;
 }
 
 function JobDrawer({
@@ -253,12 +281,14 @@ function JobDrawer({
   kind,
   id,
   onClose,
+  onChanged,
   toast,
 }: {
   api: ApiClient;
   kind: "kaggle" | "op";
   id: string;
   onClose: () => void;
+  onChanged: () => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
   const [status, setStatus] = useState<string>("");
@@ -267,6 +297,20 @@ function JobDrawer({
   const [loading, setLoading] = useState(true);
   const [file, setFile] = useState("");
   const [pulling, setPulling] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
+  const [liveHint, setLiveHint] = useState<string>("");
+  const offsetRef = useRef<number>(0);
+  const preRef = useRef<HTMLPreElement | null>(null);
+
+  function formatProgressHint(p?: AsyncOpProgressInfo | null, st?: string): string {
+    if (!p || st !== "running") return "";
+    const parts: string[] = [];
+    if (p.watch) parts.push(`watch #${p.watch_round || 1}${p.watch_max_rounds ? `/${p.watch_max_rounds}` : ""}`);
+    if (p.phase) parts.push(p.phase);
+    if (p.account) parts.push(p.account);
+    if (p.wait_sec && p.phase === "waiting") parts.push(`${p.wait_sec}s`);
+    return parts.join(" · ");
+  }
 
   async function refresh() {
     setLoading(true);
@@ -284,22 +328,32 @@ function JobDrawer({
         );
         setOutput(lg.logs ?? lg.stdout ?? JSON.stringify(lg, null, 2));
       } else {
-        const st = await api.call<{ status?: string; result?: { stdout?: string; stderr?: string; code?: number }; exit_code?: number }>(
+        const lg = await api.call<OpLogsPayload>(
           "GET",
-          `/v1/status?op_id=${encodeURIComponent(id)}`,
+          `/v1/logs?op_id=${encodeURIComponent(id)}&tail=200`,
           undefined,
           { raw: true }
         );
-        setStatus(st.status || "");
-        const r = st.result;
-        if (r && (r.stdout !== undefined || r.stderr !== undefined)) {
-          setOutput(
-            [r.stdout || "", r.stderr ? `stderr:\n${r.stderr}` : "", `exit ${r.code ?? st.exit_code ?? "-"}`]
-              .filter(Boolean)
-              .join("\n")
-          );
+        if (lg.ok === false) {
+          throw new Error(lg.error || "无法读取日志");
+        }
+        const st = lg.status || "";
+        setStatus(st);
+        setLiveHint(formatProgressHint(lg.progress, st));
+        offsetRef.current = typeof lg.next_offset === "number" ? lg.next_offset : 0;
+        const text = lg.logs ?? lg.stdout ?? "";
+        if (text) {
+          setOutput(text);
+        } else if (st === "running") {
+          setOutput("等待实时日志输出…");
         } else {
-          setOutput(JSON.stringify(st, null, 2));
+          const full = await api.call<Record<string, unknown>>(
+            "GET",
+            `/v1/status?op_id=${encodeURIComponent(id)}`,
+            undefined,
+            { raw: true }
+          );
+          setOutput(JSON.stringify(full, null, 2));
         }
       }
     } catch (e) {
@@ -310,6 +364,7 @@ function JobDrawer({
   }
 
   useEffect(() => {
+    offsetRef.current = 0;
     void refresh();
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
@@ -318,6 +373,63 @@ function JobDrawer({
     return () => window.removeEventListener("keydown", onKey);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id, kind]);
+
+  useEffect(() => {
+    if (kind !== "op" || status !== "running") return;
+    let active = true;
+    const poll = async () => {
+      try {
+        const lg = await api.call<OpLogsPayload>(
+          "GET",
+          `/v1/logs?op_id=${encodeURIComponent(id)}&offset=${offsetRef.current}`,
+          undefined,
+          { raw: true }
+        );
+        if (!active || lg.ok === false) return;
+        const nextSt = lg.status || status;
+        setStatus(nextSt);
+        setLiveHint(formatProgressHint(lg.progress, nextSt));
+        if (typeof lg.next_offset === "number") {
+          offsetRef.current = lg.next_offset;
+        }
+        const chunk = lg.logs || "";
+        if (chunk) {
+          setOutput((prev) => (prev === "等待实时日志输出…" ? chunk : prev + chunk));
+          window.requestAnimationFrame(() => {
+            if (preRef.current) {
+              preRef.current.scrollTop = preRef.current.scrollHeight;
+            }
+          });
+        }
+        if (lg.done) {
+          onChanged();
+        }
+      } catch {
+        // transient poll error; retry next tick
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 2000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api, id, kind, status]);
+
+  async function cancelOp() {
+    if (!window.confirm(`停止任务 ${id}？`)) return;
+    setCancelling(true);
+    try {
+      await api.call("POST", `/v1/ops/${encodeURIComponent(id)}/cancel`);
+      toast("已取消 " + id);
+      onChanged();
+      await refresh();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), true);
+    } finally {
+      setCancelling(false);
+    }
+  }
 
   async function pull() {
     setPulling(true);
@@ -345,12 +457,23 @@ function JobDrawer({
       </header>
       <div className="term">
         <header>
-          <span>{status && <StatusPill status={status} />}</span>
-          <button className="link" type="button" onClick={() => void refresh()}>
-            刷新
-          </button>
+          <span>
+            {status && <StatusPill status={status} />}
+            {liveHint && <span className="hint"> {liveHint}</span>}
+          </span>
+          <span className="acts">
+            {kind === "op" && status === "running" && (
+              <button className="btn sm danger" type="button" disabled={cancelling} onClick={() => void cancelOp()}>
+                {cancelling && <span className="spin" />}
+                取消
+              </button>
+            )}
+            <button className="link" type="button" onClick={() => void refresh()}>
+              刷新
+            </button>
+          </span>
         </header>
-        <pre>{loading ? "加载中…" : errText ? errText : output}</pre>
+        <pre ref={preRef}>{loading ? "加载中…" : errText ? errText : output}</pre>
       </div>
       {kind === "kaggle" && (
         <div className="acts">

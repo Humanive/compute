@@ -73,12 +73,34 @@ export interface ResourcesResponse {
   providers: ProviderInventory[];
 }
 
+export interface AsyncOpProgressInfo {
+  phase?: string;
+  card?: string | null;
+  account?: string | null;
+  route?: string | null;
+  attempt?: number;
+  last_http_status?: number | null;
+  watch?: boolean;
+  watch_round?: number;
+  watch_max_rounds?: number | null;
+  next_retry_at?: string | null;
+  wait_sec?: number | null;
+}
+
 export interface ComputeListResponse {
   ok?: boolean;
   ssh?: Array<{ id: string; host: string; isolation: string; persistent?: boolean }>;
   colab?: Array<{ session: string; card?: string; account?: string; owner?: string }>;
   kaggle?: Array<{ job_id: string; card?: string; status?: string; owner?: string }>;
-  async_ops?: Array<{ op_id: string; kind: string; provider: string; status: string; owner?: string; started_at?: string }>;
+  async_ops?: Array<{
+    op_id: string;
+    kind: string;
+    provider: string;
+    status: string;
+    owner?: string;
+    started_at?: string;
+    progress?: AsyncOpProgressInfo | null;
+  }>;
 }
 
 export interface HostItem {

@@ -86,13 +86,17 @@ compute match --vram-gb 20 --mode interactive
 compute match --gpu T4 --count 2 --mode batch
 compute request --gpu 3090 --vram-gb 20 --dry-run
 
-# SSH execution & file transfer
+# SSH execution (sync or async with live log streaming) & file transfer
 compute exec ssh:gpu-box "nvidia-smi --query-gpu=name --format=csv,noheader"
+compute exec ssh:gpu-box "python train.py" --async --follow
+compute logs <op_id> --follow
 compute upload ssh:gpu-box ./src /tmp/work
 compute pull ssh:gpu-box /tmp/work/results ./results   # alias: `compute download`
 
-# Colab interactive session lifecycle
+# Colab interactive session lifecycle (including polite --watch for scarce GPUs)
 compute request T4 -s work1
+compute request A100 --watch --interval 60 --max-wait 1800 --follow
+compute cancel <op_id>
 compute exec colab "nvidia-smi" -t work1
 compute upload colab ./src /content/work -t work1
 compute pull colab /content/work/metrics.json ./metrics.json -t work1

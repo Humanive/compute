@@ -653,6 +653,25 @@ export function listSshHosts(cfg: ComputeConfig, principal: Principal): ActionRe
 
 // --- Async Operations ---
 
+const VALID_OP_ID_RE = /^op-[a-f0-9]{12}$/;
+const MAX_OP_LOG_BYTES = 2 * 1024 * 1024;
+const MAX_OP_LOG_READ_BYTES = 64 * 1024;
+const MAX_OP_LOG_TAIL_READ_BYTES = 256 * 1024;
+
+interface ActiveOpHandle {
+  cancel: (byUser: string) => void;
+}
+
+const activeOpHandles = new Map<string, ActiveOpHandle>();
+
+function opLogPath(stateDir: string, opId: string): string {
+  return path.join(opsDir(stateDir), `${opId}.log`);
+}
+
+function formatLogTimestamp(): string {
+  return new Date().toISOString().replace(/\.\d{3}Z$/, "Z");
+}
+
 function writeOpFileAtomic(opFile: string, state: AsyncOpState): void {
   const redacted = redactSecrets(JSON.stringify(state, null, 2));
   const tmp = `${opFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
@@ -677,6 +696,15 @@ export function reconcileStaleAsyncOps(stateDir: string): number {
           finished_at: now,
           result: { ok: false, error: "Interrupted by gateway restart" },
         });
+        if (parsed.op_id && VALID_OP_ID_RE.test(parsed.op_id)) {
+          try {
+            fs.appendFileSync(
+              opLogPath(stateDir, parsed.op_id),
+              `[${formatLogTimestamp()}] Interrupted by gateway restart\n`,
+              { mode: 0o600 }
+            );
+          } catch {}
+        }
         fixed++;
       }
     } catch {
@@ -686,6 +714,8 @@ export function reconcileStaleAsyncOps(stateDir: string): number {
   return fixed;
 }
 
+export type OpLogWriter = (text: string, opts?: { timestamp?: boolean }) => void;
+
 function startAsyncTask(
   stateDir: string,
   {
@@ -693,6 +723,7 @@ function startAsyncTask(
     provider,
     owner,
     extraMeta = {},
+    watch = false,
     task,
     onDoneRecordResource = null,
   }: {
@@ -700,12 +731,18 @@ function startAsyncTask(
     provider: string;
     owner: string | null;
     extraMeta?: Record<string, unknown>;
-    task: (reportProgress: (progress: AsyncOpProgress) => void) => Promise<ActionResponse>;
+    watch?: boolean;
+    task: (
+      reportProgress: (progress: AsyncOpProgress) => void,
+      appendLog: OpLogWriter,
+      signal: AbortSignal
+    ) => Promise<ActionResponse>;
     onDoneRecordResource?: ((res: ActionResponse) => string | null) | null;
   }
 ): AsyncOpStarted {
   const opId = `op-${crypto.randomBytes(6).toString("hex")}`;
   const opFile = path.join(opsDir(stateDir), `${opId}.json`);
+  const logFile = opLogPath(stateDir, opId);
   const startedAt = new Date().toISOString();
   let currentState: AsyncOpState = {
     op_id: opId,
@@ -721,11 +758,42 @@ function startAsyncTask(
     ...extraMeta,
   };
   writeOpFileAtomic(opFile, currentState);
+  try {
+    fs.writeFileSync(logFile, "", { mode: 0o600 });
+  } catch {}
   if (owner) recordOwnership(stateDir, `op:${opId}`, owner, { kind, provider });
 
   let finished = false;
+  let cancelled = false;
+  let logBytes = 0;
+  let logTruncated = false;
+  const controller = new AbortController();
+
+  const appendLog: OpLogWriter = (text: string, { timestamp = false } = {}): void => {
+    if (!text) return;
+    if (logTruncated) return;
+    const redacted = redactSecrets(text);
+    const formatted = timestamp
+      ? `[${formatLogTimestamp()}] ${redacted.replace(/\r?\n$/, "")}\n`
+      : redacted;
+    const buf = Buffer.from(formatted, "utf8");
+    if (logBytes + buf.length > MAX_OP_LOG_BYTES) {
+      logTruncated = true;
+      const notice = Buffer.from(`\n[${formatLogTimestamp()}] [compute] log truncated at 2 MiB limit\n`, "utf8");
+      try {
+        fs.appendFileSync(logFile, notice, { mode: 0o600 });
+        logBytes += notice.length;
+      } catch {}
+      return;
+    }
+    try {
+      fs.appendFileSync(logFile, buf, { mode: 0o600 });
+      logBytes += buf.length;
+    } catch {}
+  };
+
   const reportProgress = (progress: AsyncOpProgress): void => {
-    if (finished) return;
+    if (finished || cancelled) return;
     const sanitizedProgress = JSON.parse(redactSecrets(JSON.stringify(progress))) as AsyncOpProgress;
     currentState = {
       ...currentState,
@@ -737,14 +805,48 @@ function startAsyncTask(
     } catch {}
   };
 
-  task(reportProgress)
+  activeOpHandles.set(opId, {
+    cancel: (byUser: string) => {
+      if (finished || cancelled) return;
+      cancelled = true;
+      const now = new Date().toISOString();
+      appendLog(`Operation cancelled by ${byUser}`, { timestamp: true });
+      currentState = {
+        ...currentState,
+        status: "cancelled",
+        updated_at: now,
+        finished_at: now,
+        ...(currentState.progress
+          ? {
+              progress: {
+                ...currentState.progress,
+                phase: "cancelled",
+                next_retry_at: null,
+                wait_sec: null,
+                updated_at: now,
+              },
+            }
+          : {}),
+        result: { ok: false, cancelled: true, error: `Cancelled by ${byUser}` },
+      };
+      try {
+        writeOpFileAtomic(opFile, currentState);
+      } catch {}
+      controller.abort();
+    },
+  });
+
+  task(reportProgress, appendLog, controller.signal)
     .then((res) => {
+      activeOpHandles.delete(opId);
+      if (cancelled) return;
       finished = true;
-      const ok = res.ok !== false;
+      const isCancelled = res.cancelled === true || controller.signal.aborted;
+      const ok = !isCancelled && res.ok !== false;
       const now = new Date().toISOString();
       const doneState: AsyncOpState = {
         ...currentState,
-        status: ok ? "completed" : "failed",
+        status: isCancelled ? "cancelled" : ok ? "completed" : "failed",
         updated_at: now,
         finished_at: now,
         result: JSON.parse(redactSecrets(JSON.stringify(res))) as unknown,
@@ -757,12 +859,15 @@ function startAsyncTask(
       }
     })
     .catch((err: unknown) => {
+      activeOpHandles.delete(opId);
+      if (cancelled) return;
       finished = true;
       const now = new Date().toISOString();
       const msg = err instanceof Error ? err.message : String(err);
+      appendLog(`Error: ${msg}`, { timestamp: true });
       const doneState: AsyncOpState = {
         ...currentState,
-        status: "failed",
+        status: controller.signal.aborted ? "cancelled" : "failed",
         updated_at: now,
         finished_at: now,
         result: { ok: false, error: redactSecrets(msg) },
@@ -778,6 +883,9 @@ function startAsyncTask(
     provider,
     owner: owner || null,
     poll_with: `compute status ${opId}`,
+    logs_with: `compute logs ${opId}`,
+    cancel_with: `compute cancel ${opId}`,
+    ...(watch ? { watch: true } : {}),
   };
 }
 
@@ -804,26 +912,82 @@ function startAsyncSubprocess(
     provider,
     owner,
     extraMeta,
-    task: () =>
+    task: (_reportProgress, appendLog, signal) =>
       new Promise<ActionResponse>((resolve) => {
-        const child = spawn(cmd, args, { env: baseEnv(), stdio: ["ignore", "pipe", "pipe"] });
+        if (signal.aborted) {
+          resolve({ ok: false, cancelled: true, code: 130, error: "Operation cancelled" });
+          return;
+        }
+        const useGroup = process.platform !== "win32";
+        const child = spawn(cmd, args, {
+          env: baseEnv(),
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: useGroup,
+        });
         let stdout = "";
         let stderr = "";
-        child.stdout.on("data", (d: Buffer) => {
-          if (stdout.length < 2 * 1024 * 1024) stdout += d.toString("utf8");
-        });
-        child.stderr.on("data", (d: Buffer) => {
-          if (stderr.length < 2 * 1024 * 1024) stderr += d.toString("utf8");
-        });
-        child.on("error", (err) => resolve({ ok: false, error: redactSecrets(err.message) }));
-        child.on("close", (code) =>
-          resolve({
-            ok: code === 0,
-            code: typeof code === "number" ? code : 1,
+        let settled = false;
+
+        const killTree = (sig: NodeJS.Signals): void => {
+          if (useGroup && child.pid) {
+            try {
+              process.kill(-child.pid, sig);
+              return;
+            } catch {}
+          }
+          try {
+            child.kill(sig);
+          } catch {}
+        };
+
+        const finish = (res: ActionResponse): void => {
+          if (settled) return;
+          settled = true;
+          signal.removeEventListener("abort", onAbort);
+          resolve(res);
+        };
+
+        const onAbort = (): void => {
+          killTree("SIGTERM");
+          const kt = setTimeout(() => {
+            killTree("SIGKILL");
+          }, 1000);
+          kt.unref();
+          finish({
+            ok: false,
+            cancelled: true,
+            code: 130,
             stdout: redactSecrets(stdout.trim().slice(-8000)),
             stderr: redactSecrets(stderr.trim().slice(-4000)),
-          })
-        );
+            error: "Operation cancelled",
+          });
+        };
+
+        signal.addEventListener("abort", onAbort, { once: true });
+
+        child.stdout.on("data", (d: Buffer) => {
+          const s = d.toString("utf8");
+          if (stdout.length < 2 * 1024 * 1024) stdout += s;
+          appendLog(s);
+        });
+        child.stderr.on("data", (d: Buffer) => {
+          const s = d.toString("utf8");
+          if (stderr.length < 2 * 1024 * 1024) stderr += s;
+          appendLog(s);
+        });
+        child.on("error", (err) => {
+          appendLog(`Process error: ${err.message}`, { timestamp: true });
+          finish({ ok: false, error: redactSecrets(err.message) });
+        });
+        child.on("close", (code) => {
+          const exitCode = typeof code === "number" ? code : 1;
+          finish({
+            ok: exitCode === 0,
+            code: exitCode,
+            stdout: redactSecrets(stdout.trim().slice(-8000)),
+            stderr: redactSecrets(stderr.trim().slice(-4000)),
+          });
+        });
       }),
   });
 }
@@ -833,7 +997,7 @@ export function getAsyncOpStatus(
   opId: string,
   principal: Principal
 ): ActionResponse {
-  if (!/^op-[a-f0-9]{12}$/.test(opId || "")) {
+  if (!VALID_OP_ID_RE.test(opId || "")) {
     return { ok: false, status: 400, error: `Invalid op_id '${opId}'` };
   }
   const ownCheck = checkOwnership(stateDir, `op:${opId}`, principal);
@@ -849,6 +1013,196 @@ export function getAsyncOpStatus(
     const msg = err instanceof Error ? err.message : String(err);
     return { ok: false, status: 500, error: `Could not read op state: ${msg}` };
   }
+}
+
+function safeUtf8SliceEnd(buf: Buffer): number {
+  // Trim up to 3 trailing bytes if buffer ends mid UTF-8 multibyte sequence
+  const len = buf.length;
+  if (len === 0) return 0;
+  let i = len - 1;
+  while (i >= Math.max(0, len - 4) && (buf[i] & 0xc0) === 0x80) {
+    i--;
+  }
+  const lead = buf[i];
+  const expectedLen =
+    (lead & 0x80) === 0
+      ? 1
+      : (lead & 0xe0) === 0xc0
+        ? 2
+        : (lead & 0xf0) === 0xe0
+          ? 3
+          : (lead & 0xf8) === 0xf0
+            ? 4
+            : 1;
+  return len - i < expectedLen ? i : len;
+}
+
+export function getAsyncOpLogs(
+  stateDir: string,
+  opId: string,
+  principal: Principal,
+  { tail = 50, offset }: { tail?: number; offset?: number } = {}
+): ActionResponse {
+  if (!VALID_OP_ID_RE.test(opId || "")) {
+    return { ok: false, status: 400, error: `Invalid op_id '${opId}'` };
+  }
+  const ownCheck = checkOwnership(stateDir, `op:${opId}`, principal);
+  if (!ownCheck.allowed) return { ok: false, status: ownCheck.status, error: ownCheck.error };
+
+  const opFile = path.join(opsDir(stateDir), `${opId}.json`);
+  if (!fs.existsSync(opFile)) {
+    return { ok: false, status: 404, error: `Operation '${opId}' not found` };
+  }
+
+  let state: AsyncOpState;
+  try {
+    state = JSON.parse(fs.readFileSync(opFile, "utf8")) as AsyncOpState;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 500, error: `Could not read op state: ${msg}` };
+  }
+
+  const logFile = opLogPath(stateDir, opId);
+  const hasOffset = offset !== undefined && offset !== null && Number.isFinite(Number(offset)) && Number(offset) >= 0;
+  const totalBytes = fs.existsSync(logFile) ? fs.statSync(logFile).size : 0;
+
+  let logs = "";
+  let startOffset = 0;
+  let nextOffset = totalBytes;
+  let truncated = false;
+
+  if (totalBytes > 0) {
+    let fd: number | null = null;
+    try {
+      fd = fs.openSync(logFile, "r");
+      if (hasOffset) {
+        startOffset = Math.min(Math.floor(Number(offset)), totalBytes);
+        const want = Math.min(MAX_OP_LOG_READ_BYTES, Math.max(0, totalBytes - startOffset));
+        if (want > 0) {
+          const buf = Buffer.alloc(want);
+          const bytesRead = fs.readSync(fd, buf, 0, want, startOffset);
+          const sliceLen = startOffset + bytesRead < totalBytes ? safeUtf8SliceEnd(buf.subarray(0, bytesRead)) : bytesRead;
+          logs = redactSecrets(buf.subarray(0, sliceLen).toString("utf8"));
+          nextOffset = startOffset + sliceLen;
+          truncated = nextOffset < totalBytes;
+        } else {
+          nextOffset = startOffset;
+        }
+      } else {
+        const lineCount = Math.max(1, Math.min(2000, Math.round(Number(tail) || 50)));
+        const readLen = Math.min(MAX_OP_LOG_TAIL_READ_BYTES, totalBytes);
+        startOffset = totalBytes - readLen;
+        const buf = Buffer.alloc(readLen);
+        const bytesRead = fs.readSync(fd, buf, 0, readLen, startOffset);
+        let raw = buf.subarray(0, bytesRead).toString("utf8");
+        if (startOffset > 0) {
+          const firstNl = raw.indexOf("\n");
+          if (firstNl >= 0) raw = raw.slice(firstNl + 1);
+        }
+        const hadTrailingNl = raw.endsWith("\n");
+        const lines = (hadTrailingNl ? raw.slice(0, -1) : raw).split("\n");
+        const sliced = lines.slice(-lineCount);
+        logs = redactSecrets(sliced.join("\n") + (hadTrailingNl && sliced.length > 0 ? "\n" : ""));
+        nextOffset = totalBytes;
+        truncated = startOffset > 0 || lines.length > lineCount;
+      }
+    } finally {
+      if (fd !== null) {
+        try { fs.closeSync(fd); } catch {}
+      }
+    }
+  } else if (!hasOffset && state.result && typeof state.result === "object") {
+    // Fallback for legacy completed ops created before companion .log files existed
+    const r = state.result as { stdout?: unknown; stderr?: unknown; error?: unknown };
+    const parts: string[] = [];
+    if (typeof r.stdout === "string" && r.stdout) parts.push(r.stdout);
+    if (typeof r.stderr === "string" && r.stderr) parts.push(`stderr:\n${r.stderr}`);
+    if (parts.length === 0 && typeof r.error === "string" && r.error) parts.push(r.error);
+    logs = redactSecrets(parts.join("\n"));
+  }
+
+  return {
+    ok: true,
+    op_id: opId,
+    kind: state.kind,
+    provider: state.provider,
+    status: state.status,
+    done: state.status !== "running",
+    owner: state.owner,
+    started_at: state.started_at,
+    updated_at: state.updated_at || null,
+    finished_at: state.finished_at || null,
+    ...(state.progress ? { progress: state.progress } : {}),
+    logs,
+    stdout: logs,
+    offset: startOffset,
+    next_offset: nextOffset,
+    total_bytes: totalBytes,
+    truncated,
+  };
+}
+
+export function cancelAsyncOp(
+  stateDir: string,
+  opId: string,
+  principal: Principal
+): ActionResponse {
+  if (!VALID_OP_ID_RE.test(opId || "")) {
+    return { ok: false, status: 400, error: `Invalid op_id '${opId}'` };
+  }
+  const ownCheck = checkOwnership(stateDir, `op:${opId}`, principal);
+  if (!ownCheck.allowed) return { ok: false, status: ownCheck.status, error: ownCheck.error };
+
+  const opFile = path.join(opsDir(stateDir), `${opId}.json`);
+  if (!fs.existsSync(opFile)) {
+    return { ok: false, status: 404, error: `Operation '${opId}' not found` };
+  }
+
+  let state: AsyncOpState;
+  try {
+    state = JSON.parse(fs.readFileSync(opFile, "utf8")) as AsyncOpState;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { ok: false, status: 500, error: `Could not read op state: ${msg}` };
+  }
+
+  if (state.status !== "running") {
+    return {
+      ok: true,
+      op_id: opId,
+      status: state.status,
+      cancelled: state.status === "cancelled",
+      already_finished: true,
+    };
+  }
+
+  const handle = activeOpHandles.get(opId);
+  if (handle) {
+    handle.cancel(principal.user);
+  } else {
+    const now = new Date().toISOString();
+    writeOpFileAtomic(opFile, {
+      ...state,
+      status: "cancelled",
+      updated_at: now,
+      finished_at: now,
+      result: { ok: false, cancelled: true, error: `Cancelled by ${principal.user}` },
+    });
+    try {
+      fs.appendFileSync(
+        opLogPath(stateDir, opId),
+        `[${formatLogTimestamp()}] Operation cancelled by ${principal.user}\n`,
+        { mode: 0o600 }
+      );
+    } catch {}
+  }
+
+  return {
+    ok: true,
+    op_id: opId,
+    status: "cancelled",
+    cancelled: true,
+  };
 }
 
 // --- Provider Discovery & Active Compute ---
@@ -1003,6 +1357,10 @@ export async function acquireCompute(
     retries,
     retry_backoff_sec,
     request_timeout_sec,
+    watch = false,
+    watch_interval_sec,
+    watch_max_wait_sec,
+    watch_max_rounds,
   }: AcquireInput,
   principal: Principal
 ): Promise<ActionResponse> {
@@ -1028,12 +1386,17 @@ export async function acquireCompute(
     }
 
     const slowCards = new Set(["A100", "A100-80G", "A100-HM", "H100", "G4", "V6E1", "T4-HM"]);
+    const useWatch = Boolean(watch);
     const useAsync =
       async_mode !== null && async_mode !== undefined
         ? Boolean(async_mode)
-        : resolvedCards.some((c) => slowCards.has(c.canonical.toUpperCase()));
+        : useWatch || resolvedCards.some((c) => slowCards.has(c.canonical.toUpperCase()));
 
-    const runGrab = (onProgress?: (progress: AsyncOpProgress) => void) =>
+    const runGrab = (
+      onProgress?: (progress: AsyncOpProgress) => void,
+      onLog?: (line: string) => void,
+      signal?: AbortSignal
+    ) =>
       colabGrab(cfg.state_dir, {
         card,
         fallbackCards: fallback_cards,
@@ -1045,7 +1408,13 @@ export async function acquireCompute(
         retries,
         backoff: retry_backoff_sec,
         timeout: request_timeout_sec,
+        watch: useWatch,
+        watchIntervalSec: watch_interval_sec,
+        watchMaxWaitSec: watch_max_wait_sec,
+        watchMaxRounds: watch_max_rounds,
+        signal,
         onProgress,
+        onLog,
       });
 
     if (useAsync) {
@@ -1054,13 +1423,23 @@ export async function acquireCompute(
         kind: "acquire",
         provider: "colab",
         owner: principal.user,
+        watch: useWatch,
         extraMeta: {
           card: canonicalCards.join(","),
           ...(canonicalCards.length > 1 ? { fallback_cards: canonicalCards.slice(1) } : {}),
           session: session || null,
           fast_fallback: Boolean(fast_fallback),
+          ...(useWatch
+            ? {
+                watch: true,
+                ...(watch_interval_sec !== undefined ? { watch_interval_sec } : {}),
+                ...(watch_max_wait_sec !== undefined ? { watch_max_wait_sec } : {}),
+                ...(watch_max_rounds !== undefined ? { watch_max_rounds } : {}),
+              }
+            : {}),
         },
-        task: (reportProgress) => runGrab(reportProgress),
+        task: (reportProgress, appendLog, signal) =>
+          runGrab(reportProgress, (line) => appendLog(line, { timestamp: true }), signal),
         onDoneRecordResource: (res) =>
           typeof res.session === "string" && !res.stopped ? `colab:${res.session}` : null,
       });
@@ -1446,8 +1825,16 @@ export async function execCompute(
     if (!own.allowed) return { ok: false, status: own.status, error: own.error };
 
     const timeoutMs = Math.max(5, Math.min(600, Number(timeout_sec) || 120)) * 1000;
-    const runTask = async (): Promise<ActionResponse> => {
-      const r = await colabExec(cfg.state_dir, target, command, { colabBin: cfg.colab_bin, timeoutMs });
+    const runTask = async (
+      appendLog?: OpLogWriter,
+      signal?: AbortSignal
+    ): Promise<ActionResponse> => {
+      const r = await colabExec(cfg.state_dir, target, command, {
+        colabBin: cfg.colab_bin,
+        timeoutMs,
+        ...(appendLog ? { onOutput: (chunk) => appendLog(chunk) } : {}),
+        signal,
+      });
       return {
         ...r,
         stdout: redactSecrets(r.stdout),
@@ -1461,7 +1848,7 @@ export async function execCompute(
         provider: "colab",
         owner: principal.user,
         extraMeta: { target },
-        task: runTask,
+        task: (_reportProgress, appendLog, signal) => runTask(appendLog, signal),
       });
       return { ...started };
     }
@@ -1492,10 +1879,20 @@ export async function getComputeStatus(
 
 export async function getComputeLogs(
   cfg: ComputeConfig,
-  { provider, target, tail = 50 }: LogsInput,
+  { op_id, provider, target, tail = 50, offset }: LogsInput,
   principal: Principal
 ): Promise<ActionResponse> {
-  if (provider === "kaggle" && target) {
+  const effectiveOpId =
+    op_id ||
+    (provider === "op" && target ? target : undefined) ||
+    (!provider && target && target.startsWith("op-") ? target : undefined) ||
+    (provider === "kaggle" && target && VALID_OP_ID_RE.test(target) ? target : undefined);
+
+  if (effectiveOpId) {
+    return getAsyncOpLogs(cfg.state_dir, effectiveOpId, principal, { tail, offset });
+  }
+  const effectiveProvider = provider || "kaggle";
+  if (effectiveProvider === "kaggle" && target) {
     const own = checkOwnership(cfg.state_dir, `kaggle:${target}`, principal);
     if (!own.allowed) return { ok: false, status: own.status, error: own.error };
     const r = await kaggleLogs(cfg.state_dir, target, { tail, kaggleBin: cfg.kaggle_bin });
@@ -1504,7 +1901,11 @@ export async function getComputeLogs(
       ...(typeof r.stdout === "string" ? { stdout: redactSecrets(r.stdout) } : {}),
     };
   }
-  return { ok: false, status: 400, error: "logs currently supports provider='kaggle' with target=<job_id>" };
+  return {
+    ok: false,
+    status: 400,
+    error: "Provide op_id (op-...) for async op logs, or provider='kaggle' with target=<job_id>",
+  };
 }
 
 const MAX_PULL_BYTES = 25 * 1024 * 1024;
@@ -1939,6 +2340,10 @@ export async function releaseCompute(
   { provider = "colab", target }: ReleaseInput,
   principal: Principal
 ): Promise<ActionResponse> {
+  if (provider === "op" || (target && VALID_OP_ID_RE.test(target))) {
+    if (!target) return { ok: false, status: 400, error: "target (op_id) is required" };
+    return cancelAsyncOp(cfg.state_dir, target, principal);
+  }
   if (provider === "colab") {
     if (!target) return { ok: false, status: 400, error: "target (Colab session name) is required" };
     const own = checkOwnership(cfg.state_dir, `colab:${target}`, principal);
