@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createApiClient } from "./api";
 import {
+  IconConnect,
   IconFeedback,
   IconJobs,
   IconLogout,
@@ -11,6 +12,7 @@ import {
   Logo,
 } from "./components/Icons";
 import { DEMO_ME } from "./demo";
+import { ConnectPage } from "./pages/ConnectPage";
 import { FeedbackPage } from "./pages/FeedbackPage";
 import { JobsPage } from "./pages/JobsPage";
 import { ManagePage } from "./pages/ManagePage";
@@ -19,7 +21,7 @@ import { initSketchLayer } from "./sketch";
 import { store, type ColabAccount, type ComputeListResponse, type FeedbackItem, type HostItem, type KaggleAccount, type Principal, type ResourcesResponse } from "./types";
 
 type Theme = "paper" | "dark" | "sketch";
-type Tab = "resources" | "jobs" | "feedback" | "manage";
+type Tab = "resources" | "jobs" | "feedback" | "connect" | "manage";
 
 const THEMES: Array<{ id: Theme; label: string }> = [
   { id: "paper", label: "浅色" },
@@ -31,7 +33,7 @@ function parseTab(): Tab {
   const m = window.location.hash.match(/^#\/(\w+)/);
   const name = m ? m[1] : "resources";
   if (name === "hosts" || name === "accounts") return "manage";
-  if (name === "jobs" || name === "feedback" || name === "manage") return name;
+  if (name === "jobs" || name === "feedback" || name === "connect" || name === "manage") return name;
   return "resources";
 }
 
@@ -54,8 +56,24 @@ export function App() {
   const [loginErr, setLoginErr] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
 
-  // cached data across tab switches (0ms instant switch)
-  const [inv, setInv] = useState<ResourcesResponse | null>(null);
+  // cached data across tab switches + sessionStorage hydration for 0ms reload
+  const [inv, setInvState] = useState<ResourcesResponse | null>(() => {
+    try {
+      const raw = sessionStorage.getItem("compute.inv");
+      return raw ? (JSON.parse(raw) as ResourcesResponse) : null;
+    } catch {
+      return null;
+    }
+  });
+  const setInv = useCallback((v: ResourcesResponse | null) => {
+    setInvState(v);
+    try {
+      if (v) sessionStorage.setItem("compute.inv", JSON.stringify(v));
+      else sessionStorage.removeItem("compute.inv");
+    } catch {
+      // ignore
+    }
+  }, []);
   const [jobs, setJobs] = useState<ComputeListResponse | null>(null);
   const [manageCache, setManageCache] = useState<{
     hosts: HostItem[];
@@ -138,6 +156,10 @@ export function App() {
   // background pre-warm on login so every tab switches in 0ms
   useEffect(() => {
     if (!me) return;
+    api
+      .call<ResourcesResponse>("GET", "/v1/resources")
+      .then((d) => setInv(d))
+      .catch(() => {});
     api
       .call<ComputeListResponse>("GET", "/v1/compute")
       .then((d) => setJobs(d))
@@ -313,6 +335,10 @@ export function App() {
             <IconFeedback />
             <span className="lbl">反馈</span>
           </a>
+          <a href="#/connect" title="接入" aria-current={effectiveTab === "connect" ? "page" : undefined}>
+            <IconConnect />
+            <span className="lbl">接入</span>
+          </a>
           <a href="#/manage" title="管理" aria-current={effectiveTab === "manage" ? "page" : undefined}>
             <IconManage />
             <span className="lbl">管理</span>
@@ -371,6 +397,7 @@ export function App() {
             toast={toast}
           />
         )}
+        {effectiveTab === "connect" && <ConnectPage api={api} me={me} toast={toast} />}
         {effectiveTab === "manage" && (
           <ManagePage
             api={api}

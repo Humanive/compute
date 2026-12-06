@@ -7,7 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
-import { authenticateBearer } from "./auth.js";
+import { authenticateBearer, createKey, listKeys, revokeKey, updateKey } from "./auth.js";
 import {
   acquireCompute,
   addSshProvider,
@@ -827,7 +827,7 @@ export function warmGatewayCaches(stateDir: string): void {
   };
   runWarm();
   if (!keepWarmTimer) {
-    keepWarmTimer = setInterval(runWarm, 90_000);
+    keepWarmTimer = setInterval(runWarm, 180_000);
     keepWarmTimer.unref();
   }
 }
@@ -873,6 +873,89 @@ export function createComputeServer({
       // REST API (/v1/*)
       if (req.method === "GET" && pathname === "/v1/me") {
         sendJson(res, 200, { ok: true, principal }, startedAt);
+        return;
+      }
+
+      // Admin-only User & API Key management (/v1/keys)
+      if (req.method === "GET" && pathname === "/v1/keys") {
+        if (principal.role !== "admin") {
+          sendJson(res, 403, { ok: false, error: "Admin role required to list keys" }, startedAt);
+          return;
+        }
+        sendJson(res, 200, { ok: true, keys: listKeys(stateDir) }, startedAt, req);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/keys") {
+        if (principal.role !== "admin") {
+          sendJson(res, 403, { ok: false, error: "Admin role required to create keys" }, startedAt);
+          return;
+        }
+        const body = await readJsonBody(req);
+        try {
+          const created = createKey(stateDir, {
+            user: String(body.user || "").trim(),
+            role: body.role === "admin" ? "admin" : "user",
+            allowed_providers: Array.isArray(body.allowed_providers)
+              ? body.allowed_providers.map((s) => String(s))
+              : typeof body.allowed_providers === "string"
+                ? body.allowed_providers.split(",").map((s) => s.trim()).filter(Boolean)
+                : ["*"],
+            label: typeof body.label === "string" ? body.label.trim() : "",
+          });
+          // Intentionally return the newly minted one-time plaintext token unredacted to the authenticated admin
+          const raw = Buffer.from(JSON.stringify({ ok: true, key: created }, null, 2), "utf8");
+          res.writeHead(200, {
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Length": String(raw.length),
+            "Cache-Control": "no-store",
+            "X-Compute-Latency-Ms": String(Date.now() - startedAt),
+          });
+          res.end(raw);
+        } catch (err) {
+          sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) }, startedAt);
+        }
+        return;
+      }
+
+      const keyIdMatch = pathname.match(/^\/v1\/keys\/([^/]+)$/);
+      if (keyIdMatch && req.method === "PATCH") {
+        if (principal.role !== "admin") {
+          sendJson(res, 403, { ok: false, error: "Admin role required to update keys" }, startedAt);
+          return;
+        }
+        const keyId = decodeURIComponent(keyIdMatch[1]);
+        const body = await readJsonBody(req);
+        const result = updateKey(stateDir, keyId, {
+          ...(body.role !== undefined ? { role: body.role as "admin" | "user" } : {}),
+          ...(body.allowed_providers !== undefined
+            ? {
+                allowed_providers: Array.isArray(body.allowed_providers)
+                  ? body.allowed_providers.map((s) => String(s))
+                  : String(body.allowed_providers)
+                      .split(",")
+                      .map((s) => s.trim())
+                      .filter(Boolean),
+              }
+            : {}),
+          ...(body.label !== undefined ? { label: String(body.label) } : {}),
+        });
+        sendJson(res, result.ok ? 200 : result.status, result, startedAt);
+        return;
+      }
+
+      if (keyIdMatch && req.method === "DELETE") {
+        if (principal.role !== "admin") {
+          sendJson(res, 403, { ok: false, error: "Admin role required to revoke keys" }, startedAt);
+          return;
+        }
+        const keyId = decodeURIComponent(keyIdMatch[1]);
+        if (keyId === principal.key_id) {
+          sendJson(res, 400, { ok: false, error: "Cannot revoke your own active key" }, startedAt);
+          return;
+        }
+        const result = revokeKey(stateDir, keyId);
+        sendJson(res, result.ok ? 200 : 404, result, startedAt);
         return;
       }
 

@@ -1,4 +1,4 @@
-import type { FeedbackItem, HostItem, Principal } from "./types";
+import type { FeedbackItem, HostItem, KeyItem, Principal } from "./types";
 
 const now = () => new Date().toISOString();
 
@@ -120,11 +120,42 @@ function inventory() {
   };
 }
 
+let demoKeys: KeyItem[] = [
+  { id: "k_demo", user: "junjie", role: "admin", allowed_providers: ["*"], label: "admin", created_at: new Date(Date.now() - 86400e3 * 2).toISOString() },
+  { id: "k_demo_m1", user: "huyiqing", role: "user", allowed_providers: ["*"], label: "member:huyiqing", created_at: new Date(Date.now() - 3600e3 * 5).toISOString() },
+];
+
 export async function demoHandle(method: string, path: string, body?: Record<string, unknown>): Promise<unknown> {
   await new Promise((r) => setTimeout(r, 180 + Math.random() * 200));
   const [p, qs] = path.split("?");
   const q = new URLSearchParams(qs || "");
   if (p === "/v1/me") return { ok: true, principal: DEMO_ME };
+  if (p === "/v1/keys" && method === "GET") return { ok: true, keys: demoKeys };
+  if (p === "/v1/keys" && method === "POST") {
+    const id = "key_" + Math.random().toString(16).slice(2, 10);
+    const created = {
+      id,
+      user: String(body?.user || "member"),
+      role: body?.role === "admin" ? "admin" : "user",
+      allowed_providers: Array.isArray(body?.allowed_providers) ? body.allowed_providers.map(String) : ["*"],
+      label: String(body?.label || ""),
+      created_at: now(),
+      token: "cgw_demo_" + Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2),
+    };
+    const { token: _t, ...pub } = created;
+    demoKeys = [...demoKeys, pub];
+    return { ok: true, key: created };
+  }
+  if (p.startsWith("/v1/keys/") && method === "PATCH") {
+    const id = decodeURIComponent(p.split("/").pop() || "");
+    demoKeys = demoKeys.map((k) => (k.id === id ? { ...k, ...(body?.role ? { role: String(body.role) } : {}) } : k));
+    return { ok: true, key: demoKeys.find((k) => k.id === id) };
+  }
+  if (p.startsWith("/v1/keys/") && method === "DELETE") {
+    const id = decodeURIComponent(p.split("/").pop() || "");
+    demoKeys = demoKeys.filter((k) => k.id !== id);
+    return { ok: true, revoked: id };
+  }
   if (p === "/v1/resources") return inventory();
   if (p === "/v1/compute") {
     return {

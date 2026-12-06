@@ -114,6 +114,15 @@ export interface HostItem {
   can_manage?: boolean;
 }
 
+export interface KeyItem {
+  id: string;
+  user: string;
+  role: "admin" | "user" | string;
+  allowed_providers: string[];
+  label?: string;
+  created_at?: string;
+}
+
 export interface FeedbackAttachmentPayload {
   filename: string;
   content_type: string;
