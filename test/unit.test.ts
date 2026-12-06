@@ -332,6 +332,28 @@ test("matchResources preserves interactive vs batch semantics, count, VRAM, and 
 
 test("provider login endpoints enforce admin role, start Colab PKCE, and save Kaggle credentials without echoing secrets", async () => {
   const dir = mkTmpDir();
+  const fakePy = path.join(dir, "fake-colab-py");
+  fs.writeFileSync(
+    fakePy,
+    `#!/usr/bin/env node
+console.log(JSON.stringify({
+  client_id: "test-client-id.apps.googleusercontent.com",
+  client_secret: "test-client-secret",
+  auth_uri: "https://accounts.google.com/o/oauth2/auth",
+  token_uri: "https://oauth2.googleapis.com/token",
+  redirect_uri: "https://sdk.cloud.google.com/applicationdefaultauthcode.html",
+  scopes: ["openid"],
+}));
+`,
+    { mode: 0o755 }
+  );
+  const fakeColab = path.join(dir, "fake-colab");
+  fs.writeFileSync(fakeColab, `#!${fakePy}\n`, { mode: 0o755 });
+  fs.writeFileSync(
+    path.join(dir, "providers.json"),
+    JSON.stringify({ colab_enabled: true, colab_bin: fakeColab, kaggle_enabled: true }, null, 2),
+    { mode: 0o600 }
+  );
   const server = createComputeServer({ stateDir: dir });
 
   try {
@@ -398,6 +420,7 @@ test("provider login endpoints enforce admin role, start Colab PKCE, and save Ka
     const colabJson = (await colabStart.json()) as { ok: boolean; auth_url: string; state: string };
     assert.equal(colabJson.ok, true);
     assert.match(colabJson.auth_url, /accounts\.google\.com\/o\/oauth2\/auth/);
+    assert.match(colabJson.auth_url, /client_id=test-client-id\.apps\.googleusercontent\.com/);
     assert.match(colabJson.auth_url, /code_challenge_method=S256/);
 
     // Admin Kaggle login persists credentials (0600) and never echoes the key
