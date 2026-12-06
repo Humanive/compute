@@ -15,7 +15,14 @@ import {
   resolveColabRetryPolicy,
   startColabOAuth,
 } from "../src/backends/colab.js";
-import { parseKaggleAccel } from "../src/backends/kaggle.js";
+import {
+  fetchKaggleQuota,
+  kaggleAccountDir,
+  parseDurationSec,
+  parseKaggleAccel,
+  parseKaggleQuotaResponse,
+  resolveKaggleQuotaAuthCandidates,
+} from "../src/backends/kaggle.js";
 import {
   acquireCompute,
   addSshProvider,
@@ -924,4 +931,177 @@ test("ManagePage renders SSH/Colab/Kaggle add and relogin dialogs as a centered 
   // Modal CSS centers the dialog and sketch theme styles .modal
   assert.match(css, /\.modal-backdrop\s*\{[^}]*display:\s*grid;[^}]*place-items:\s*center;/s);
   assert.equal(sketch.includes('".modal"'), true);
+});
+
+test("Kaggle quota parsing, per-account OAuth/KGAT auth resolution, and endpoint fallback work cleanly", async () => {
+  assert.equal(parseDurationSec("108000s"), 108000);
+  assert.equal(parseDurationSec("1800.5s"), 1800.5);
+  assert.equal(parseDurationSec(7200), 7200);
+  assert.equal(parseDurationSec({ seconds: 3600, nanos: 500_000_000 }), 3600.5);
+  assert.equal(parseDurationSec("invalid"), null);
+
+  assert.deepEqual(
+    parseKaggleQuotaResponse({
+      quotaRefreshTime: "2026-12-12T00:00:00Z",
+      gpuQuota: { totalTimeAllowed: "108000s", timeUsed: "21600s", timeReserved: "3600s" },
+      tpuQuota: { totalTimeAllowed: "72000s" },
+    }),
+    {
+      quota_refresh_time: "2026-12-12T00:00:00Z",
+      gpu_hours_total: 30,
+      gpu_hours_left: 23,
+      tpu_hours_total: 20,
+      tpu_hours_left: 20,
+    }
+  );
+  assert.deepEqual(
+    parseKaggleQuotaResponse({
+      gpu_quota: { total_time_allowed: "108000s", time_used: "120000s" },
+    }),
+    { gpu_hours_total: 30, gpu_hours_left: 0 }
+  );
+  assert.deepEqual(parseKaggleQuotaResponse({ code: 401, message: "Unauthenticated" }), {});
+
+  const dir = mkTmpDir();
+  try {
+    // 1. OAuth credentials.json with expired access_token runs kaggle auth print-access-token
+    //    against an isolated HOME containing that account's .kaggle/credentials.json.
+    const oauthDir = kaggleAccountDir(dir, "oauth-acct");
+    fs.writeFileSync(
+      path.join(oauthDir, "credentials.json"),
+      JSON.stringify({
+        username: "oauth_user",
+        refresh_token: "rt_secret_123",
+        access_token: "expired_tok",
+        access_token_expiration: "2020-01-01T00:00:00Z",
+      }),
+      { mode: 0o600 }
+    );
+    const fakeKaggle = path.join(dir, "fake-kaggle");
+    fs.writeFileSync(
+      fakeKaggle,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+if (args[0] === "auth" && args[1] === "print-access-token") {
+  const credsPath = path.join(process.env.HOME || "", ".kaggle", "credentials.json");
+  if (!fs.existsSync(credsPath)) process.exit(1);
+  const doc = JSON.parse(fs.readFileSync(credsPath, "utf8"));
+  if (doc.refresh_token === "rt_secret_123") {
+    console.log("fresh_oauth_token_456");
+    process.exit(0);
+  }
+}
+process.exit(1);
+`,
+      { mode: 0o755 }
+    );
+
+    const calls: Array<{ url: string; authArgs: string[] }> = [];
+    const oauthQuota = await fetchKaggleQuota(dir, "oauth-acct", fakeKaggle, {
+      curlPost: async (url, authArgs) => {
+        calls.push({ url, authArgs });
+        if (url.includes("api.kaggle.com")) return null; // verify fallback to www.kaggle.com
+        assert.deepEqual(authArgs, ["-H", "Authorization: Bearer fresh_oauth_token_456"]);
+        return JSON.stringify({
+          gpuQuota: { totalTimeAllowed: "108000s", timeUsed: "14400s" },
+          tpuQuota: { totalTimeAllowed: "72000s", timeUsed: "0s" },
+        });
+      },
+    });
+    assert.equal(oauthQuota.gpu_hours_left, 26);
+    assert.equal(oauthQuota.gpu_hours_total, 30);
+    assert.equal(oauthQuota.tpu_hours_left, 20);
+    assert.equal(oauthQuota.tpu_hours_total, 20);
+    assert.equal(calls.length, 2);
+
+    // 2. KGAT_ API token in kaggle.json uses Bearer auth (not HTTP Basic)
+    const kgatDir = kaggleAccountDir(dir, "kgat-acct");
+    fs.writeFileSync(
+      path.join(kgatDir, "kaggle.json"),
+      JSON.stringify({ username: "kgat_user", key: "KGAT_token_abc123456789" }),
+      { mode: 0o600 }
+    );
+    const kgatAuth = await resolveKaggleQuotaAuthCandidates(dir, "kgat-acct");
+    assert.deepEqual(kgatAuth, [{ kind: "bearer", value: "KGAT_token_abc123456789" }]);
+
+    // 3. Legacy hex key in kaggle.json uses Basic auth
+    const legacyDir = kaggleAccountDir(dir, "legacy-acct");
+    fs.writeFileSync(
+      path.join(legacyDir, "kaggle.json"),
+      JSON.stringify({ username: "legacy_user", key: "0123456789abcdef0123456789abcdef" }),
+      { mode: 0o600 }
+    );
+    const legacyAuth = await resolveKaggleQuotaAuthCandidates(dir, "legacy-acct");
+    assert.deepEqual(legacyAuth, [{ kind: "basic", value: "legacy_user:0123456789abcdef0123456789abcdef" }]);
+
+    // 4. Revoked cached access_token falls back to OAuth refresh automatically
+    const revokedDir = kaggleAccountDir(dir, "revoked-acct");
+    fs.writeFileSync(
+      path.join(revokedDir, "credentials.json"),
+      JSON.stringify({
+        username: "oauth_user",
+        refresh_token: "rt_secret_123",
+        access_token: "revoked_but_unexpired",
+        access_token_expiration: "2099-01-01T00:00:00Z",
+      }),
+      { mode: 0o600 }
+    );
+    const revokedQuota = await fetchKaggleQuota(dir, "revoked-acct", fakeKaggle, {
+      endpoints: ["https://api.kaggle.com/v1/kernels.KernelsApiService/GetAcceleratorQuotaStatistics"],
+      curlPost: async (_url, authArgs) => {
+        if (authArgs.includes("Authorization: Bearer revoked_but_unexpired")) {
+          return JSON.stringify({ code: 401, message: "Unauthenticated" });
+        }
+        if (authArgs.includes("Authorization: Bearer fresh_oauth_token_456")) {
+          return JSON.stringify({
+            gpuQuota: { totalTimeAllowed: "108000s", timeUsed: "36000s" },
+            tpuQuota: { totalTimeAllowed: "72000s", timeUsed: "3600s" },
+          });
+        }
+        return null;
+      },
+    });
+    assert.equal(revokedQuota.gpu_hours_left, 20);
+    assert.equal(revokedQuota.tpu_hours_left, 19);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Mobile Kaggle card renders GPU/TPU remaining hours and progress bars cleanly", () => {
+  const resourcesSrc = fs.readFileSync(
+    fileURLToPath(new URL("../../web/src/pages/ResourcesPage.tsx", import.meta.url)),
+    "utf8"
+  );
+  const css = fs.readFileSync(fileURLToPath(new URL("../../web/src/styles.css", import.meta.url)), "utf8");
+
+  for (const snippet of [
+    'className="m-meters"',
+    'className="m-meter-col"',
+    "GPU 剩余",
+    "TPU 剩余",
+    'role="progressbar"',
+    'aria-label="GPU 剩余时长"',
+    'aria-label="TPU 剩余时长"',
+  ]) {
+    assert.equal(resourcesSrc.includes(snippet), true, `expected ResourcesPage to include: ${snippet}`);
+  }
+
+  assert.match(
+    css,
+    /\.meter\s*\{[^}]*position:\s*relative;[^}]*height:\s*6px;/s,
+    "expected .meter to use position: relative with explicit height"
+  );
+  assert.match(
+    css,
+    /\.meter i\s*\{[^}]*position:\s*absolute;[^}]*inset:\s*0 auto 0 0;/s,
+    "expected .meter i to fill bar height reliably across mobile browsers"
+  );
+  assert.match(
+    css,
+    /\.m-meter-col\s*\{[^}]*align-content:\s*start;/s,
+    "expected .m-meter-col to top-align columns cleanly"
+  );
 });

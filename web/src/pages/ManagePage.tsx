@@ -100,18 +100,26 @@ export function ManagePage({
       canManage: x.can_manage ?? isAdmin,
       rmId: null as string | null,
     })),
-    ...kaggle.map((x) => ({
-      key: "kaggle:" + x.name,
-      k: "kaggle" as const,
-      name: x.name,
-      detail: x.username || "",
-      ok: x.ok !== false,
-      err: x.error,
-      owner: x.owner || "管理员",
-      extra: "",
-      canManage: x.can_manage ?? isAdmin,
-      rmId: null as string | null,
-    })),
+    ...kaggle.map((x) => {
+      const parts: string[] = [];
+      if (x.username) parts.push(x.username);
+      const gLeft = x.gpu_hours_left ?? x.quota_hours_left;
+      const gTot = x.gpu_hours_total ?? x.quota_hours_total;
+      if (gLeft != null && gTot) parts.push(`GPU ${gLeft}/${gTot}h`);
+      if (x.tpu_hours_left != null && x.tpu_hours_total) parts.push(`TPU ${x.tpu_hours_left}/${x.tpu_hours_total}h`);
+      return {
+        key: "kaggle:" + x.name,
+        k: "kaggle" as const,
+        name: x.name,
+        detail: parts.join(" · "),
+        ok: x.ok !== false,
+        err: x.error,
+        owner: x.owner || "管理员",
+        extra: "",
+        canManage: x.can_manage ?? isAdmin,
+        rmId: null as string | null,
+      };
+    }),
   ];
 
   return (

@@ -103,7 +103,17 @@ function inventory() {
         status: "ready",
         availability: "batch_on_demand",
         observed_at: now(),
-        accounts: [{ name: "main", username: "demo-user", ok: true, gpu_hours_left: 24, gpu_hours_total: 30 }],
+        accounts: [
+          {
+            name: "main",
+            username: "demo-user",
+            ok: true,
+            gpu_hours_left: 24,
+            gpu_hours_total: 30,
+            tpu_hours_left: 20,
+            tpu_hours_total: 20,
+          },
+        ],
         active_jobs: kjobs,
       },
     ],
