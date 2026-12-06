@@ -273,14 +273,31 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "compute_pull",
-    description: "Download outputs of a completed Kaggle batch job and optionally read a file.",
+    description:
+      "Download outputs from a Kaggle batch job, a Colab session, or an authorized SSH host and optionally read a text file inline.",
     inputSchema: {
       type: "object",
-      required: ["target"],
       properties: {
-        provider: { type: "string", description: "'kaggle' (default)" },
-        target: { type: "string", description: "Kaggle job_id" },
-        file: { type: "string", description: "Optional output filename to read inline" },
+        provider: {
+          type: "string",
+          description: "'kaggle' (default), 'colab', or 'ssh:<id>'",
+        },
+        target: {
+          type: "string",
+          description: "Kaggle job_id, Colab session name, or SSH host id when provider='ssh'",
+        },
+        remote_path: {
+          type: "string",
+          description: "Remote file or directory path to pull from a Colab session or SSH host",
+        },
+        file: {
+          type: "string",
+          description: "Optional filename to read inline (or remote path fallback on Colab/SSH)",
+        },
+        include_archive: {
+          type: "boolean",
+          description: "For Colab/SSH: include base64-encoded tar.gz archive in response (default false in MCP)",
+        },
       },
       additionalProperties: false,
     },
@@ -575,8 +592,14 @@ async function dispatchAction(
       return await getComputeStatus(cfg, args as StatusInput, principal);
     case "compute_logs":
       return await getComputeLogs(cfg, { provider: "kaggle", ...(args as LogsInput) }, principal);
-    case "compute_pull":
-      return await pullComputeOutput(cfg, { provider: "kaggle", ...(args as PullInput) }, principal);
+    case "compute_pull": {
+      const pullArgs = args as PullInput;
+      return await pullComputeOutput(
+        cfg,
+        { ...pullArgs, provider: pullArgs.provider || "kaggle" },
+        principal
+      );
+    }
     case "compute_kaggle_submit":
       return await submitKaggleCompute(cfg, args as KaggleSubmitInput, principal);
     case "compute_kaggle_datasets_search":
@@ -736,10 +759,14 @@ async function handleMcp(
 
   if (method === "tools/call") {
     const toolName = typeof params.name === "string" ? params.name : "";
-    const args =
+    const rawArgs =
       params.arguments && typeof params.arguments === "object"
         ? (params.arguments as Record<string, unknown>)
         : {};
+    const args =
+      toolName === "compute_pull" && rawArgs.include_archive === undefined
+        ? { ...rawArgs, include_archive: false }
+        : rawArgs;
     const result = await dispatchAction(stateDir, toolName, args, principal);
     const isError = result?.ok === false;
     sendJson(res, 200, {
@@ -995,10 +1022,10 @@ export function createComputeServer({
         return;
       }
 
-      if (req.method === "POST" && pathname === "/v1/pull") {
+      if (req.method === "POST" && (pathname === "/v1/pull" || pathname === "/v1/download")) {
         const body = await readJsonBody(req);
         const result = await dispatchAction(stateDir, "compute_pull", body, principal);
-        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt, req);
         return;
       }
 

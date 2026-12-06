@@ -42,6 +42,7 @@ import {
   listActiveCompute,
   loadComputeConfig,
   loginKaggleAccount,
+  pullComputeOutput,
   recordOwnership,
   redactSecrets,
   removeSshProvider,
@@ -49,6 +50,7 @@ import {
   startColabLogin,
   submitFeedback,
   uploadCompute,
+  validateArchiveEntries,
 } from "../src/providers.js";
 import { COLAB_CATALOG, KAGGLE_CATALOG, matchResources, parseSshProbeOutput } from "../src/resources.js";
 import { createComputeServer } from "../src/server.js";
@@ -1674,5 +1676,469 @@ process.exit(1);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const execFileAsync = promisify(execFile);
+
+test("validateArchiveEntries rejects absolute paths and directory traversal", () => {
+  assert.equal(validateArchiveEntries(["out.txt"]).ok, true);
+  assert.equal(validateArchiveEntries(["results/", "results/metrics.json"]).ok, true);
+  assert.equal(validateArchiveEntries([]).ok, false);
+  assert.equal(validateArchiveEntries(["/etc/passwd"]).ok, false);
+  assert.equal(validateArchiveEntries(["../evil.txt"]).ok, false);
+  assert.equal(validateArchiveEntries(["results/../../evil.txt"]).ok, false);
+});
+
+test("pullComputeOutput supports SSH hosts with isolation, workdir resolution, secret redaction, and size limits", async () => {
+  const dir = mkTmpDir();
+  const remoteRoot = mkTmpDir();
+  try {
+    const owner: Principal = { key_id: "k1", user: "owner", role: "admin", allowed_providers: ["*"] };
+    const bob: Principal = { key_id: "k2", user: "bob", role: "user", allowed_providers: ["*"] };
+    const colabOnly: Principal = { key_id: "k3", user: "owner", role: "user", allowed_providers: ["colab"] };
+
+    const bobWorkdir = path.join(remoteRoot, "bob-work");
+    fs.mkdirSync(path.join(bobWorkdir, "sub"), { recursive: true });
+    const secretFile = path.join(remoteRoot, "secret.txt");
+    fs.writeFileSync(
+      secretFile,
+      "ok line\ntoken=cgw_0123456789abcdef0123456789abcdef\nBearer supersecretvalue123456\n",
+      "utf8"
+    );
+    const binFile = path.join(remoteRoot, "weights.bin");
+    fs.writeFileSync(binFile, Buffer.from([0x00, 0x01, 0x02, 0xff, 0x00, 0x42]));
+    fs.writeFileSync(path.join(bobWorkdir, "sub", "metrics.json"), '{"acc": 0.99}\n', "utf8");
+    const bigFile = path.join(remoteRoot, "big.bin");
+    fs.writeFileSync(bigFile, Buffer.alloc(16 * 1024, 0x41));
+
+    const cfg0 = loadComputeConfig(dir);
+    addSshProvider(cfg0, { id: "localbox", host: "localhost", owner: "owner" }, owner);
+    addSshProvider(
+      loadComputeConfig(dir),
+      {
+        id: "sharedlab",
+        host: "localhost",
+        owner: "owner",
+        user_map: { bob: { host: "localhost", workdir: bobWorkdir } },
+      },
+      owner
+    );
+    const cfg = loadComputeConfig(dir);
+
+    // Default-deny isolation & provider allowlist checks
+    const bobDenied = await pullComputeOutput(cfg, { provider: "ssh:localbox", remote_path: secretFile }, bob);
+    assert.equal(bobDenied.ok, false);
+    assert.equal(bobDenied.status, 403);
+
+    const allowDenied = await pullComputeOutput(
+      cfg,
+      { provider: "ssh:localbox", remote_path: secretFile },
+      colabOnly
+    );
+    assert.equal(allowDenied.ok, false);
+    assert.equal(allowDenied.status, 403);
+
+    const unknownHost = await pullComputeOutput(cfg, { provider: "ssh:nope", remote_path: secretFile }, owner);
+    assert.equal(unknownHost.ok, false);
+    assert.equal(unknownHost.status, 404);
+
+    // Missing remote path -> 404, root -> 400
+    const missing = await pullComputeOutput(
+      cfg,
+      { provider: "ssh:localbox", remote_path: path.join(remoteRoot, "does-not-exist.txt") },
+      owner
+    );
+    assert.equal(missing.ok, false);
+    assert.equal(missing.status, 404);
+
+    const rootDenied = await pullComputeOutput(cfg, { provider: "ssh:localbox", remote_path: "/" }, owner);
+    assert.equal(rootDenied.ok, false);
+    assert.equal(rootDenied.status, 400);
+
+    // Single file pull with inline preview redacts secrets and omits archive when include_archive=false
+    const inlineFile = await pullComputeOutput(
+      cfg,
+      { provider: "ssh:localbox", remote_path: secretFile, include_archive: false },
+      owner
+    );
+    assert.equal(inlineFile.ok, true);
+    assert.equal(inlineFile.kind, "file");
+    assert.equal(inlineFile.archive_base64, undefined);
+    assert.equal(typeof inlineFile.content, "string");
+    assert.equal(String(inlineFile.content).includes("cgw_0123"), false);
+    assert.equal(String(inlineFile.content).includes("supersecretvalue"), false);
+    assert.equal(String(inlineFile.content).includes("[REDACTED]"), true);
+
+    // Binary file pull marks binary=true instead of returning garbled content
+    const binPull = await pullComputeOutput(
+      cfg,
+      { provider: "ssh:localbox", remote_path: binFile, include_archive: false },
+      owner
+    );
+    assert.equal(binPull.ok, true);
+    assert.equal(binPull.binary, true);
+    assert.equal(binPull.content, undefined);
+
+    // user_map relative path resolves against bob's workdir and supports directory pull + --file preview
+    const dirPull = await pullComputeOutput(
+      cfg,
+      { provider: "ssh:sharedlab", remote_path: "sub", file: "metrics.json", include_archive: true },
+      bob
+    );
+    assert.equal(dirPull.ok, true);
+    assert.equal(dirPull.isolation, "user_map");
+    assert.equal(dirPull.kind, "directory");
+    assert.equal(typeof dirPull.archive_base64, "string");
+    assert.deepEqual(dirPull.files, ["sub/metrics.json"]);
+    assert.equal(dirPull.content, '{"acc": 0.99}\n');
+
+    // Size limit enforcement -> 413
+    const tooBig = await pullComputeOutput(
+      cfg,
+      { provider: "ssh:localbox", remote_path: bigFile, include_archive: true },
+      owner,
+      { maxBytes: 128 }
+    );
+    assert.equal(tooBig.ok, false);
+    assert.equal(tooBig.status, 413);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(remoteRoot, { recursive: true, force: true });
+  }
+});
+
+test("pullComputeOutput supports Colab sessions with ownership isolation, cleanup, and size limits", async () => {
+  const dir = mkTmpDir();
+  const remoteRoot = mkTmpDir();
+  try {
+    const tpath = colabTokenPath(dir, "ultra1");
+    fs.writeFileSync(tpath, JSON.stringify({ token: "ya29.fake-token" }), { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(path.dirname(tpath), "sessions.json"),
+      JSON.stringify({ sessions: { work1: { endpoint: "ep-1", gpu: "T4" } } }),
+      { mode: 0o600 }
+    );
+    recordOwnership(dir, "colab:work1", "owner", { provider: "colab" });
+
+    const remoteFile = path.join(remoteRoot, "report.txt");
+    fs.writeFileSync(remoteFile, "loss=0.12\ntoken=KGAT_abcdef1234567890\n", "utf8");
+    const remoteDir = path.join(remoteRoot, "artifacts");
+    fs.mkdirSync(remoteDir, { recursive: true });
+    fs.writeFileSync(path.join(remoteDir, "summary.json"), '{"step": 42}\n', "utf8");
+
+    const actionLog = path.join(dir, "colab-actions.jsonl");
+    const fakeBin = path.join(dir, "fake-colab");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(actionLog)}, JSON.stringify(args) + "\\n");
+
+if (args[0] === "exec") {
+  const fIdx = args.indexOf("-f");
+  const scriptPath = fIdx >= 0 ? args[fIdx + 1] : "";
+  const out = execFileSync("python3", [scriptPath], { encoding: "utf8" });
+  process.stdout.write(out);
+  process.exit(0);
+}
+if (args[0] === "download") {
+  const remoteTmp = args[args.length - 2];
+  const localTmp = args[args.length - 1];
+  fs.copyFileSync(remoteTmp, localTmp);
+  process.exit(0);
+}
+process.exit(1);
+`,
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(
+      path.join(dir, "providers.json"),
+      JSON.stringify({ colab_enabled: true, colab_bin: fakeBin }, null, 2),
+      { mode: 0o600 }
+    );
+
+    const cfg = loadComputeConfig(dir);
+    const owner: Principal = { key_id: "k1", user: "owner", role: "admin", allowed_providers: ["*"] };
+    const bob: Principal = { key_id: "k2", user: "bob", role: "user", allowed_providers: ["*"] };
+    const sshOnly: Principal = { key_id: "k3", user: "owner", role: "user", allowed_providers: ["ssh:box"] };
+
+    // Cross-user ownership & provider allowlist checks
+    const bobDenied = await pullComputeOutput(
+      cfg,
+      { provider: "colab", target: "work1", remote_path: remoteFile },
+      bob
+    );
+    assert.equal(bobDenied.ok, false);
+    assert.equal(bobDenied.status, 403);
+
+    const allowDenied = await pullComputeOutput(
+      cfg,
+      { provider: "colab", target: "work1", remote_path: remoteFile },
+      sshOnly
+    );
+    assert.equal(allowDenied.ok, false);
+    assert.equal(allowDenied.status, 403);
+
+    // Missing session -> 404, missing remote file -> 404
+    const noSess = await pullComputeOutput(
+      cfg,
+      { provider: "colab", target: "missing-sess", remote_path: remoteFile },
+      owner
+    );
+    assert.equal(noSess.ok, false);
+    assert.equal(noSess.status, 404);
+
+    const noFile = await pullComputeOutput(
+      cfg,
+      { provider: "colab", target: "work1", remote_path: path.join(remoteRoot, "missing.txt") },
+      owner
+    );
+    assert.equal(noFile.ok, false);
+    assert.equal(noFile.status, 404);
+
+    // Pull single file with secret redaction & verify remote temp tar cleanup
+    const fileRes = await pullComputeOutput(
+      cfg,
+      { provider: "colab", target: "work1", remote_path: remoteFile, include_archive: false },
+      owner
+    );
+    assert.equal(fileRes.ok, true);
+    assert.equal(fileRes.provider, "colab");
+    assert.equal(fileRes.session, "work1");
+    assert.equal(fileRes.kind, "file");
+    assert.equal(fileRes.archive_base64, undefined);
+    assert.equal(String(fileRes.content).includes("KGAT_"), false);
+    assert.equal(String(fileRes.content).includes("[REDACTED]"), true);
+
+    const loggedCalls = fs
+      .readFileSync(actionLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as string[]);
+    const dlCall = loggedCalls.find((c) => c[0] === "download");
+    assert.ok(dlCall, "expected colab download to be invoked");
+    const remoteTmpUsed = dlCall[dlCall.length - 2];
+    assert.equal(fs.existsSync(remoteTmpUsed), false, "expected remote temporary tar.gz to be cleaned up");
+
+    // Pull directory via colab:<session> shorthand with archive
+    const dirRes = await pullComputeOutput(
+      cfg,
+      { provider: "colab:work1", remote_path: remoteDir, file: "summary.json", include_archive: true },
+      owner
+    );
+    assert.equal(dirRes.ok, true);
+    assert.equal(dirRes.kind, "directory");
+    assert.equal(typeof dirRes.archive_base64, "string");
+    assert.deepEqual(dirRes.files, ["artifacts/summary.json"]);
+    assert.equal(dirRes.content, '{"step": 42}\n');
+
+    // Size limit enforcement -> 413
+    const tooLarge = await pullComputeOutput(
+      cfg,
+      { provider: "colab", target: "work1", remote_path: remoteFile },
+      owner,
+      { maxBytes: 16 }
+    );
+    assert.equal(tooLarge.ok, false);
+    assert.equal(tooLarge.status, 413);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(remoteRoot, { recursive: true, force: true });
+  }
+});
+
+test("HTTP /v1/pull, /v1/download, MCP compute_pull, and CLI pull/download work end-to-end for SSH and Colab", async () => {
+  const dir = mkTmpDir();
+  const remoteRoot = mkTmpDir();
+  const clientOut = mkTmpDir();
+  const server = createComputeServer({ stateDir: dir });
+
+  try {
+    // Seed fake Colab account + session + SSH localhost host
+    const tpath = colabTokenPath(dir, "ultra1");
+    fs.writeFileSync(tpath, JSON.stringify({ token: "ya29.fake-token" }), { mode: 0o600 });
+    fs.writeFileSync(
+      path.join(path.dirname(tpath), "sessions.json"),
+      JSON.stringify({ sessions: { s1: { endpoint: "ep-1", gpu: "T4" } } }),
+      { mode: 0o600 }
+    );
+    recordOwnership(dir, "colab:s1", "owner", { provider: "colab" });
+
+    const fakeBin = path.join(dir, "fake-colab");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node
+const { execFileSync } = require("node:child_process");
+const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "exec") {
+  const scriptPath = args[args.indexOf("-f") + 1];
+  process.stdout.write(execFileSync("python3", [scriptPath], { encoding: "utf8" }));
+  process.exit(0);
+}
+if (args[0] === "download") {
+  fs.copyFileSync(args[args.length - 2], args[args.length - 1]);
+  process.exit(0);
+}
+process.exit(1);
+`,
+      { mode: 0o755 }
+    );
+    fs.writeFileSync(
+      path.join(dir, "providers.json"),
+      JSON.stringify(
+        {
+          colab_enabled: true,
+          colab_bin: fakeBin,
+          ssh_hosts: [{ id: "localbox", host: "localhost", owner: "owner" }],
+        },
+        null,
+        2
+      ),
+      { mode: 0o600 }
+    );
+
+    // Create remote files & directories
+    const sshFile = path.join(remoteRoot, "gpu.txt");
+    fs.writeFileSync(sshFile, "RTX 3090\ntoken=cgw_0123456789abcdef0123456789abcdef\n", "utf8");
+    const sshDir = path.join(remoteRoot, "run_out");
+    fs.mkdirSync(path.join(sshDir, "nested"), { recursive: true });
+    fs.writeFileSync(path.join(sshDir, "nested", "log.txt"), "epoch=10\n", "utf8");
+    const colabFile = path.join(remoteRoot, "preds.csv");
+    fs.writeFileSync(colabFile, "id,pred\n1,0.95\n", "utf8");
+
+    const adminKey = createKey(dir, { user: "owner", role: "admin", allowed_providers: ["*"] });
+    const bobKey = createKey(dir, { user: "bob", role: "user", allowed_providers: ["*"] });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. Default-deny auth on /v1/pull and /v1/download
+    const unauthPull = await fetch(`${baseUrl}/v1/pull`, { method: "POST", body: "{}" });
+    const unauthDl = await fetch(`${baseUrl}/v1/download`, { method: "POST", body: "{}" });
+    assert.equal(unauthPull.status, 401);
+    assert.equal(unauthDl.status, 401);
+
+    // 2. Cross-user 403 over HTTP on /v1/download
+    const bobHttp = await fetch(`${baseUrl}/v1/download`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${bobKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "colab", target: "s1", remote_path: colabFile }),
+    });
+    assert.equal(bobHttp.status, 403);
+
+    // 3. REST /v1/download returns archive_base64 by default
+    const restDl = await fetch(`${baseUrl}/v1/download`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ provider: "ssh:localbox", remote_path: sshFile }),
+    });
+    assert.equal(restDl.status, 200);
+    const restJson = (await restDl.json()) as { ok: boolean; archive_base64?: string; kind?: string };
+    assert.equal(restJson.ok, true);
+    assert.equal(restJson.kind, "file");
+    assert.equal(typeof restJson.archive_base64, "string");
+
+    // 4. MCP tools/list exposes all 17 tools (13 core + 4 Kaggle) and MCP compute_pull omits archive_base64 by default while redacting inline content
+    const mcpList = (await (
+      await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+      })
+    ).json()) as { result: { tools: Array<{ name: string; inputSchema: { properties: Record<string, unknown> } }> } };
+    assert.equal(mcpList.result.tools.length, 17);
+    const pullTool = mcpList.result.tools.find((t) => t.name === "compute_pull");
+    assert.ok(pullTool && "remote_path" in pullTool.inputSchema.properties);
+
+    const mcpCall = (await (
+      await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: {
+            name: "compute_pull",
+            arguments: { provider: "ssh:localbox", remote_path: sshFile },
+          },
+        }),
+      })
+    ).json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    assert.equal(mcpCall.result.isError, false);
+    const mcpPayload = JSON.parse(mcpCall.result.content[0].text) as {
+      ok: boolean;
+      archive_base64?: string;
+      content?: string;
+    };
+    assert.equal(mcpPayload.ok, true);
+    assert.equal(mcpPayload.archive_base64, undefined);
+    assert.equal(mcpPayload.content?.includes("RTX 3090"), true);
+    assert.equal(mcpPayload.content?.includes("cgw_0123"), false);
+    assert.equal(mcpPayload.content?.includes("[REDACTED]"), true);
+
+    // 5. CLI `compute pull` & `compute download` extract files and directories cleanly to local paths
+    const cliPath = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+    const cliEnv = {
+      ...process.env,
+      COMPUTE_URL: baseUrl,
+      COMPUTE_KEY: adminKey.token,
+      COMPUTE_CLIENT_CONFIG: path.join(dir, "no-client.json"),
+    };
+
+    // 5a. SSH single file renamed to explicit local file
+    const renamedDest = path.join(clientOut, "renamed-gpu.txt");
+    const cli1 = await execFileAsync("node", [cliPath, "pull", "ssh:localbox", sshFile, renamedDest], {
+      env: cliEnv,
+    });
+    const out1 = JSON.parse(cli1.stdout) as { ok: boolean; saved_to: string; archive_base64?: string };
+    assert.equal(out1.ok, true);
+    assert.equal(out1.archive_base64, undefined);
+    assert.equal(out1.saved_to, renamedDest);
+    assert.match(fs.readFileSync(renamedDest, "utf8"), /RTX 3090/);
+
+    // 5b. SSH directory renamed to non-existent local directory via `download` alias
+    const renamedDir = path.join(clientOut, "my-run-out");
+    const cli2 = await execFileAsync("node", [cliPath, "download", "ssh:localbox", sshDir, renamedDir], {
+      env: cliEnv,
+    });
+    const out2 = JSON.parse(cli2.stdout) as { ok: boolean; saved_to: string; kind: string };
+    assert.equal(out2.ok, true);
+    assert.equal(out2.kind, "directory");
+    assert.equal(out2.saved_to, renamedDir);
+    assert.equal(fs.readFileSync(path.join(renamedDir, "nested", "log.txt"), "utf8"), "epoch=10\n");
+
+    // 5c. Colab single file downloaded into an existing directory via `-t s1`
+    const existingDir = path.join(clientOut, "colab-downloads");
+    fs.mkdirSync(existingDir, { recursive: true });
+    const cli3 = await execFileAsync(
+      "node",
+      [cliPath, "download", "colab", colabFile, existingDir, "-t", "s1"],
+      { env: cliEnv }
+    );
+    const out3 = JSON.parse(cli3.stdout) as { ok: boolean; saved_to: string; session: string };
+    assert.equal(out3.ok, true);
+    assert.equal(out3.session, "s1");
+    assert.equal(out3.saved_to, path.join(existingDir, "preds.csv"));
+    assert.equal(fs.readFileSync(path.join(existingDir, "preds.csv"), "utf8"), "id,pred\n1,0.95\n");
+
+    // 5d. Colab directory downloaded via `colab:s1` shorthand into existing dir
+    const cli4 = await execFileAsync("node", [cliPath, "pull", "colab:s1", sshDir, existingDir], {
+      env: cliEnv,
+    });
+    const out4 = JSON.parse(cli4.stdout) as { ok: boolean; saved_to: string };
+    assert.equal(out4.ok, true);
+    assert.equal(out4.saved_to, path.join(existingDir, "run_out"));
+    assert.equal(fs.readFileSync(path.join(existingDir, "run_out", "nested", "log.txt"), "utf8"), "epoch=10\n");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(remoteRoot, { recursive: true, force: true });
+    fs.rmSync(clientOut, { recursive: true, force: true });
   }
 });
