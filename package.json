@@ -1,24 +1,50 @@
 {
-  "name": "compute-gateway",
+  "name": "@humanive/compute",
   "version": "0.1.0",
   "description": "Minimal standalone Compute Gateway for personal SSH, Colab, and Kaggle compute access (CLI + HTTP + optional MCP)",
+  "keywords": [
+    "compute",
+    "gpu",
+    "ssh",
+    "colab",
+    "kaggle",
+    "cli",
+    "mcp",
+    "humanive"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Humanive/compute.git"
+  },
+  "homepage": "https://github.com/Humanive/compute#readme",
+  "bugs": {
+    "url": "https://github.com/Humanive/compute/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "type": "module",
   "main": "./dist/src/server.js",
   "bin": {
-    "compute": "./dist/src/cli.js"
+    "compute": "dist/src/cli.js"
   },
   "files": [
     "dist/src",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc && chmod +x dist/src/cli.js",
     "build:web": "npm --prefix web run build",
-    "clean": "rm -rf dist web/dist",
+    "clean": "rm -rf dist web/dist .npm-release",
     "start": "node ./dist/src/cli.js serve",
     "test": "npm run build && node --test ./dist/test/unit.test.js",
-    "test:e2e": "npm run build && node ./dist/test/e2e.test.js"
+    "test:pack": "npm run build && node scripts/pack-smoke.mjs",
+    "test:e2e": "npm run build && node ./dist/test/e2e.test.js",
+    "prepublishOnly": "npm run build"
   },
   "engines": {
     "node": ">=20"

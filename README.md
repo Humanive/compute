@@ -37,15 +37,26 @@ Personal research compute is fragmented across heterogeneous sources: shared lab
 
 ## Usage
 
-### 1. Build & Install
+### 1. Install
+
+Requires Node.js `>= 20`. Install the published CLI globally from npm:
+
+```bash
+npm install -g @humanive/compute
+compute --version
+```
+
+Or run from source for development:
 
 ```bash
 git clone https://github.com/Humanive/compute.git
 cd compute
 npm install
 npm run build
-npm link   # optional: puts `compute` on PATH
+node ./dist/src/cli.js --version
 ```
+
+See [docs/npm-publishing.md](docs/npm-publishing.md) for OIDC release automation and cross-machine updates.
 
 ### 2. Start Gateway & Authenticate
 

@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import readline from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import { createKey, listKeys, revokeKey } from "./auth.js";
 import { getStateDir, validateArchiveEntries } from "./providers.js";
 import { createComputeServer, warmGatewayCaches } from "./server.js";
@@ -71,7 +72,21 @@ Gateway & Auth:
 
 Global Client Flags (override saved login for any command):
   --url <gateway_url>   --key <cgw_token>
+  --version | -V        (print CLI version)
 `);
+}
+
+function readCliMetadata(): { name: string; version: string } {
+  try {
+    const pkgPath = fileURLToPath(new URL("../../package.json", import.meta.url));
+    const parsed = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { name?: string; version?: string };
+    return {
+      name: typeof parsed.name === "string" && parsed.name ? parsed.name : "@humanive/compute",
+      version: typeof parsed.version === "string" && parsed.version ? parsed.version : "0.0.0",
+    };
+  } catch {
+    return { name: "@humanive/compute", version: "0.0.0" };
+  }
 }
 
 type FlagValue = string | boolean;
@@ -947,6 +962,15 @@ async function main(): Promise<void> {
   if (!cmd || cmd === "-h" || cmd === "--help") {
     usage();
     process.exit(cmd ? 0 : 2);
+  }
+  if (cmd === "--version" || cmd === "-V" || cmd === "-v" || cmd === "version") {
+    const meta = readCliMetadata();
+    if (rest.includes("--json")) {
+      console.log(JSON.stringify({ ok: true, name: meta.name, version: meta.version }, null, 2));
+    } else {
+      console.log(meta.version);
+    }
+    return;
   }
 
   const { pos, flags, multiFlags } = parseFlags(rest);
