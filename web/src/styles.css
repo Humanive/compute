@@ -435,14 +435,9 @@ textarea.in.mono {
   font-size: 14px;
 }
 .login-prefs {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-.login-alt .seg button {
-  padding: 4px 10px;
-  font-size: 13px;
+  gap: 4px;
 }
 
 /* ================= sidebar ================= */
@@ -554,28 +549,41 @@ textarea.in.mono {
 .side-foot {
   margin-top: auto;
   display: grid;
-  gap: 14px;
-}
-.side-prefs {
-  display: grid;
   gap: 8px;
 }
-.side-foot .seg {
-  justify-self: stretch;
-  display: grid;
-  grid-template-columns: repeat(3, 1fr);
+.side-prefs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
-.side-foot .seg.lang {
-  grid-template-columns: repeat(2, 1fr);
-}
-.side-foot .seg button {
+.pref-btn {
+  display: inline-flex;
+  align-items: center;
   justify-content: center;
-  padding: 4px 0;
-  font-size: 13px;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--r-sm);
+  background: none;
+  color: var(--ink-3);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s, color 0.15s;
 }
-.theme-cycle,
-.lang-cycle {
-  display: none;
+.pref-btn:hover {
+  background: var(--paper-3);
+  color: var(--ink);
+}
+.pref-btn .ic {
+  width: 15px;
+  height: 15px;
+}
+.side-prefs .pref-btn {
+  flex: 1;
+  min-width: 0;
 }
 .who {
   display: flex;
@@ -640,9 +648,7 @@ textarea.in.mono {
 
 /* collapsed rail */
 .app-shell.collapsed .lbl,
-.app-shell.collapsed .who-t,
-.app-shell.collapsed .side-prefs,
-.app-shell.collapsed .side-foot .seg {
+.app-shell.collapsed .who-t {
   display: none;
 }
 .app-shell.collapsed .side-top {
@@ -668,10 +674,19 @@ textarea.in.mono {
   background: var(--accent);
   color: var(--paper);
 }
-.app-shell.collapsed .theme-cycle,
-.app-shell.collapsed .lang-cycle {
-  display: grid;
-  justify-self: center;
+.app-shell.collapsed .side-prefs {
+  flex-direction: column;
+  gap: 2px;
+}
+.app-shell.collapsed .side-prefs .pref-btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+}
+.app-shell.collapsed .side-prefs .pref-btn .ic {
+  width: 18px;
+  height: 18px;
 }
 .app-shell.collapsed .who {
   flex-direction: column;
@@ -1453,13 +1468,25 @@ td .g {
     gap: 4px;
     min-width: 0;
   }
-  .side-foot .seg,
-  .side-foot .side-prefs {
+  .side-prefs,
+  .app-shell.collapsed .side-prefs {
+    flex-direction: row;
+    gap: 2px;
+  }
+  .side-prefs .lbl {
     display: none;
   }
-  .side-foot .theme-cycle,
-  .side-foot .lang-cycle {
-    display: grid;
+  .side-prefs .pref-btn,
+  .app-shell.collapsed .side-prefs .pref-btn {
+    flex: none;
+    width: 36px;
+    height: 36px;
+    padding: 0;
+  }
+  .side-prefs .pref-btn .ic,
+  .app-shell.collapsed .side-prefs .pref-btn .ic {
+    width: 18px;
+    height: 18px;
   }
   .who {
     gap: 7px;

@@ -100,16 +100,21 @@ function acceptsGzip(req: http.IncomingMessage): boolean {
   return /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
 }
 
-function tryServeWebConsole(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): boolean {
+function tryServeWebConsole(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  pathname: string,
+  webDistDir: string = WEB_DIST_DIR
+): boolean {
   if (req.method !== "GET" && req.method !== "HEAD") return false;
   if (pathname === "/v1" || pathname.startsWith("/v1/") || pathname === "/mcp" || pathname === "/healthz") {
     return false;
   }
-  if (!fs.existsSync(WEB_DIST_DIR)) return false;
+  if (!fs.existsSync(webDistDir)) return false;
 
   const rel = pathname === "/" ? "index.html" : pathname.replace(/^\/+/, "");
-  let target = path.resolve(WEB_DIST_DIR, rel);
-  if (target !== WEB_DIST_DIR && !target.startsWith(WEB_DIST_DIR + path.sep)) {
+  let target = path.resolve(webDistDir, rel);
+  if (target !== webDistDir && !target.startsWith(webDistDir + path.sep)) {
     return false;
   }
   let stat: fs.Stats | null = null;
@@ -120,11 +125,21 @@ function tryServeWebConsole(req: http.IncomingMessage, res: http.ServerResponse,
   }
   if (!stat || stat.isDirectory()) {
     if (pathname.startsWith("/assets/")) return false;
-    target = path.join(WEB_DIST_DIR, "index.html");
-    try {
-      stat = fs.statSync(target);
-    } catch {
-      return false;
+    if (pathname === "/favicon.ico") {
+      const svgFallback = path.join(webDistDir, "favicon.svg");
+      try {
+        stat = fs.statSync(svgFallback);
+        target = svgFallback;
+      } catch {
+        return false;
+      }
+    } else {
+      target = path.join(webDistDir, "index.html");
+      try {
+        stat = fs.statSync(target);
+      } catch {
+        return false;
+      }
     }
   }
 
@@ -844,7 +859,8 @@ export function warmGatewayCaches(stateDir: string): void {
 
 export function createComputeServer({
   stateDir: overrideStateDir = null,
-}: { stateDir?: string | null } = {}): http.Server {
+  webDistDir = WEB_DIST_DIR,
+}: { stateDir?: string | null; webDistDir?: string } = {}): http.Server {
   const stateDir = getStateDir(overrideStateDir);
   reconcileStaleAsyncOps(stateDir);
 
@@ -862,7 +878,7 @@ export function createComputeServer({
       }
 
       // Serve static React Web Console (zero sensitive data; all /v1/* and /mcp remain default-deny Bearer auth)
-      if (tryServeWebConsole(req, res, pathname)) {
+      if (tryServeWebConsole(req, res, pathname, webDistDir)) {
         return;
       }
 

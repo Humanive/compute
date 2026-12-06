@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 26 26">
+  <style>
+    .live { fill: #188038; }
+    .od { fill: none; stroke: #1a73e8; stroke-width: 2; }
+    .batch { fill: none; stroke: #f29900; stroke-width: 2; }
+    .ink { fill: #202124; }
+    @media (prefers-color-scheme: dark) {
+      .live { fill: #6dd58c; }
+      .od { stroke: #8ab4f8; }
+      .batch { stroke: #fdd663; }
+      .ink { fill: #e8eaed; }
+    }
+  </style>
+  <rect class="live" x="1.5" y="1.5" width="9.5" height="9.5" rx="2.5" />
+  <rect class="od" x="15.5" y="2.5" width="8" height="8" rx="2" />
+  <rect class="batch" x="2.5" y="15.5" width="8" height="8" rx="2" />
+  <rect class="ink" x="15" y="15" width="9.5" height="9.5" rx="2.5" />
+</svg>

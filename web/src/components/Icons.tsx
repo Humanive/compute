@@ -54,11 +54,25 @@ export function IconSidebar() {
   );
 }
 
-export function IconTheme() {
+export function IconTheme({ theme }: { theme?: "paper" | "dark" | "sketch" }) {
+  if (theme === "dark") {
+    return (
+      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M20.5 14.5A8.5 8.5 0 1 1 9.5 3.5a6.8 6.8 0 0 0 11 11z" />
+      </svg>
+    );
+  }
+  if (theme === "sketch") {
+    return (
+      <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
+        <path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4z" />
+      </svg>
+    );
+  }
   return (
     <svg className="ic" viewBox="0 0 24 24" aria-hidden="true">
-      <circle cx="12" cy="12" r="8" />
-      <path d="M12 4a8 8 0 0 1 0 16z" fill="currentColor" />
+      <circle cx="12" cy="12" r="4" />
+      <path d="M12 2.5v2.2M12 19.3v2.2M4.7 4.7l1.6 1.6M17.7 17.7l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.7 19.3l1.6-1.6M17.7 6.3l1.6-1.6" />
     </svg>
   );
 }

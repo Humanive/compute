@@ -2794,18 +2794,19 @@ test("Web console i18n provides complete Japanese (ja) and Chinese (zh) localiza
     });
     assert.match(zhDoc, /# Compute Gateway 接入指南（taro）/);
 
-    // 6. HTML pre-hydration lang + CSS Japanese font & language switcher rules
+    // 6. HTML pre-hydration lang + CSS Japanese font & compact language switcher rules
     assert.equal(indexHtml.includes('localStorage.getItem("compute.lang")'), true);
     assert.equal(indexHtml.includes("document.documentElement.dataset.lang"), true);
     assert.equal(css.includes(':root[data-lang="ja"]'), true);
-    assert.equal(css.includes(".side-foot .seg.lang"), true);
-    assert.equal(css.includes(".lang-cycle"), true);
+    assert.equal(css.includes(".side-prefs"), true);
+    assert.equal(css.includes(".pref-btn"), true);
 
     // 7. No hardcoded CJK UI strings remain in React views or API client
     const uiFiles = [
       "src/App.tsx",
       "src/api.ts",
       "src/demo.ts",
+      "src/components/Icons.tsx",
       "src/components/KeysPanel.tsx",
       "src/pages/ResourcesPage.tsx",
       "src/pages/JobsPage.tsx",
@@ -2823,5 +2824,55 @@ test("Web console i18n provides complete Japanese (ja) and Chinese (zh) localiza
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Web Console provides SVG favicon (including /favicon.ico fallback) and compact theme/language toggles (#24)", async () => {
+  const webRoot = fileURLToPath(new URL("../../web", import.meta.url));
+  const indexHtml = fs.readFileSync(path.join(webRoot, "index.html"), "utf8");
+  const faviconSvg = fs.readFileSync(path.join(webRoot, "public/favicon.svg"), "utf8");
+  const appTsx = fs.readFileSync(path.join(webRoot, "src/App.tsx"), "utf8");
+  const iconsTsx = fs.readFileSync(path.join(webRoot, "src/components/Icons.tsx"), "utf8");
+  const css = fs.readFileSync(path.join(webRoot, "src/styles.css"), "utf8");
+
+  // 1. SVG favicon asset and HTML link tags
+  assert.match(faviconSvg, /^<svg[^>]+viewBox="0 0 26 26"/);
+  assert.equal(faviconSvg.includes("prefers-color-scheme: dark"), true);
+  assert.equal(indexHtml.includes('<link rel="icon" type="image/svg+xml" href="/favicon.svg" />'), true);
+  assert.equal(indexHtml.includes('<link rel="shortcut icon" href="/favicon.svg" />'), true);
+
+  // 2. Compact single-row language & theme toggles replace bulky segmented pill bars in sidebar & login
+  assert.equal(appTsx.includes('className="seg lang"'), false);
+  assert.equal(appTsx.includes('className="seg theme"'), false);
+  assert.equal(appTsx.includes('className="pref-btn lang-cycle"'), true);
+  assert.equal(appTsx.includes('className="pref-btn theme-cycle"'), true);
+  assert.equal(appTsx.includes("<IconTheme theme={theme} />"), true);
+  assert.equal(iconsTsx.includes('theme === "dark"'), true);
+  assert.equal(iconsTsx.includes('theme === "sketch"'), true);
+  assert.match(css, /\.side-prefs\s*\{[^}]*display:\s*flex;/s);
+  assert.match(css, /\.pref-btn\s*\{[^}]*height:\s*30px;/s);
+
+  // 3. Server serves /favicon.svg and /favicon.ico as image/svg+xml (not index.html)
+  const stateDir = mkTmpDir();
+  const webDistDir = mkTmpDir();
+  fs.writeFileSync(path.join(webDistDir, "index.html"), indexHtml, "utf8");
+  fs.writeFileSync(path.join(webDistDir, "favicon.svg"), faviconSvg, "utf8");
+  const server = createComputeServer({ stateDir, webDistDir });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const port = (server.address() as AddressInfo).port;
+    const svgRes = await fetch(`http://127.0.0.1:${port}/favicon.svg`);
+    assert.equal(svgRes.status, 200);
+    assert.equal(svgRes.headers.get("content-type"), "image/svg+xml");
+    assert.equal(await svgRes.text(), faviconSvg);
+
+    const icoRes = await fetch(`http://127.0.0.1:${port}/favicon.ico`);
+    assert.equal(icoRes.status, 200);
+    assert.equal(icoRes.headers.get("content-type"), "image/svg+xml");
+    assert.equal(await icoRes.text(), faviconSvg);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(webDistDir, { recursive: true, force: true });
   }
 });
