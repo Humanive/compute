@@ -1595,7 +1595,7 @@ function readDatasetFilePreview(
   if (!norm) return { file_error: `Invalid file path '${relFile}'` };
   if (!fs.existsSync(destDir)) return { file_error: "Dataset directory not found" };
   const realRoot = fs.realpathSync(destDir);
-  const candidate = path.resolve(destDir, norm);
+  const candidate = path.resolve(realRoot, norm);
   if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
     return { file_error: `File '${norm}' escapes dataset directory` };
   }
@@ -1720,7 +1720,7 @@ export function resolveKaggleDatasetArtifact(
     if (!norm) {
       return { ok: false, status: 400, error: `Invalid file path '${file}'` };
     }
-    const candidate = path.resolve(destDir, norm);
+    const candidate = path.resolve(realRoot, norm);
     if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
       return { ok: false, status: 400, error: `File '${norm}' escapes dataset directory` };
     }

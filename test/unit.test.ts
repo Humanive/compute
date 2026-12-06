@@ -2548,3 +2548,26 @@ process.exit(1);
     fs.rmSync(clientOut, { recursive: true, force: true });
   }
 });
+
+test("CLI --version and --help report package metadata without requiring gateway auth", async () => {
+  const execFileAsync = promisify(execFile);
+  const pkgPath = fileURLToPath(new URL("../../package.json", import.meta.url));
+  const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { name: string; version: string };
+  const cliPath = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+
+  const ver = await execFileAsync("node", [cliPath, "--version"]);
+  assert.equal(ver.stdout.trim(), pkg.version);
+
+  const verShort = await execFileAsync("node", [cliPath, "-V"]);
+  assert.equal(verShort.stdout.trim(), pkg.version);
+
+  const verJson = await execFileAsync("node", [cliPath, "version", "--json"]);
+  const parsed = JSON.parse(verJson.stdout) as { ok: boolean; name: string; version: string };
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.name, pkg.name);
+  assert.equal(parsed.version, pkg.version);
+
+  const help = await execFileAsync("node", [cliPath, "--help"]);
+  assert.match(help.stderr, /compute — personal compute gateway/);
+  assert.match(help.stderr, /--version/);
+});
