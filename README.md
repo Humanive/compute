@@ -94,8 +94,13 @@ compute request T4 -s work1
 compute exec colab "nvidia-smi" -t work1
 compute release work1
 
-# Kaggle batch job lifecycle
+# Kaggle batch job lifecycle (commands, scripts/notebooks/files, and datasets)
 compute exec kaggle "nvidia-smi > /kaggle/working/gpu.txt" --card t4x2
+compute kaggle submit ./train.py --file ./utils.py --dataset owner/dataset --card t4x2
+compute kaggle submit ./notebook.ipynb --card tpuv5e8
+compute kaggle datasets search "mnist" --sort-by votes --page-size 10
+compute kaggle datasets files owner/dataset
+compute kaggle datasets download owner/dataset --unzip --out ./data
 compute status kaggle <job_id>
 compute logs <job_id>
 compute pull <job_id> --file gpu.txt

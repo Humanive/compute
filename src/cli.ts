@@ -3,7 +3,7 @@
 // - Local server & key admin: `compute serve`, `compute key create|list|revoke`
 // - Remote daily client: `compute providers`, `compute resources`, `compute match`, `compute request`, `compute exec`, ...
 
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
@@ -14,7 +14,13 @@ import readline from "node:readline/promises";
 import { createKey, listKeys, revokeKey } from "./auth.js";
 import { getStateDir } from "./providers.js";
 import { createComputeServer, warmGatewayCaches } from "./server.js";
-import type { ActionResponse, ResourceInventory, Role } from "./types.js";
+import type {
+  ActionResponse,
+  KaggleDatasetFile,
+  KaggleDatasetSummary,
+  ResourceInventory,
+  Role,
+} from "./types.js";
 
 function usage(): void {
   console.error(`compute — personal compute gateway for SSH, Colab, and Kaggle
@@ -24,7 +30,7 @@ Daily Compute:
   compute match [--gpu model] [--vram-gb N] [--count N] [--mode interactive|batch|any] [--include-partial]
   compute request <card> [-s name] [--provider colab] [--probe] [--sync|--async] [--fast-fallback] [--fallback L4,T4] [--retries N] [--backoff N] [--timeout N]
   compute request --gpu <model> [--vram-gb N] [--count N] [--mode interactive|batch|any] [--dry-run] [--include-partial]
-  compute exec <provider> <command...> [-t target] [--card t4x2] [--async] [--wait] [--timeout N]
+  compute exec <provider> <command...> [-t target] [--card t4x2] [--script file] [--file p1,p2] [--dataset owner/slug] [--async] [--wait] [--timeout N]
   compute upload <provider> <local_path> [remote_dir] [-t target]
   compute ps | list
   compute status <op_id | provider target>
@@ -32,6 +38,12 @@ Daily Compute:
   compute pull <job_id> [--file name]
   compute release <session> [--provider colab]
   compute feedback <title...> [--body "..."] [--type bug|feature|gap|feedback] [--image <path>[,path2]] [--context "..."]
+
+Kaggle Scripts & Datasets:
+  compute kaggle submit <script_or_dir> [--entry file] [--cmd "..."] [--file p1[,p2]] [--dataset owner/slug] [--card t4x2] [--name slug] [--account name] [--no-internet] [--timeout N] [-- script_args...]
+  compute kaggle datasets search [query...] [--user u] [--mine] [--sort-by hottest|votes|updated|active] [--file-type all|csv|sqlite|json|bigQuery] [--tags t1,t2] [--page N] [--page-size N] [--account name] [--json]
+  compute kaggle datasets files <owner/dataset> [--page-size N] [--account name] [--json]
+  compute kaggle datasets download <owner/dataset> [--file name] [--unzip] [--force] [--read file] [--out local_dir] [--async] [--account name] [--json]
 
 Hosts (SSH GPU servers):
   compute host ls [--json]
@@ -65,11 +77,17 @@ type FlagValue = string | boolean;
 interface ParsedFlags {
   pos: string[];
   flags: Record<string, FlagValue>;
+  multiFlags: Record<string, string[]>;
 }
 
 function parseFlags(argv: string[]): ParsedFlags {
   const pos: string[] = [];
   const flags: Record<string, FlagValue> = {};
+  const multiFlags: Record<string, string[]> = {};
+  const pushMulti = (k: string, val: string) => {
+    if (!multiFlags[k]) multiFlags[k] = [];
+    multiFlags[k].push(val);
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--") {
@@ -79,13 +97,17 @@ function parseFlags(argv: string[]): ParsedFlags {
     if (a.startsWith("--")) {
       const eq = a.indexOf("=");
       if (eq > 2) {
-        flags[a.slice(2, eq)] = a.slice(eq + 1);
+        const k = a.slice(2, eq);
+        const v = a.slice(eq + 1);
+        flags[k] = v;
+        pushMulti(k, v);
       } else {
         const k = a.slice(2);
         const next = argv[i + 1];
         if (!next || next.startsWith("-")) flags[k] = true;
         else {
           flags[k] = next;
+          pushMulti(k, next);
           i++;
         }
       }
@@ -95,18 +117,32 @@ function parseFlags(argv: string[]): ParsedFlags {
       if (!next || next.startsWith("-")) flags[k] = true;
       else {
         flags[k] = next;
+        pushMulti(k, next);
         i++;
       }
     } else {
       pos.push(a);
     }
   }
-  return { pos, flags };
+  return { pos, flags, multiFlags };
 }
 
 function strFlag(flags: Record<string, FlagValue>, key: string): string | undefined {
   const v = flags[key];
   return typeof v === "string" ? v : undefined;
+}
+
+function listFlag(multiFlags: Record<string, string[]>, ...keys: string[]): string[] {
+  const out: string[] = [];
+  for (const k of keys) {
+    for (const raw of multiFlags[k] || []) {
+      for (const part of raw.split(",")) {
+        const trimmed = part.trim();
+        if (trimmed) out.push(trimmed);
+      }
+    }
+  }
+  return out;
 }
 
 function clientConfigPath(): string {
@@ -279,6 +315,269 @@ async function apiRequest<T = ActionResponse>(
     throw new Error(`HTTP ${status}: ${msg}`);
   }
   return (json ?? text) as T;
+}
+
+function downloadBinaryStream(
+  fullUrl: string,
+  headers: Record<string, string>,
+  caFile: string,
+  outDir: string,
+  requestedFile: string,
+  timeoutMs = 180_000
+): Promise<{ saved_to: string; kind: string }> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(fullUrl);
+    const isHttps = parsed.protocol === "https:";
+    const caPath = caFile ? expandHome(caFile) : "";
+    const ca = isHttps && caPath && fs.existsSync(caPath) ? fs.readFileSync(caPath) : undefined;
+    const mod = isHttps ? https : http;
+
+    const req = mod.request(
+      parsed,
+      { method: "GET", headers, timeout: timeoutMs, ...(ca ? { ca } : {}) },
+      (res) => {
+        const status = res.statusCode || 0;
+        if (status < 200 || status >= 300) {
+          const chunks: Buffer[] = [];
+          res.on("data", (c: Buffer) => chunks.push(c));
+          res.on("end", () => {
+            const text = Buffer.concat(chunks).toString("utf8");
+            let msg = text.slice(0, 300) || `HTTP ${status}`;
+            try {
+              const j = JSON.parse(text) as { error?: string };
+              if (j?.error) msg = j.error;
+            } catch {}
+            reject(new Error(`HTTP ${status}: ${msg}`));
+          });
+          return;
+        }
+
+        fs.mkdirSync(outDir, { recursive: true });
+        const kind = String(res.headers["x-compute-artifact-kind"] || "tar.gz");
+        if (kind === "file") {
+          const relName = requestedFile
+            ? requestedFile.replace(/\\/g, "/").replace(/^\/+/, "")
+            : "download.bin";
+          const safeParts = relName.split("/").filter((p) => p && p !== "." && p !== "..");
+          const destPath = path.join(outDir, ...(safeParts.length > 0 ? safeParts : ["download.bin"]));
+          fs.mkdirSync(path.dirname(destPath), { recursive: true });
+          const ws = fs.createWriteStream(destPath);
+          ws.on("finish", () => resolve({ saved_to: destPath, kind: "file" }));
+          ws.on("error", reject);
+          res.on("error", reject);
+          res.pipe(ws);
+          return;
+        }
+
+        const tarChild = spawn("tar", ["-xzf", "-", "-C", outDir], { stdio: ["pipe", "ignore", "pipe"] });
+        let tarErr = "";
+        tarChild.stderr.on("data", (d: Buffer) => {
+          tarErr += d.toString("utf8");
+        });
+        tarChild.on("error", reject);
+        tarChild.on("close", (code) => {
+          if (code === 0) resolve({ saved_to: outDir, kind: "tar.gz" });
+          else reject(new Error(`Failed to extract dataset archive: ${tarErr.trim() || `tar exit ${code}`}`));
+        });
+        res.on("error", (err) => {
+          tarChild.kill("SIGTERM");
+          reject(err);
+        });
+        res.pipe(tarChild.stdin);
+      }
+    );
+    req.on("timeout", () => req.destroy(new Error(`Download timed out after ${timeoutMs}ms`)));
+    req.on("error", reject);
+    req.end();
+  });
+}
+
+async function fetchDatasetArtifactToLocal(
+  dataset: string,
+  file: string | undefined,
+  localOutDir: string,
+  flags: Record<string, FlagValue>
+): Promise<{ saved_to: string; kind: string }> {
+  const loaded = loadClientConfig(flags);
+  if (!loaded.url) throw new Error("Gateway URL is not set");
+  if (!loaded.key) throw new Error("Gateway token is not set");
+  const qs = new URLSearchParams({ dataset });
+  if (file) qs.set("file", file);
+  const route = `/v1/kaggle/datasets/artifact?${qs.toString()}`;
+  const headers = { Authorization: `Bearer ${loaded.key}` };
+  const absOut = path.resolve(expandHome(localOutDir));
+  try {
+    return await downloadBinaryStream(`${loaded.url}${route}`, headers, loaded.ca_file, absOut, file || "");
+  } catch (err) {
+    if (loaded.fallback_url && loaded.fallback_url !== loaded.url) {
+      return await downloadBinaryStream(`${loaded.fallback_url}${route}`, headers, "", absOut, file || "");
+    }
+    throw err;
+  }
+}
+
+function packDirectoryForKaggle(absDir: string): string {
+  const tarBuf = execFileSync(
+    "tar",
+    [
+      "--exclude=.git",
+      "--exclude=node_modules",
+      "--exclude=__pycache__",
+      "--exclude=.venv",
+      "--exclude=dist",
+      "-czf",
+      "-",
+      "-C",
+      absDir,
+      ".",
+    ],
+    {
+      maxBuffer: 10 * 1024 * 1024,
+      env: { ...process.env, COPYFILE_DISABLE: "1" },
+    }
+  );
+  if (tarBuf.length > Math.floor(1.5 * 1024 * 1024)) {
+    throw new Error(
+      `Compressed directory bundle is ${(tarBuf.length / (1024 * 1024)).toFixed(2)} MB (limit: 1.5 MB). Attach large datasets via --dataset <owner/slug>.`
+    );
+  }
+  return tarBuf.toString("base64");
+}
+
+function readLocalKaggleFiles(filePaths: string[]): Array<{ path: string; content_base64: string }> {
+  const cwd = process.cwd();
+  const out: Array<{ path: string; content_base64: string }> = [];
+  for (const rawPath of filePaths) {
+    const abs = path.resolve(expandHome(rawPath));
+    if (!fs.existsSync(abs)) throw new Error(`File not found: ${abs}`);
+    const st = fs.statSync(abs);
+    if (!st.isFile()) throw new Error(`Expected a file for --file, got directory: ${abs} (use --dir or pass the directory as target)`);
+    const relFromCwd = path.relative(cwd, abs).replace(/\\/g, "/");
+    const relPath =
+      relFromCwd && !relFromCwd.startsWith("..") && !path.isAbsolute(relFromCwd)
+        ? relFromCwd
+        : path.basename(abs);
+    const buf = fs.readFileSync(abs);
+    out.push({ path: relPath, content_base64: buf.toString("base64") });
+  }
+  return out;
+}
+
+function buildKaggleSubmitBody({
+  scriptPath,
+  dirPath,
+  entryFile,
+  command,
+  scriptArgs,
+  flags,
+  multiFlags,
+}: {
+  scriptPath?: string;
+  dirPath?: string;
+  entryFile?: string;
+  command?: string;
+  scriptArgs?: string[];
+  flags: Record<string, FlagValue>;
+  multiFlags: Record<string, string[]>;
+}): Record<string, unknown> {
+  const body: Record<string, unknown> = {};
+
+  if (dirPath) {
+    const absDir = path.resolve(expandHome(dirPath));
+    if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) {
+      throw new Error(`Directory not found: ${absDir}`);
+    }
+    body.archive_base64 = packDirectoryForKaggle(absDir);
+    if (entryFile) body.script_file = entryFile;
+  }
+
+  if (scriptPath) {
+    const absScript = path.resolve(expandHome(scriptPath));
+    if (!fs.existsSync(absScript) || !fs.statSync(absScript).isFile()) {
+      throw new Error(`Script file not found: ${absScript}`);
+    }
+    const buf = fs.readFileSync(absScript);
+    body.script_file = entryFile || path.basename(absScript);
+    body.script_base64 = buf.toString("base64");
+  } else if (entryFile && !body.script_file) {
+    body.script_file = entryFile;
+  }
+
+  const extraFilePaths = listFlag(multiFlags, "file");
+  if (extraFilePaths.length > 0) {
+    body.files = readLocalKaggleFiles(extraFilePaths);
+  }
+
+  if (command && command.trim()) body.command = command.trim();
+  if (scriptArgs && scriptArgs.length > 0) body.args = scriptArgs;
+
+  const cardFlag = strFlag(flags, "card");
+  if (cardFlag) body.card = cardFlag;
+  const nameFlag = strFlag(flags, "name") || strFlag(flags, "t") || strFlag(flags, "target");
+  if (nameFlag) body.name = nameFlag;
+  const accountFlag = strFlag(flags, "account");
+  if (accountFlag) body.account = accountFlag;
+  const kernelTypeFlag = strFlag(flags, "kernel-type");
+  if (kernelTypeFlag) body.kernel_type = kernelTypeFlag;
+  const languageFlag = strFlag(flags, "language");
+  if (languageFlag) body.language = languageFlag;
+  if (flags["no-internet"]) body.enable_internet = false;
+  if (strFlag(flags, "timeout")) body.timeout_sec = Number(strFlag(flags, "timeout"));
+
+  const datasets = listFlag(multiFlags, "dataset", "datasets");
+  if (datasets.length > 0) body.dataset_sources = datasets;
+  const competitions = listFlag(multiFlags, "competition", "competitions");
+  if (competitions.length > 0) body.competition_sources = competitions;
+  const kernels = listFlag(multiFlags, "kernel", "kernels");
+  if (kernels.length > 0) body.kernel_sources = kernels;
+  const models = listFlag(multiFlags, "model", "models");
+  if (models.length > 0) body.model_sources = models;
+
+  return body;
+}
+
+function formatKaggleDatasetsTable(data: {
+  account?: string;
+  datasets?: KaggleDatasetSummary[];
+  next_page_token?: string;
+}): string {
+  const list = data.datasets || [];
+  if (list.length === 0) return "(no matching Kaggle datasets)";
+  const lines: string[] = [];
+  if (data.account) lines.push(`Account: ${data.account} (${list.length} datasets)`);
+  for (const d of list) {
+    const meta = [
+      d.size || (typeof d.size_bytes === "number" ? `${d.size_bytes}B` : ""),
+      typeof d.download_count === "number" ? `dl=${d.download_count}` : "",
+      typeof d.vote_count === "number" ? `votes=${d.vote_count}` : "",
+      typeof d.usability_rating === "number" ? `usability=${d.usability_rating}` : "",
+    ]
+      .filter(Boolean)
+      .join(" | ");
+    lines.push(`  ${d.ref}${meta ? ` | ${meta}` : ""}`);
+    if (d.title && d.title !== d.ref) lines.push(`    ${d.title}`);
+  }
+  if (data.next_page_token) lines.push(`Next page token: ${data.next_page_token}`);
+  return lines.join("\n");
+}
+
+function formatKaggleDatasetFilesTable(data: {
+  dataset?: string;
+  account?: string;
+  files?: KaggleDatasetFile[];
+  next_page_token?: string;
+}): string {
+  const list = data.files || [];
+  if (list.length === 0) return `(no files found in ${data.dataset || "dataset"})`;
+  const lines: string[] = [`Dataset: ${data.dataset || "?"} (${list.length} files)`];
+  for (const f of list) {
+    const meta = [f.size || (typeof f.size_bytes === "number" ? `${f.size_bytes}B` : ""), f.creation_date || ""]
+      .filter(Boolean)
+      .join(" | ");
+    lines.push(`  ${f.name}${meta ? ` | ${meta}` : ""}`);
+  }
+  if (data.next_page_token) lines.push(`Next page token: ${data.next_page_token}`);
+  return lines.join("\n");
 }
 
 function formatResourcesTable(data: ResourceInventory): string {
@@ -465,7 +764,7 @@ async function main(): Promise<void> {
     process.exit(cmd ? 0 : 2);
   }
 
-  const { pos, flags } = parseFlags(rest);
+  const { pos, flags, multiFlags } = parseFlags(rest);
   const stateDirOverride = strFlag(flags, "state-dir") || null;
 
   // --- Local Server ---
@@ -696,7 +995,32 @@ async function main(): Promise<void> {
     case "exec": {
       const [provider, ...cmdParts] = pos;
       const command = cmdParts.join(" ");
-      if (!provider || !command) throw new Error("Usage: compute exec <provider> <command...>");
+      const scriptFlag = strFlag(flags, "script") || strFlag(flags, "f");
+      const dirFlag = strFlag(flags, "dir");
+      const hasKaggleFiles = Boolean(scriptFlag || dirFlag || listFlag(multiFlags, "file").length > 0);
+      if (!provider || (!command && !(provider === "kaggle" && hasKaggleFiles))) {
+        throw new Error(
+          "Usage: compute exec <provider> <command...> OR compute exec kaggle --script <file> [--file p1,p2] [--dataset owner/slug]"
+        );
+      }
+      if (provider === "kaggle") {
+        const kBody = buildKaggleSubmitBody({
+          scriptPath: scriptFlag,
+          dirPath: dirFlag,
+          entryFile: strFlag(flags, "entry"),
+          command: strFlag(flags, "cmd") || command || undefined,
+          flags,
+          multiFlags,
+        });
+        const body: Record<string, unknown> = {
+          provider: "kaggle",
+          ...kBody,
+          ...(kBody.name ? { target: kBody.name } : {}),
+          ...(flags.wait ? { wait: true } : {}),
+        };
+        out = await req("POST", "/v1/exec", body);
+        break;
+      }
       const body: Record<string, unknown> = { provider, command };
       const targetFlag = strFlag(flags, "t") || strFlag(flags, "target");
       if (targetFlag) body.target = targetFlag;
@@ -706,6 +1030,143 @@ async function main(): Promise<void> {
       if (strFlag(flags, "timeout")) body.timeout_sec = Number(strFlag(flags, "timeout"));
       out = await req("POST", "/v1/exec", body);
       break;
+    }
+    case "kaggle": {
+      const sub = pos[0];
+      if (sub === "submit" || sub === "run") {
+        const targetPath = pos[1];
+        const scriptFlag = strFlag(flags, "script") || strFlag(flags, "f");
+        const dirFlag = strFlag(flags, "dir");
+        const cmdFlag = strFlag(flags, "cmd") || strFlag(flags, "command");
+        const entryFlag = strFlag(flags, "entry");
+
+        let resolvedScript = scriptFlag;
+        let resolvedDir = dirFlag;
+        let scriptArgs: string[] = [];
+        let command = cmdFlag;
+
+        if (!resolvedScript && !resolvedDir && targetPath) {
+          const abs = path.resolve(expandHome(targetPath));
+          if (!fs.existsSync(abs)) {
+            throw new Error(`Local script or directory not found: ${abs}`);
+          }
+          if (fs.statSync(abs).isDirectory()) {
+            resolvedDir = abs;
+            if (!command && !entryFlag && pos.length > 2) {
+              command = pos.slice(2).join(" ");
+            } else if (pos.length > 2) {
+              scriptArgs = pos.slice(2);
+            }
+          } else {
+            resolvedScript = abs;
+            if (pos.length > 2) scriptArgs = pos.slice(2);
+          }
+        } else if (pos.length > 1) {
+          scriptArgs = pos.slice(1);
+        }
+
+        if (!resolvedScript && !resolvedDir && !command && listFlag(multiFlags, "file").length === 0) {
+          throw new Error(
+            "Usage: compute kaggle submit <script_or_dir> [--entry file] [--cmd '...'] [--file p1,p2] [--dataset owner/slug] [--card t4x2] [--name slug]"
+          );
+        }
+
+        const body = buildKaggleSubmitBody({
+          scriptPath: resolvedScript,
+          dirPath: resolvedDir,
+          entryFile: entryFlag,
+          command,
+          scriptArgs,
+          flags,
+          multiFlags,
+        });
+        out = await req("POST", "/v1/kaggle/submit", body);
+        break;
+      }
+
+      const isDatasetGroup = sub === "datasets" || sub === "dataset" || sub === "ds";
+      const dsAction = isDatasetGroup ? pos[1] || "search" : sub;
+      const dsRest = isDatasetGroup ? pos.slice(2) : pos.slice(1);
+
+      if (dsAction === "search" || dsAction === "ls" || dsAction === "list") {
+        const query = strFlag(flags, "search") || strFlag(flags, "s") || dsRest.join(" ").trim();
+        const qs = new URLSearchParams();
+        if (query) qs.set("search", query);
+        if (strFlag(flags, "user")) qs.set("user", strFlag(flags, "user")!);
+        if (flags.mine) qs.set("mine", "1");
+        if (strFlag(flags, "sort-by")) qs.set("sort_by", strFlag(flags, "sort-by")!);
+        if (strFlag(flags, "file-type")) qs.set("file_type", strFlag(flags, "file-type")!);
+        if (strFlag(flags, "license")) qs.set("license", strFlag(flags, "license")!);
+        const tags = listFlag(multiFlags, "tags", "tag");
+        if (tags.length > 0) qs.set("tags", tags.join(","));
+        if (strFlag(flags, "min-size")) qs.set("min_size", strFlag(flags, "min-size")!);
+        if (strFlag(flags, "max-size")) qs.set("max_size", strFlag(flags, "max-size")!);
+        if (strFlag(flags, "page")) qs.set("page", strFlag(flags, "page")!);
+        if (strFlag(flags, "page-size")) qs.set("page_size", strFlag(flags, "page-size")!);
+        if (strFlag(flags, "page-token")) qs.set("page_token", strFlag(flags, "page-token")!);
+        if (strFlag(flags, "account")) qs.set("account", strFlag(flags, "account")!);
+
+        const data = await req<{
+          account?: string;
+          datasets?: KaggleDatasetSummary[];
+          next_page_token?: string;
+        }>("GET", `/v1/kaggle/datasets${qs.toString() ? `?${qs.toString()}` : ""}`);
+        out = flags.json ? data : formatKaggleDatasetsTable(data);
+        break;
+      }
+
+      if (dsAction === "files") {
+        const dataset = dsRest[0] || strFlag(flags, "dataset");
+        if (!dataset) {
+          throw new Error("Usage: compute kaggle datasets files <owner/dataset> [--page-size N] [--json]");
+        }
+        const qs = new URLSearchParams({ dataset });
+        if (strFlag(flags, "page-size")) qs.set("page_size", strFlag(flags, "page-size")!);
+        if (strFlag(flags, "page-token")) qs.set("page_token", strFlag(flags, "page-token")!);
+        if (strFlag(flags, "account")) qs.set("account", strFlag(flags, "account")!);
+        const data = await req<{
+          dataset?: string;
+          account?: string;
+          files?: KaggleDatasetFile[];
+          next_page_token?: string;
+        }>("GET", `/v1/kaggle/datasets/files?${qs.toString()}`);
+        out = flags.json ? data : formatKaggleDatasetFilesTable(data);
+        break;
+      }
+
+      if (dsAction === "download" || dsAction === "dl" || dsAction === "get") {
+        const dataset = dsRest[0] || strFlag(flags, "dataset");
+        if (!dataset) {
+          throw new Error(
+            "Usage: compute kaggle datasets download <owner/dataset> [--file name] [--unzip] [--force] [--read file] [--out local_dir] [--async]"
+          );
+        }
+        const fileFlag = strFlag(flags, "file") || strFlag(flags, "f");
+        const readFlag = strFlag(flags, "read") || strFlag(flags, "read-file");
+        const localOut = strFlag(flags, "out") || strFlag(flags, "output") || strFlag(flags, "o");
+        const body: Record<string, unknown> = {
+          dataset,
+          ...(fileFlag ? { file: fileFlag } : {}),
+          ...(flags.unzip ? { unzip: true } : {}),
+          ...(flags.force ? { force: true } : {}),
+          ...(readFlag ? { read_file: readFlag } : {}),
+          ...(flags.async ? { async_mode: true } : {}),
+          ...(strFlag(flags, "account") ? { account: strFlag(flags, "account") } : {}),
+          ...(strFlag(flags, "timeout") ? { timeout_sec: Number(strFlag(flags, "timeout")) } : {}),
+        };
+        const resp = await req<ActionResponse>("POST", "/v1/kaggle/datasets/download", body);
+        if (localOut && !flags.async && resp.ok !== false) {
+          const saved = await fetchDatasetArtifactToLocal(dataset, fileFlag, localOut, flags);
+          out = { ...resp, local_saved_to: saved.saved_to, transfer_kind: saved.kind };
+        } else {
+          out = resp;
+        }
+        break;
+      }
+
+      throw new Error(
+        "Usage: compute kaggle <submit|datasets search|datasets files|datasets download> ..."
+      );
     }
     case "upload": {
       const [provider, localPath, remoteDir] = pos;
