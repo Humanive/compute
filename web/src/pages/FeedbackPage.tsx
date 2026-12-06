@@ -40,6 +40,47 @@ function fileToBase64(file: File, readErrMsg: string): Promise<string> {
   });
 }
 
+async function prepareImageForUpload(
+  file: File,
+  rawName: string,
+  readErrMsg: string
+): Promise<{ filename: string; content_type: string; content_base64: string; size: number }> {
+  const rawB64 = await fileToBase64(file, readErrMsg);
+  if (file.type === "image/gif" || file.size <= 220 * 1024) {
+    return { filename: rawName, content_type: file.type, content_base64: rawB64, size: file.size };
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxEdge = 1600;
+    const scale = Math.min(1, maxEdge / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) {
+      bitmap.close();
+      return { filename: rawName, content_type: file.type, content_base64: rawB64, size: file.size };
+    }
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close();
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+    const idx = dataUrl.indexOf(",");
+    const compressedB64 = idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
+    const compressedSize = Math.floor((compressedB64.length * 3) / 4);
+    if (compressedSize > 0 && compressedSize < file.size) {
+      const jpgName = rawName.replace(/\.(png|webp|jpeg|jpg)$/i, "") + ".jpg";
+      return { filename: jpgName, content_type: "image/jpeg", content_base64: compressedB64, size: compressedSize };
+    }
+  } catch {
+    // Fall back to original image if browser cannot decode/encode
+  }
+  return { filename: rawName, content_type: file.type, content_base64: rawB64, size: file.size };
+}
+
 function catPillClass(cat: string): string {
   if (cat === "bug") return "p-bad";
   if (cat === "gap") return "p-part";
@@ -110,16 +151,16 @@ export function FeedbackPage({
         continue;
       }
       try {
-        const b64 = await fileToBase64(file, t("feedback.errReadImage"));
         const ext = file.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
-        const filename = file.name && file.name !== "image.png" ? file.name : `screenshot-${Date.now()}.${ext}`;
+        const rawName = file.name && file.name !== "image.png" ? file.name : `screenshot-${Date.now()}.${ext}`;
+        const prepared = await prepareImageForUpload(file, rawName, t("feedback.errReadImage"));
         next.push({
           id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-          filename,
-          content_type: file.type,
-          content_base64: b64,
-          previewUrl: `data:${file.type};base64,${b64}`,
-          size: file.size,
+          filename: prepared.filename,
+          content_type: prepared.content_type,
+          content_base64: prepared.content_base64,
+          previewUrl: `data:${prepared.content_type};base64,${prepared.content_base64}`,
+          size: prepared.size,
         });
       } catch (e) {
         toast(e instanceof Error ? e.message : t("feedback.errReadImage"), true);

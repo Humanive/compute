@@ -2543,6 +2543,30 @@ const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
 const MAX_FEEDBACK_IMAGE_BYTES = 5 * 1024 * 1024;
 const MAX_FEEDBACK_IMAGES = 4;
 
+async function fetchWithRetry(
+  url: string,
+  init: RequestInit,
+  attempts = 3,
+  timeoutMs = 25_000
+): Promise<Response> {
+  let lastErr: unknown;
+  for (let i = 0; i < attempts; i++) {
+    try {
+      const res = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+      if (res.ok || (res.status < 500 && res.status !== 409 && res.status !== 429)) {
+        return res;
+      }
+      lastErr = new Error(`HTTP ${res.status}`);
+    } catch (err) {
+      lastErr = err;
+    }
+    if (i + 1 < attempts) {
+      await new Promise((r) => setTimeout(r, 400 * (i + 1)));
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error(String(lastErr || "fetch failed"));
+}
+
 async function uploadFeedbackImageToGithub(
   repo: string,
   ghToken: string,
@@ -2553,23 +2577,32 @@ async function uploadFeedbackImageToGithub(
   const stamp = new Date().toISOString().slice(0, 10);
   const rand = crypto.randomBytes(4).toString("hex");
   const repoPath = `assets/${stamp}-${rand}-${safeName}`;
-  const res = await fetch(`https://api.github.com/repos/${repo}/contents/${repoPath}`, {
-    method: "PUT",
-    headers: {
-      Authorization: `Bearer ${ghToken}`,
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "compute-gateway",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      message: `Add feedback image ${safeName}`,
-      content: contentBase64,
-      branch,
-    }),
-  });
-  if (!res.ok) return null;
-  return `https://github.com/${repo}/blob/${branch}/${repoPath}?raw=true`;
+  try {
+    const res = await fetchWithRetry(
+      `https://api.github.com/repos/${repo}/contents/${repoPath}`,
+      {
+        method: "PUT",
+        headers: {
+          Authorization: `Bearer ${ghToken}`,
+          Accept: "application/vnd.github+json",
+          "X-GitHub-Api-Version": "2022-11-28",
+          "User-Agent": "compute-gateway",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          message: `Add feedback image ${safeName}`,
+          content: contentBase64,
+          branch,
+        }),
+      },
+      3,
+      25_000
+    );
+    if (!res.ok) return null;
+    return `https://github.com/${repo}/blob/${branch}/${repoPath}?raw=true`;
+  } catch {
+    return null;
+  }
 }
 
 export async function submitFeedback(
@@ -2683,7 +2716,7 @@ export async function submitFeedback(
   }
 
   try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/issues`, {
+    const res = await fetchWithRetry(`https://api.github.com/repos/${repo}/issues`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${ghToken}`,
@@ -2701,7 +2734,7 @@ export async function submitFeedback(
     const text = await res.text();
     if (!res.ok) {
       if (res.status === 422) {
-        const res2 = await fetch(`https://api.github.com/repos/${repo}/issues`, {
+        const res2 = await fetchWithRetry(`https://api.github.com/repos/${repo}/issues`, {
           method: "POST",
           headers: {
             Authorization: `Bearer ${ghToken}`,
