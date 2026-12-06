@@ -6,6 +6,36 @@ interface CreatedKeyResponse extends KeyItem {
   token: string;
 }
 
+function loadMintedVault(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem("compute.mintedKeys");
+    return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveMintedToken(id: string, token: string): Record<string, string> {
+  const next = { ...loadMintedVault(), [id]: token };
+  try {
+    localStorage.setItem("compute.mintedKeys", JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
+function removeMintedToken(id: string): Record<string, string> {
+  const next = { ...loadMintedVault() };
+  delete next[id];
+  try {
+    localStorage.setItem("compute.mintedKeys", JSON.stringify(next));
+  } catch {
+    // ignore
+  }
+  return next;
+}
+
 export function KeysPanel({
   api,
   me,
@@ -16,6 +46,7 @@ export function KeysPanel({
   toast: (msg: string, bad?: boolean) => void;
 }) {
   const [keys, setKeys] = useState<KeyItem[]>([]);
+  const [vault, setVault] = useState<Record<string, string>>(loadMintedVault);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
@@ -58,6 +89,7 @@ export function KeysPanel({
         allowed_providers: scope === "*" ? ["*"] : ["colab", "kaggle"],
         label: label.trim() || `${role === "admin" ? "admin" : "member"}:${user.trim()}`,
       });
+      setVault(saveMintedToken(r.key.id, r.key.token));
       setCreated(r.key);
       toast(`已创建 ${r.key.user} 的 Key`);
       await load();
@@ -80,10 +112,25 @@ export function KeysPanel({
     }
   }
 
+  async function rotate(k: KeyItem) {
+    if (!window.confirm(`重置 ${k.user} (${k.id}) 的 Key？旧 Key 会立即失效，新 Key 可立刻复制。`)) return;
+    try {
+      const r = await api.call<{ key: CreatedKeyResponse }>("POST", `/v1/keys/${encodeURIComponent(k.id)}/rotate`);
+      setVault(saveMintedToken(r.key.id, r.key.token));
+      setCreated(r.key);
+      setShowCreate(true);
+      toast(`已重置 ${k.user} 的 Key`);
+      await load();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
   async function revoke(k: KeyItem) {
     if (!window.confirm(`吊销 ${k.user} 的 Key (${k.id})？吊销后立即失效且不可恢复。`)) return;
     try {
       await api.call("DELETE", `/v1/keys/${encodeURIComponent(k.id)}`);
+      setVault(removeMintedToken(k.id));
       toast(`已吊销 ${k.user} 的 Key`);
       await load();
     } catch (err) {
@@ -190,6 +237,28 @@ export function KeysPanel({
                           <span className="hint">当前登录</span>
                         ) : (
                           <div className="row-acts">
+                            {vault[k.id] && (
+                              <button
+                                className="btn sm ghost"
+                                type="button"
+                                onClick={() =>
+                                  void copy(
+                                    buildOnboardingMarkdown({
+                                      baseUrl: origin,
+                                      user: k.user,
+                                      role: k.role,
+                                      token: vault[k.id],
+                                    }),
+                                    `已复制 ${k.user} 的完整接入文档`
+                                  )
+                                }
+                              >
+                                复制文档
+                              </button>
+                            )}
+                            <button className="btn sm ghost" type="button" onClick={() => void rotate(k)}>
+                              重置 Key
+                            </button>
                             <button className="btn sm ghost" type="button" onClick={() => void toggleRole(k)}>
                               {k.role === "admin" ? "设为成员" : "设为管理员"}
                             </button>

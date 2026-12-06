@@ -7,7 +7,7 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
-import { authenticateBearer, createKey, listKeys, revokeKey, updateKey } from "./auth.js";
+import { authenticateBearer, createKey, listKeys, revokeKey, rotateKey, updateKey } from "./auth.js";
 import {
   acquireCompute,
   addSshProvider,
@@ -31,7 +31,9 @@ import {
   reconcileStaleAsyncOps,
   redactSecrets,
   releaseCompute,
+  removePoolAccount,
   removeSshProvider,
+  renamePoolAccount,
   resolveKaggleDatasetArtifact,
   searchKaggleDatasets,
   startColabLogin,
@@ -648,6 +650,14 @@ async function dispatchAction(
       return listSshHosts(cfg, principal);
     case "compute_accounts_list":
       return await listPoolAccounts(cfg, principal, { forceRefresh });
+    case "compute_account_rename":
+      return renamePoolAccount(
+        cfg,
+        args as unknown as { kind: "colab" | "kaggle"; account: string; new_name: string },
+        principal
+      );
+    case "compute_account_remove":
+      return removePoolAccount(cfg, args as unknown as { kind: "colab" | "kaggle"; account: string }, principal);
     case "compute_provider_colab_login_start":
       return await startColabLogin(cfg, args as unknown as ColabLoginStartInput, principal);
     case "compute_provider_colab_login_complete":
@@ -915,6 +925,33 @@ export function createComputeServer({
         } catch (err) {
           sendJson(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) }, startedAt);
         }
+        return;
+      }
+
+      const rotateMatch = pathname.match(/^\/v1\/keys\/([^/]+)\/rotate$/);
+      if (rotateMatch && req.method === "POST") {
+        if (principal.role !== "admin") {
+          sendJson(res, 403, { ok: false, error: "Admin role required to rotate keys" }, startedAt);
+          return;
+        }
+        const keyId = decodeURIComponent(rotateMatch[1]);
+        if (keyId === principal.key_id) {
+          sendJson(res, 400, { ok: false, error: "Cannot rotate your own active key here" }, startedAt);
+          return;
+        }
+        const result = rotateKey(stateDir, keyId);
+        if (!result.ok) {
+          sendJson(res, result.status, result, startedAt);
+          return;
+        }
+        const raw = Buffer.from(JSON.stringify(result, null, 2), "utf8");
+        res.writeHead(200, {
+          "Content-Type": "application/json; charset=utf-8",
+          "Content-Length": String(raw.length),
+          "Cache-Control": "no-store",
+          "X-Compute-Latency-Ms": String(Date.now() - startedAt),
+        });
+        res.end(raw);
         return;
       }
 
@@ -1201,6 +1238,29 @@ export function createComputeServer({
       if (req.method === "GET" && pathname === "/v1/accounts") {
         const result = await dispatchAction(stateDir, "compute_accounts_list", { refresh }, principal);
         sendJson(res, 200, result, startedAt, req);
+        return;
+      }
+
+      const acctMatch = pathname.match(/^\/v1\/accounts\/(colab|kaggle)\/([^/]+)$/);
+      if (acctMatch && req.method === "PATCH") {
+        const kind = acctMatch[1] as "colab" | "kaggle";
+        const account = decodeURIComponent(acctMatch[2]);
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(
+          stateDir,
+          "compute_account_rename",
+          { kind, account, new_name: String(body.new_name || "") },
+          principal
+        );
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
+        return;
+      }
+
+      if (acctMatch && req.method === "DELETE") {
+        const kind = acctMatch[1] as "colab" | "kaggle";
+        const account = decodeURIComponent(acctMatch[2]);
+        const result = await dispatchAction(stateDir, "compute_account_remove", { kind, account }, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
         return;
       }
 

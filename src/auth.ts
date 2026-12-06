@@ -134,6 +134,25 @@ export function updateKey(
   return { ok: true, key: pub };
 }
 
+export function rotateKey(
+  stateDir: string,
+  keyId: string
+): { ok: true; key: CreatedKey } | { ok: false; status: number; error: string } {
+  const keys = loadKeys(stateDir);
+  const idx = keys.findIndex((k) => k.id === keyId);
+  if (idx < 0) return { ok: false, status: 404, error: `Key '${keyId}' not found` };
+  const token = `cgw_${crypto.randomBytes(24).toString("hex")}`;
+  const updated: KeyRecord = {
+    ...keys[idx],
+    token_sha256: hashToken(token),
+    created_at: new Date().toISOString(),
+  };
+  keys[idx] = updated;
+  saveKeys(stateDir, keys);
+  const { token_sha256: _hash, ...pub } = updated;
+  return { ok: true, key: { ...pub, token } };
+}
+
 export function revokeKey(stateDir: string, keyId: string): RevokeKeyResult {
   const keys = loadKeys(stateDir);
   const next = keys.filter((k) => k.id !== keyId);

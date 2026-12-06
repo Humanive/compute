@@ -577,6 +577,77 @@ export async function loginKaggleAccount(
   };
 }
 
+export function renamePoolAccount(
+  cfg: ComputeConfig,
+  { kind, account, new_name }: { kind: "colab" | "kaggle"; account: string; new_name: string },
+  principal: Principal | null | undefined
+): ActionResponse {
+  if (!principal) return { ok: false, status: 401, error: "Authentication required" };
+  if (kind !== "colab" && kind !== "kaggle") {
+    return { ok: false, status: 400, error: `Unsupported account kind '${String(kind)}'` };
+  }
+  if (!isProviderAllowed(principal, kind)) {
+    return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use '${kind}'.` };
+  }
+  const nextName = String(new_name || "").trim();
+  if (!/^[a-z0-9][a-z0-9_-]{0,31}$/i.test(nextName)) {
+    return { ok: false, status: 400, error: "Invalid new account name (use letters, digits, -, _)" };
+  }
+  const srcDir = path.join(cfg.state_dir, "accounts", kind, account);
+  if (!fs.existsSync(srcDir)) {
+    return { ok: false, status: 404, error: `${kind} account '${account}' not found` };
+  }
+  const perm = canManagePoolAccount(cfg.state_dir, kind, account, principal);
+  if (!perm.allowed) return { ok: false, status: perm.status, error: perm.error };
+  if (nextName === account) {
+    return { ok: true, kind, account: nextName };
+  }
+  const dstDir = path.join(cfg.state_dir, "accounts", kind, nextName);
+  if (fs.existsSync(dstDir)) {
+    return { ok: false, status: 409, error: `${kind} account '${nextName}' already exists` };
+  }
+  fs.renameSync(srcDir, dstDir);
+  const ownerMap = loadOwnership(cfg.state_dir);
+  const oldKey = `account:${kind}:${account}`;
+  const newKey = `account:${kind}:${nextName}`;
+  if (ownerMap[oldKey]) {
+    ownerMap[newKey] = ownerMap[oldKey];
+    delete ownerMap[oldKey];
+    saveOwnership(cfg.state_dir, ownerMap);
+  }
+  gatewayCache.invalidate(`${kind}:${cfg.state_dir}:`);
+  return { ok: true, kind, old_name: account, account: nextName };
+}
+
+export function removePoolAccount(
+  cfg: ComputeConfig,
+  { kind, account }: { kind: "colab" | "kaggle"; account: string },
+  principal: Principal | null | undefined
+): ActionResponse {
+  if (!principal) return { ok: false, status: 401, error: "Authentication required" };
+  if (kind !== "colab" && kind !== "kaggle") {
+    return { ok: false, status: 400, error: `Unsupported account kind '${String(kind)}'` };
+  }
+  if (!isProviderAllowed(principal, kind)) {
+    return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use '${kind}'.` };
+  }
+  const targetDir = path.join(cfg.state_dir, "accounts", kind, account);
+  if (!fs.existsSync(targetDir)) {
+    return { ok: false, status: 404, error: `${kind} account '${account}' not found` };
+  }
+  const perm = canManagePoolAccount(cfg.state_dir, kind, account, principal);
+  if (!perm.allowed) return { ok: false, status: perm.status, error: perm.error };
+  fs.rmSync(targetDir, { recursive: true, force: true });
+  const ownerMap = loadOwnership(cfg.state_dir);
+  const ownKey = `account:${kind}:${account}`;
+  if (ownerMap[ownKey]) {
+    delete ownerMap[ownKey];
+    saveOwnership(cfg.state_dir, ownerMap);
+  }
+  gatewayCache.invalidate(`${kind}:${cfg.state_dir}:`);
+  return { ok: true, kind, removed: account };
+}
+
 export function importPoolAccount(
   cfg: ComputeConfig,
   { kind, account, source_path = "" }: AccountImportInput,

@@ -284,7 +284,7 @@ export function ManagePage({
                             type="button"
                             onClick={() => setReloginTarget({ kind: r.k as "colab" | "kaggle", account: r.name })}
                           >
-                            重新登录
+                            管理
                           </button>
                         )}
                       </td>
@@ -332,7 +332,7 @@ export function ManagePage({
                           type="button"
                           onClick={() => setReloginTarget({ kind: r.k as "colab" | "kaggle", account: r.name })}
                         >
-                          重新登录
+                          管理
                         </button>
                       )}
                     </div>
@@ -404,6 +404,42 @@ function AddModal({
   const [kgUser, setKgUser] = useState("");
   const [kgKey, setKgKey] = useState("");
   const [kgDrag, setKgDrag] = useState(false);
+
+  // Rename state when managing an existing account
+  const [renameVal, setRenameVal] = useState(relogin?.account || "");
+
+  async function handleRename() {
+    if (!relogin) return;
+    const next = renameVal.trim();
+    if (!next || next === relogin.account) return;
+    setBusy(true);
+    try {
+      await api.call("PATCH", `/v1/accounts/${relogin.kind}/${encodeURIComponent(relogin.account)}`, {
+        new_name: next,
+      });
+      onDone(`已将 ${relogin.account} 重命名为 ${next}`);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteAccount() {
+    if (!relogin) return;
+    if (!window.confirm(`确定删除 ${LABEL[relogin.kind]} 账号「${relogin.account}」？删除后需要重新登录才能使用。`)) {
+      return;
+    }
+    setBusy(true);
+    try {
+      await api.call("DELETE", `/v1/accounts/${relogin.kind}/${encodeURIComponent(relogin.account)}`);
+      onDone(`已删除 ${relogin.account}`);
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function importKaggleJson(file: File) {
     try {
@@ -514,13 +550,37 @@ function AddModal({
         <header>
           <h3 id="addModalTitle">
             {relogin && <span className={`g ${G[relogin.kind]}`} />}
-            {relogin ? `重新登录 ${relogin.account}` : "添加资源"}
+            {relogin ? `管理 ${relogin.account}` : "添加资源"}
           </h3>
           <button className="btn sm ghost" type="button" aria-label="关闭" onClick={onClose}>
             ✕
           </button>
         </header>
         <div className="body form">
+        {relogin && (
+          <div className="form" style={{ paddingBottom: 14, borderBottom: "1px var(--sep) var(--rule-2)" }}>
+            <label className="f">
+              账号名称（改名）
+              <div style={{ display: "flex", gap: 8 }}>
+                <input
+                  className="in"
+                  pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,31}"
+                  value={renameVal}
+                  onChange={(e) => setRenameVal(e.target.value)}
+                  placeholder={relogin.account}
+                />
+                <button
+                  className="btn ghost sm"
+                  type="button"
+                  disabled={busy || !renameVal.trim() || renameVal.trim() === relogin.account}
+                  onClick={() => void handleRename()}
+                >
+                  改名
+                </button>
+              </div>
+            </label>
+          </div>
+        )}
         {!relogin && (
           <div className="seg seg-grid-3" role="group" aria-label="类型">
             <button type="button" aria-pressed={kind === "ssh"} onClick={() => setKind("ssh")}>
@@ -556,13 +616,31 @@ function AddModal({
               所有者
               <input className="in" value={sshOwner} onChange={(e) => setSshOwner(e.target.value)} placeholder={me.user} />
             </label>
-            <div>
+            <div className="actrow">
               <button className="btn" type="submit" disabled={busy}>
                 {busy && <span className="spin" />}
-                添加
+                {relogin ? "更新凭据" : "添加"}
               </button>
+              {relogin && (
+                <button
+                  className="btn danger sm"
+                  type="button"
+                  disabled={busy}
+                  style={{ marginLeft: "auto" }}
+                  onClick={() => void handleDeleteAccount()}
+                >
+                  删除账号
+                </button>
+              )}
             </div>
           </form>
+        )}
+        {relogin && kind === "colab" && (
+          <div style={{ paddingTop: 12, borderTop: "1px var(--sep) var(--rule-2)", display: "flex", justifyContent: "flex-end" }}>
+            <button className="btn danger sm" type="button" disabled={busy} onClick={() => void handleDeleteAccount()}>
+              删除账号
+            </button>
+          </div>
         )}
 
         {kind === "colab" && (
@@ -647,13 +725,31 @@ function AddModal({
               API key
               <input className="in mono" type="password" required spellCheck={false} value={kgKey} onChange={(e) => setKgKey(e.target.value)} />
             </label>
-            <div>
+            <div className="actrow">
               <button className="btn" type="submit" disabled={busy}>
                 {busy && <span className="spin" />}
-                添加
+                {relogin ? "更新凭据" : "添加"}
               </button>
+              {relogin && (
+                <button
+                  className="btn danger sm"
+                  type="button"
+                  disabled={busy}
+                  style={{ marginLeft: "auto" }}
+                  onClick={() => void handleDeleteAccount()}
+                >
+                  删除账号
+                </button>
+              )}
             </div>
           </form>
+        )}
+        {relogin && kind === "colab" && (
+          <div style={{ paddingTop: 12, borderTop: "1px var(--sep) var(--rule-2)", display: "flex", justifyContent: "flex-end" }}>
+            <button className="btn danger sm" type="button" disabled={busy} onClick={() => void handleDeleteAccount()}>
+              删除账号
+            </button>
+          </div>
         )}
         </div>
       </div>
