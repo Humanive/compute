@@ -30,6 +30,9 @@ export function ManagePage({
   const [error, setError] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [reloginTarget, setReloginTarget] = useState<{ kind: "colab" | "kaggle"; account: string } | null>(null);
+  const [subTab, setSubTab] = useState<"resources" | "users">("resources");
+  const [kindFilter, setKindFilter] = useState<"all" | "ssh" | "colab" | "kaggle">("all");
+  const [search, setSearch] = useState("");
   const isAdmin = me.role === "admin";
 
   async function load(refresh = false) {
@@ -123,55 +126,127 @@ export function ManagePage({
     }),
   ];
 
+  const sq = search.trim().toLowerCase();
+  const filteredRows = rows.filter((r) => {
+    if (kindFilter !== "all" && r.k !== kindFilter) return false;
+    if (!sq) return true;
+    return (
+      r.name.toLowerCase().includes(sq) ||
+      r.detail.toLowerCase().includes(sq) ||
+      r.owner.toLowerCase().includes(sq)
+    );
+  });
+
   return (
     <>
       <div className="head">
         <h2>管理</h2>
         <div className="acts">
-          <button className="btn ghost sm" type="button" disabled={refreshing} onClick={() => void load(true)}>
-            {refreshing && <span className="spin" />}
-            检查状态
-          </button>
-          <button className="btn sm" type="button" onClick={() => setShowAdd(true)}>
-            添加资源
-          </button>
+          {subTab === "resources" && (
+            <>
+              <button className="btn ghost sm" type="button" disabled={refreshing} onClick={() => void load(true)}>
+                {refreshing && <span className="spin" />}
+                检查状态
+              </button>
+              <button className="btn sm" type="button" onClick={() => setShowAdd(true)}>
+                添加资源
+              </button>
+            </>
+          )}
         </div>
       </div>
 
-      {isAdmin && <KeysPanel api={api} me={me} toast={toast} />}
-
-      <div className="block">
-        {loading ? (
-          <div className="empty">
-            <span className="spin" />
-          </div>
-        ) : error ? (
-          <div className="body">
-            <div className="err">{error}</div>
-          </div>
-        ) : rows.length === 0 ? (
-          <div className="empty">
-            还没有资源 ·{" "}
-            <button className="link" type="button" onClick={() => setShowAdd(true)}>
-              添加
+      {isAdmin && (
+        <div className="manage-bar">
+          <div className="seg" role="tablist" aria-label="管理分类">
+            <button
+              type="button"
+              role="tab"
+              aria-pressed={subTab === "resources"}
+              onClick={() => setSubTab("resources")}
+            >
+              资源与账号 <span className="n">{rows.length}</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-pressed={subTab === "users"}
+              onClick={() => setSubTab("users")}
+            >
+              用户与 Key
             </button>
           </div>
-        ) : (
-          <>
-            <div className="tbl-wrap desktop-only">
-              <table>
-                <thead>
-                  <tr>
-                    <th>类型</th>
-                    <th>名称</th>
-                    <th>详情</th>
-                    <th>状态</th>
-                    <th>所有者</th>
-                    <th />
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((r) => (
+        </div>
+      )}
+
+      {isAdmin && subTab === "users" ? (
+        <KeysPanel api={api} me={me} toast={toast} />
+      ) : (
+        <div className="block">
+          <header>
+            <div className="seg" role="group" aria-label="类型筛选">
+              {(
+                [
+                  ["all", "全部", rows.length],
+                  ["ssh", "SSH", hosts.length],
+                  ["colab", "Colab", colab.length],
+                  ["kaggle", "Kaggle", kaggle.length],
+                ] as const
+              ).map(([k, lbl, cnt]) => (
+                <button
+                  key={k}
+                  type="button"
+                  aria-pressed={kindFilter === k}
+                  onClick={() => setKindFilter(k)}
+                >
+                  {lbl} <span className="n">{cnt}</span>
+                </button>
+              ))}
+            </div>
+            <input
+              className="in manage-search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="搜索名称 / 所有者 / 详情…"
+            />
+          </header>
+          {loading ? (
+            <div className="empty">
+              <span className="spin" />
+            </div>
+          ) : error ? (
+            <div className="body">
+              <div className="err">{error}</div>
+            </div>
+          ) : filteredRows.length === 0 ? (
+            <div className="empty">
+              {rows.length === 0 ? (
+                <>
+                  还没有资源 ·{" "}
+                  <button className="link" type="button" onClick={() => setShowAdd(true)}>
+                    添加
+                  </button>
+                </>
+              ) : (
+                "没有匹配的资源"
+              )}
+            </div>
+          ) : (
+            <>
+              <div className="tbl-wrap desktop-only">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>类型</th>
+                      <th>名称</th>
+                      <th>详情</th>
+                      <th>状态</th>
+                      <th>所有者</th>
+                      <th />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredRows.map((r) => (
                     <tr key={r.key}>
                       <td>
                         <span className={`g ${G[r.k]}`} /> {LABEL[r.k]}
@@ -219,7 +294,7 @@ export function ManagePage({
               </table>
             </div>
             <div className="m-list">
-              {rows.map((r) => (
+              {filteredRows.map((r) => (
                 <div className="m-item" key={r.key}>
                   <div className="m-top">
                     <div className="m-title">
@@ -268,6 +343,7 @@ export function ManagePage({
           </>
         )}
       </div>
+      )}
 
       {(showAdd || reloginTarget) && (
         <AddModal

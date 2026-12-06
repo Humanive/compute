@@ -1089,6 +1089,25 @@ th.num {
   text-align: right;
   white-space: nowrap;
 }
+.row-acts {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
+.manage-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+.manage-search {
+  width: min(240px, 100%);
+  padding: 6px 11px;
+  font-size: 13.5px;
+}
 .nm {
   font-weight: 600;
 }

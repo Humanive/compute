@@ -18,6 +18,7 @@ export function KeysPanel({
   const [keys, setKeys] = useState<KeyItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
   const [showCreate, setShowCreate] = useState(false);
 
   // Create modal state
@@ -109,14 +110,31 @@ export function KeysPanel({
   }
 
   const origin = api.demo ? window.location.origin : api.base || window.location.origin;
+  const q = query.trim().toLowerCase();
+  const visibleKeys = q
+    ? keys.filter(
+        (k) =>
+          k.user.toLowerCase().includes(q) ||
+          k.id.toLowerCase().includes(q) ||
+          k.role.toLowerCase().includes(q)
+      )
+    : keys;
 
   return (
     <>
       <div className="block">
         <header>
           <h3>用户与 Key</h3>
-          <div className="acts" style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            <span className="sub">{keys.length} 个有效 Key</span>
+          <div className="acts" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            {keys.length > 4 && (
+              <input
+                className="in manage-search"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="搜索用户 / Key ID…"
+              />
+            )}
+            <span className="sub">{visibleKeys.length} 个有效 Key</span>
             <button className="btn sm" type="button" onClick={openCreate}>
               创建 Key
             </button>
@@ -131,8 +149,8 @@ export function KeysPanel({
           <div className="body">
             <div className="err">{error}</div>
           </div>
-        ) : keys.length === 0 ? (
-          <div className="empty">暂无 Key</div>
+        ) : visibleKeys.length === 0 ? (
+          <div className="empty">{q ? "没有匹配的用户" : "暂无 Key"}</div>
         ) : (
           <div className="tbl-wrap">
             <table>
@@ -143,11 +161,11 @@ export function KeysPanel({
                   <th>授权范围</th>
                   <th>Key ID</th>
                   <th>创建时间</th>
-                  <th />
+                  <th className="right">操作</th>
                 </tr>
               </thead>
               <tbody>
-                {keys.map((k) => {
+                {visibleKeys.map((k) => {
                   const isSelf = k.id === me.key_id;
                   return (
                     <tr key={k.id}>
@@ -167,16 +185,18 @@ export function KeysPanel({
                         {k.id}
                       </td>
                       <td className="hint">{ago(k.created_at)}</td>
-                      <td className="right" style={{ display: "flex", gap: 6, justifyContent: "flex-end" }}>
-                        {!isSelf && (
-                          <>
+                      <td className="right">
+                        {isSelf ? (
+                          <span className="hint">当前登录</span>
+                        ) : (
+                          <div className="row-acts">
                             <button className="btn sm ghost" type="button" onClick={() => void toggleRole(k)}>
                               {k.role === "admin" ? "设为成员" : "设为管理员"}
                             </button>
                             <button className="btn sm danger" type="button" onClick={() => void revoke(k)}>
                               吊销
                             </button>
-                          </>
+                          </div>
                         )}
                       </td>
                     </tr>

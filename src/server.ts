@@ -827,7 +827,7 @@ export function warmGatewayCaches(stateDir: string): void {
   };
   runWarm();
   if (!keepWarmTimer) {
-    keepWarmTimer = setInterval(runWarm, 90_000);
+    keepWarmTimer = setInterval(runWarm, 180_000);
     keepWarmTimer.unref();
   }
 }

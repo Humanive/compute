@@ -56,8 +56,24 @@ export function App() {
   const [loginErr, setLoginErr] = useState<string | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
 
-  // cached data across tab switches (0ms instant switch)
-  const [inv, setInv] = useState<ResourcesResponse | null>(null);
+  // cached data across tab switches + sessionStorage hydration for 0ms reload
+  const [inv, setInvState] = useState<ResourcesResponse | null>(() => {
+    try {
+      const raw = sessionStorage.getItem("compute.inv");
+      return raw ? (JSON.parse(raw) as ResourcesResponse) : null;
+    } catch {
+      return null;
+    }
+  });
+  const setInv = useCallback((v: ResourcesResponse | null) => {
+    setInvState(v);
+    try {
+      if (v) sessionStorage.setItem("compute.inv", JSON.stringify(v));
+      else sessionStorage.removeItem("compute.inv");
+    } catch {
+      // ignore
+    }
+  }, []);
   const [jobs, setJobs] = useState<ComputeListResponse | null>(null);
   const [manageCache, setManageCache] = useState<{
     hosts: HostItem[];
@@ -140,6 +156,10 @@ export function App() {
   // background pre-warm on login so every tab switches in 0ms
   useEffect(() => {
     if (!me) return;
+    api
+      .call<ResourcesResponse>("GET", "/v1/resources")
+      .then((d) => setInv(d))
+      .catch(() => {});
     api
       .call<ComputeListResponse>("GET", "/v1/compute")
       .then((d) => setJobs(d))

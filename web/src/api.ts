@@ -18,7 +18,7 @@ export function createApiClient(base: string, key: string, demo: boolean): ApiCl
       }
       let r: Response;
       const ctrl = new AbortController();
-      const timeoutMs = method === "GET" ? 20_000 : 120_000;
+      const timeoutMs = method === "GET" ? 35_000 : 120_000;
       const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
       try {
         r = await fetch(cleanBase + path, {
