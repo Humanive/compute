@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { MessageKey } from "../i18n";
 import { useI18n } from "../i18n-context";
+import { isInitialLoading } from "../manageCache";
 import type { ApiClient, AsyncOpProgressInfo, ComputeListResponse } from "../types";
 
 const G: Record<string, string> = { ssh: "g-live", colab: "g-ondemand", kaggle: "g-batch" };
@@ -43,23 +44,21 @@ export function JobsPage({
   toast: (msg: string, bad?: boolean) => void;
 }) {
   const { t, ago } = useI18n();
-  const [loading, setLoading] = useState(!jobs);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [drawer, setDrawer] = useState<{ kind: "kaggle" | "op"; id: string } | null>(null);
+  const showLoading = isInitialLoading(jobs, error);
 
   async function load(manual = false) {
     setError(null);
-    if (manual) setRefreshing(true);
-    else setLoading(true);
+    if (manual || jobs) setRefreshing(true);
     try {
       const data = await api.call<ComputeListResponse>("GET", "/v1/compute");
       setJobs(data);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
       setRefreshing(false);
     }
   }
@@ -143,7 +142,7 @@ export function JobsPage({
       </div>
 
       <div className="block">
-        {loading ? (
+        {showLoading ? (
           <div className="empty">
             <span className="spin" />
           </div>

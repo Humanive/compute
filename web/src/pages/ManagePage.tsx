@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { KeysPanel } from "../components/KeysPanel";
 import { useI18n } from "../i18n-context";
+import { isInitialLoading, type ManageCache, type ManageMutation } from "../manageCache";
 import type { ApiClient, ColabAccount, HostItem, KaggleAccount, Principal, ResourcesResponse } from "../types";
 
 const G: Record<string, string> = { ssh: "g-live", colab: "g-ondemand", kaggle: "g-batch" };
@@ -12,35 +13,37 @@ export function ManagePage({
   inv,
   cache,
   setCache,
-  invalidateCaches,
+  onMutated,
   toast,
 }: {
   api: ApiClient;
   me: Principal;
   inv: ResourcesResponse | null;
-  cache: { hosts: HostItem[]; colab: ColabAccount[]; kaggle: KaggleAccount[] } | null;
-  setCache: (v: { hosts: HostItem[]; colab: ColabAccount[]; kaggle: KaggleAccount[] }) => void;
-  invalidateCaches: () => void;
+  cache: ManageCache | null;
+  setCache: (v: ManageCache) => void;
+  onMutated: (mutation: ManageMutation) => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
   const { t } = useI18n();
   const hosts = cache?.hosts || [];
   const colab = cache?.colab || [];
   const kaggle = cache?.kaggle || [];
-  const [loading, setLoading] = useState(!cache);
   const [refreshing, setRefreshing] = useState(false);
+  const [removingHostId, setRemovingHostId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
   const [reloginTarget, setReloginTarget] = useState<{ kind: "colab" | "kaggle"; account: string } | null>(null);
   const [subTab, setSubTab] = useState<"resources" | "users">("resources");
   const [kindFilter, setKindFilter] = useState<"all" | "ssh" | "colab" | "kaggle">("all");
   const [search, setSearch] = useState("");
+  const loadSeqRef = useRef(0);
   const isAdmin = me.role === "admin";
+  const showLoading = isInitialLoading(cache, error);
 
   async function load(refresh = false) {
+    const seq = ++loadSeqRef.current;
     setError(null);
-    if (refresh || cache) setRefreshing(true);
-    else setLoading(true);
+    if (cache) setRefreshing(true);
     try {
       const [h, a] = await Promise.all([
         api.call<{ hosts?: HostItem[] }>("GET", "/v1/hosts"),
@@ -49,12 +52,15 @@ export function ManagePage({
           "/v1/accounts" + (refresh ? "?refresh=1" : "")
         ),
       ]);
+      if (seq !== loadSeqRef.current) return;
       setCache({ hosts: h.hosts || [], colab: a.colab || [], kaggle: a.kaggle || [] });
     } catch (e) {
+      if (seq !== loadSeqRef.current) return;
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (seq === loadSeqRef.current) {
+        setRefreshing(false);
+      }
     }
   }
 
@@ -65,13 +71,17 @@ export function ManagePage({
 
   async function removeHost(id: string) {
     if (!window.confirm(t("manage.confirmRemoveHost", { id }))) return;
+    setRemovingHostId(id);
     try {
       await api.call("DELETE", "/v1/hosts/" + encodeURIComponent(id));
+      loadSeqRef.current += 1;
       toast(t("manage.removed", { id }));
-      invalidateCaches();
+      onMutated({ kind: "remove_host", id });
       await load(false);
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), true);
+    } finally {
+      setRemovingHostId(null);
     }
   }
 
@@ -167,7 +177,7 @@ export function ManagePage({
               aria-pressed={subTab === "resources"}
               onClick={() => setSubTab("resources")}
             >
-              {t("manage.tabResources")} <span className="n">{rows.length}</span>
+              {t("manage.tabResources")} {cache && <span className="n">{rows.length}</span>}
             </button>
             <button
               type="button"
@@ -201,7 +211,7 @@ export function ManagePage({
                   aria-pressed={kindFilter === k}
                   onClick={() => setKindFilter(k)}
                 >
-                  {lbl} <span className="n">{cnt}</span>
+                  {lbl} {cache && <span className="n">{cnt}</span>}
                 </button>
               ))}
             </div>
@@ -212,7 +222,7 @@ export function ManagePage({
               placeholder={t("manage.searchPlaceholder")}
             />
           </header>
-          {loading ? (
+          {showLoading ? (
             <div className="empty">
               <span className="spin" />
             </div>
@@ -276,7 +286,13 @@ export function ManagePage({
                       </td>
                       <td className="right">
                         {r.canManage && r.rmId && (
-                          <button className="btn sm danger" type="button" onClick={() => void removeHost(r.rmId!)}>
+                          <button
+                            className="btn sm danger"
+                            type="button"
+                            disabled={removingHostId === r.rmId}
+                            onClick={() => void removeHost(r.rmId!)}
+                          >
+                            {removingHostId === r.rmId && <span className="spin" />}
                             {t("manage.remove")}
                           </button>
                         )}
@@ -324,7 +340,13 @@ export function ManagePage({
                     </div>
                     <div>
                       {r.canManage && r.rmId && (
-                        <button className="btn sm danger" type="button" onClick={() => void removeHost(r.rmId!)}>
+                        <button
+                          className="btn sm danger"
+                          type="button"
+                          disabled={removingHostId === r.rmId}
+                          onClick={() => void removeHost(r.rmId!)}
+                        >
+                          {removingHostId === r.rmId && <span className="spin" />}
                           {t("manage.remove")}
                         </button>
                       )}
@@ -356,12 +378,13 @@ export function ManagePage({
             setShowAdd(false);
             setReloginTarget(null);
           }}
-          onDone={(msg) => {
+          onDone={(msg, mutation) => {
+            loadSeqRef.current += 1;
             toast(msg);
-            invalidateCaches();
+            onMutated(mutation);
             setShowAdd(false);
             setReloginTarget(null);
-            void load(true);
+            void load(false);
           }}
           toast={toast}
         />
@@ -382,7 +405,7 @@ function AddModal({
   me: Principal;
   relogin: { kind: "colab" | "kaggle"; account: string } | null;
   onClose: () => void;
-  onDone: (msg: string) => void;
+  onDone: (msg: string, mutation: ManageMutation) => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
   const { t } = useI18n();
@@ -420,7 +443,12 @@ function AddModal({
       await api.call("PATCH", `/v1/accounts/${relogin.kind}/${encodeURIComponent(relogin.account)}`, {
         new_name: next,
       });
-      onDone(t("manage.renamed", { from: relogin.account, to: next }));
+      onDone(t("manage.renamed", { from: relogin.account, to: next }), {
+        kind: "rename_account",
+        accountKind: relogin.kind,
+        account: relogin.account,
+        newName: next,
+      });
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -436,7 +464,11 @@ function AddModal({
     setBusy(true);
     try {
       await api.call("DELETE", `/v1/accounts/${relogin.kind}/${encodeURIComponent(relogin.account)}`);
-      onDone(t("manage.deletedAccount", { account: relogin.account }));
+      onDone(t("manage.deletedAccount", { account: relogin.account }), {
+        kind: "remove_account",
+        accountKind: relogin.kind,
+        account: relogin.account,
+      });
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -477,7 +509,17 @@ function AddModal({
       if (sshDesc.trim()) body.description = sshDesc.trim();
       if (sshOwner.trim()) body.owner = sshOwner.trim();
       await api.call("POST", "/v1/hosts", body);
-      onDone(t("manage.added", { id: body.id }));
+      onDone(t("manage.added", { id: body.id }), {
+        kind: "upsert_host",
+        host: {
+          id: body.id,
+          provider: `ssh:${body.id}`,
+          host: body.host,
+          owner: body.owner || me.user,
+          ...(body.description ? { description: body.description } : {}),
+          can_manage: true,
+        },
+      });
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -506,12 +548,29 @@ function AddModal({
     if (!cbCode.trim() || !cbState) return;
     setBusy(true);
     try {
-      await api.call("POST", "/v1/accounts/colab/login/complete", {
+      const r = await api.call<{
+        account?: string;
+        balance_cu?: number | null;
+        eligible_gpus?: string[];
+        error?: string;
+      }>("POST", "/v1/accounts/colab/login/complete", {
         account: cbName.trim(),
         state: cbState,
         code: cbCode.trim(),
       });
-      onDone(t("manage.added", { id: cbName.trim() }));
+      const name = r.account || cbName.trim();
+      onDone(t("manage.added", { id: name }), {
+        kind: "upsert_colab",
+        account: {
+          name,
+          ok: !r.error,
+          balance_cu: r.balance_cu ?? undefined,
+          eligible_gpus: r.eligible_gpus,
+          error: r.error,
+          owner: me.user,
+          can_manage: true,
+        },
+      });
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -523,12 +582,29 @@ function AddModal({
     e.preventDefault();
     setBusy(true);
     try {
-      const r = await api.call<{ account: string }>("POST", "/v1/accounts/kaggle/login", {
+      const r = await api.call<{
+        ok?: boolean;
+        account?: string;
+        username?: string;
+        owner?: string;
+        error?: string;
+      }>("POST", "/v1/accounts/kaggle/login", {
         account: kgName.trim(),
         username: kgUser.trim(),
         key: kgKey.trim(),
       });
-      onDone(t("manage.added", { id: r.account || kgName.trim() }));
+      const name = r.account || kgName.trim();
+      onDone(t("manage.added", { id: name }), {
+        kind: "upsert_kaggle",
+        account: {
+          name,
+          username: r.username || kgUser.trim(),
+          ok: r.ok !== false,
+          error: r.error,
+          owner: r.owner || me.user,
+          can_manage: true,
+        },
+      });
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {

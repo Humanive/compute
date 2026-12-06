@@ -826,7 +826,7 @@ export async function completeColabOAuth(
   const tmp = `${dst}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(tokenDoc), { mode: 0o600 });
   fs.renameSync(tmp, dst);
-  gatewayCache.invalidate(`colab:${stateDir}:`);
+  gatewayCache.delete(`colab:${stateDir}:status:${account}`);
 
   if (skipStatusCheck) {
     return {
@@ -904,7 +904,7 @@ export function importColabAccount(
   const tmp = `${dst}.tmp`;
   fs.writeFileSync(tmp, raw, { mode: 0o600 });
   fs.renameSync(tmp, dst);
-  gatewayCache.invalidate(`colab:${stateDir}:`);
+  gatewayCache.delete(`colab:${stateDir}:status:${account}`);
   return { ok: true, account, imported_from: importedFrom, token_saved: true };
 }
 

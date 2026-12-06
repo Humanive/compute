@@ -280,7 +280,7 @@ export function saveKaggleCredentials(
   const tmp = `${dest}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(doc), { mode: 0o600 });
   fs.renameSync(tmp, dest);
-  gatewayCache.invalidate(`kaggle:${stateDir}:`);
+  gatewayCache.delete(`kaggle:${stateDir}:health:${account}`);
   lastKnownKaggleQuota.delete(`${stateDir}:${account}`);
   return { ok: true, dest, username: typeof doc.username === "string" ? doc.username : null };
 }
@@ -318,7 +318,7 @@ export function importKaggleAccount(
   const tmp = `${dest}.tmp`;
   fs.writeFileSync(tmp, raw, { mode: 0o600 });
   fs.renameSync(tmp, dest);
-  gatewayCache.invalidate(`kaggle:${stateDir}:`);
+  gatewayCache.delete(`kaggle:${stateDir}:health:${account}`);
   lastKnownKaggleQuota.delete(`${stateDir}:${account}`);
   return {
     ok: true,

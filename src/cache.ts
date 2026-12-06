@@ -16,6 +16,7 @@ export interface CacheResult<T> {
 export class SwrCache {
   private readonly store = new Map<string, CacheEntry<unknown>>();
   private readonly inflight = new Map<string, Promise<unknown>>();
+  private readonly versions = new Map<string, number>();
 
   async getOrFetch<T>(
     key: string,
@@ -56,27 +57,44 @@ export class SwrCache {
     const pending = this.inflight.get(key) as Promise<T> | undefined;
     if (pending) return pending;
 
+    const version = this.versions.get(key) ?? 0;
     const p = fetcher()
       .then((val) => {
-        if (shouldCache(val)) {
+        if ((this.versions.get(key) ?? 0) === version && shouldCache(val)) {
           this.store.set(key, { value: val, fetchedAt: Date.now() });
         }
         return val;
       })
       .finally(() => {
-        this.inflight.delete(key);
+        if (this.inflight.get(key) === p) {
+          this.inflight.delete(key);
+        }
       });
     this.inflight.set(key, p);
     return p;
   }
 
+  delete(key: string): void {
+    this.store.delete(key);
+    this.inflight.delete(key);
+    this.versions.set(key, (this.versions.get(key) ?? 0) + 1);
+  }
+
   invalidate(prefix = ""): void {
     if (!prefix) {
+      for (const k of new Set([...this.store.keys(), ...this.inflight.keys()])) {
+        this.versions.set(k, (this.versions.get(k) ?? 0) + 1);
+      }
       this.store.clear();
+      this.inflight.clear();
       return;
     }
-    for (const k of this.store.keys()) {
-      if (k.startsWith(prefix)) this.store.delete(k);
+    for (const k of new Set([...this.store.keys(), ...this.inflight.keys()])) {
+      if (k.startsWith(prefix)) {
+        this.store.delete(k);
+        this.inflight.delete(k);
+        this.versions.set(k, (this.versions.get(k) ?? 0) + 1);
+      }
     }
   }
 }
