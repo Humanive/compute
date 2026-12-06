@@ -1,6 +1,7 @@
 // Minimal standalone Compute Gateway HTTP + Streamable HTTP MCP server.
 // Zero external runtime dependencies (Node >= 20 built-ins only).
 
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -12,6 +13,7 @@ import {
   addSshProvider,
   completeColabLogin,
   discoverProviders,
+  downloadKaggleDataset,
   execCompute,
   getComputeLogs,
   getComputeStatus,
@@ -19,6 +21,7 @@ import {
   importPoolAccount,
   listActiveCompute,
   listFeedback,
+  listKaggleDatasetFiles,
   listPoolAccounts,
   listSshHosts,
   loadComputeConfig,
@@ -28,8 +31,11 @@ import {
   redactSecrets,
   releaseCompute,
   removeSshProvider,
+  resolveKaggleDatasetArtifact,
+  searchKaggleDatasets,
   startColabLogin,
   submitFeedback,
+  submitKaggleCompute,
   uploadCompute,
 } from "./providers.js";
 import { discoverResources, matchResources } from "./resources.js";
@@ -44,7 +50,11 @@ import type {
   ExecInput,
   FeedbackInput,
   JsonRpcRequest,
+  KaggleDatasetDownloadInput,
+  KaggleDatasetFilesInput,
+  KaggleDatasetSearchInput,
   KaggleLoginInput,
+  KaggleSubmitInput,
   LogsInput,
   MatchQuery,
   McpToolDefinition,
@@ -57,6 +67,7 @@ import type {
 } from "./types.js";
 
 const MAX_BODY_BYTES = 1024 * 1024;
+const MAX_KAGGLE_SUBMIT_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_UPLOAD_BODY_BYTES = 40 * 1024 * 1024;
 
 const SERVER_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -292,6 +303,135 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
     },
   },
   {
+    name: "compute_kaggle_submit",
+    description:
+      "Submit a Python/R/shell script, Jupyter notebook (.ipynb), companion files/tar.gz bundle, or shell command as a Kaggle batch job, optionally attaching Kaggle datasets.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        script_file: {
+          type: "string",
+          description: "Entry script or notebook relative filename (e.g. 'train.py', 'eval.ipynb', 'run.sh')",
+        },
+        script_content: {
+          type: "string",
+          description: "UTF-8 source text of the script or notebook",
+        },
+        script_base64: {
+          type: "string",
+          description: "Base64-encoded content of the script or notebook (alternative to script_content)",
+        },
+        command: {
+          type: "string",
+          description: "Optional shell command to run (required if no script is provided; overrides default script execution when combined with files/archive)",
+        },
+        args: {
+          type: "array",
+          description: "Optional CLI arguments passed to the entry script",
+          items: { type: "string" },
+        },
+        files: {
+          type: "array",
+          description: "Optional companion files [{ path, content?, content_base64? }] extracted into the Kaggle working directory",
+          items: { type: "object" },
+        },
+        archive_base64: {
+          type: "string",
+          description: "Optional base64-encoded .tar.gz archive extracted into the Kaggle working directory",
+        },
+        card: { type: "string", description: "Kaggle accelerator: 't4x2' (default), 'tpuv5e8', or 'cpu'" },
+        name: { type: "string", description: "Optional Kaggle job slug/name" },
+        account: { type: "string", description: "Optional Kaggle pool account name" },
+        kernel_type: { type: "string", description: "Optional 'script' or 'notebook' (auto-detected from script_file)" },
+        language: { type: "string", description: "Optional 'python' or 'r' (auto-detected from script_file)" },
+        dataset_sources: {
+          type: "array",
+          description: "Kaggle datasets to mount at /kaggle/input/<slug> (format: '<owner>/<dataset>')",
+          items: { type: "string" },
+        },
+        competition_sources: {
+          type: "array",
+          description: "Optional Kaggle competition slugs to mount",
+          items: { type: "string" },
+        },
+        kernel_sources: {
+          type: "array",
+          description: "Optional Kaggle kernel refs ('<owner>/<slug>') to mount",
+          items: { type: "string" },
+        },
+        model_sources: {
+          type: "array",
+          description: "Optional Kaggle model refs to mount",
+          items: { type: "string" },
+        },
+        enable_internet: { type: "boolean", description: "Enable internet access in the kernel (default true)" },
+        timeout_sec: { type: "number", description: "Optional kernel runtime limit in seconds (1-43200)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_kaggle_datasets_search",
+    description: "Search or list Kaggle datasets through an authorized Kaggle pool account.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        search: { type: "string", description: "Search query term(s)" },
+        user: { type: "string", description: "Filter public datasets by owner username or organization" },
+        mine: { type: "boolean", description: "List only datasets owned by the Kaggle account" },
+        sort_by: { type: "string", description: "Sort order: 'hottest' (default), 'votes', 'updated', or 'active'" },
+        file_type: { type: "string", description: "Filter by file type: 'all', 'csv', 'sqlite', 'json', or 'bigQuery'" },
+        license: { type: "string", description: "Filter by license: 'all', 'cc', 'gpl', 'odb', or 'other'" },
+        tags: { type: "string", description: "Comma-separated Kaggle tag IDs" },
+        min_size: { type: "number", description: "Minimum dataset size in bytes" },
+        max_size: { type: "number", description: "Maximum dataset size in bytes" },
+        page: { type: "number", description: "Page number (1-based)" },
+        page_size: { type: "number", description: "Number of items per page (default 20, max 200)" },
+        page_token: { type: "string", description: "Pagination token returned by a previous search" },
+        account: { type: "string", description: "Optional Kaggle pool account name" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_kaggle_dataset_files",
+    description: "List files inside a Kaggle dataset ('<owner>/<dataset>').",
+    inputSchema: {
+      type: "object",
+      required: ["dataset"],
+      properties: {
+        dataset: { type: "string", description: "Dataset ref in '<owner>/<dataset>' format" },
+        page_size: { type: "number", description: "Number of files per page (default 20, max 200)" },
+        page_token: { type: "string", description: "Optional pagination token" },
+        account: { type: "string", description: "Optional Kaggle pool account name" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "compute_kaggle_dataset_download",
+    description:
+      "Download a Kaggle dataset (or one file from it) into the caller's isolated gateway dataset directory.",
+    inputSchema: {
+      type: "object",
+      required: ["dataset"],
+      properties: {
+        dataset: { type: "string", description: "Dataset ref in '<owner>/<dataset>' format" },
+        file: { type: "string", description: "Optional specific filename inside the dataset to download" },
+        unzip: { type: "boolean", description: "Unzip the downloaded archive (default false)" },
+        force: { type: "boolean", description: "Force re-download even if already cached (default false)" },
+        read_file: {
+          type: "string",
+          description: "Optional relative text file path in the downloaded dataset to return inline (up to 16 KB)",
+        },
+        async_mode: { type: "boolean", description: "Run download in background and return op_id" },
+        account: { type: "string", description: "Optional Kaggle pool account name" },
+        timeout_sec: { type: "number", description: "Sync download timeout in seconds (default 180, max 600)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
     name: "compute_release",
     description: "Explicitly release/stop an owned Colab runtime session.",
     inputSchema: {
@@ -460,6 +600,14 @@ async function dispatchAction(
         principal
       );
     }
+    case "compute_kaggle_submit":
+      return await submitKaggleCompute(cfg, args as KaggleSubmitInput, principal);
+    case "compute_kaggle_datasets_search":
+      return await searchKaggleDatasets(cfg, args as KaggleDatasetSearchInput, principal);
+    case "compute_kaggle_dataset_files":
+      return await listKaggleDatasetFiles(cfg, args as KaggleDatasetFilesInput, principal);
+    case "compute_kaggle_dataset_download":
+      return await downloadKaggleDataset(cfg, args as KaggleDatasetDownloadInput, principal);
     case "compute_release":
       return await releaseCompute(cfg, { provider: "colab", ...(args as ReleaseInput) }, principal);
     case "compute_upload":
@@ -737,9 +885,118 @@ export function createComputeServer({
       }
 
       if (req.method === "POST" && pathname === "/v1/exec") {
-        const body = await readJsonBody(req);
+        const body = await readJsonBody(req, MAX_KAGGLE_SUBMIT_BODY_BYTES);
         const result = await dispatchAction(stateDir, "compute_exec", body, principal);
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/kaggle/submit") {
+        const body = await readJsonBody(req, MAX_KAGGLE_SUBMIT_BODY_BYTES);
+        const result = await dispatchAction(stateDir, "compute_kaggle_submit", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/kaggle/datasets") {
+        const numParam = (k: string): number | undefined => {
+          const v = url.searchParams.get(k);
+          return v !== null && v !== "" ? Number(v) : undefined;
+        };
+        const args: Record<string, unknown> = {
+          ...(url.searchParams.get("search") ? { search: url.searchParams.get("search") } : {}),
+          ...(url.searchParams.get("user") ? { user: url.searchParams.get("user") } : {}),
+          ...(url.searchParams.get("mine") === "1" || url.searchParams.get("mine") === "true"
+            ? { mine: true }
+            : {}),
+          ...(url.searchParams.get("sort_by") ? { sort_by: url.searchParams.get("sort_by") } : {}),
+          ...(url.searchParams.get("file_type") ? { file_type: url.searchParams.get("file_type") } : {}),
+          ...(url.searchParams.get("license") ? { license: url.searchParams.get("license") } : {}),
+          ...(url.searchParams.get("tags") ? { tags: url.searchParams.get("tags") } : {}),
+          ...(numParam("min_size") !== undefined ? { min_size: numParam("min_size") } : {}),
+          ...(numParam("max_size") !== undefined ? { max_size: numParam("max_size") } : {}),
+          ...(numParam("page") !== undefined ? { page: numParam("page") } : {}),
+          ...(numParam("page_size") !== undefined ? { page_size: numParam("page_size") } : {}),
+          ...(url.searchParams.get("page_token") ? { page_token: url.searchParams.get("page_token") } : {}),
+          ...(url.searchParams.get("account") ? { account: url.searchParams.get("account") } : {}),
+        };
+        const result = await dispatchAction(stateDir, "compute_kaggle_datasets_search", args, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt, req);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/kaggle/datasets/files") {
+        const psRaw = url.searchParams.get("page_size");
+        const args: Record<string, unknown> = {
+          dataset: url.searchParams.get("dataset") || "",
+          ...(psRaw !== null && psRaw !== "" ? { page_size: Number(psRaw) } : {}),
+          ...(url.searchParams.get("page_token") ? { page_token: url.searchParams.get("page_token") } : {}),
+          ...(url.searchParams.get("account") ? { account: url.searchParams.get("account") } : {}),
+        };
+        const result = await dispatchAction(stateDir, "compute_kaggle_dataset_files", args, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt, req);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/v1/kaggle/datasets/download") {
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(stateDir, "compute_kaggle_dataset_download", body, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/kaggle/datasets/artifact") {
+        const cfg = loadComputeConfig(stateDir);
+        const resolved = resolveKaggleDatasetArtifact(
+          cfg,
+          {
+            dataset: url.searchParams.get("dataset") || "",
+            file: url.searchParams.get("file") || "",
+          },
+          principal
+        );
+        if (!resolved.ok) {
+          sendJson(res, resolved.status, { ok: false, error: resolved.error }, startedAt);
+          return;
+        }
+        if (resolved.kind === "file") {
+          const st = fs.statSync(resolved.filePath);
+          const safeHeaderName = resolved.filename.replace(/["\\\r\n]/g, "_");
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": String(st.size),
+            "Content-Disposition": `attachment; filename="${safeHeaderName}"`,
+            "X-Compute-Artifact-Kind": "file",
+            "Cache-Control": "no-store",
+          });
+          const stream = fs.createReadStream(resolved.filePath);
+          stream.on("error", () => {
+            if (!res.headersSent) {
+              sendJson(res, 500, { ok: false, error: "Failed to read dataset artifact" }, startedAt);
+            } else {
+              res.destroy();
+            }
+          });
+          stream.pipe(res);
+          return;
+        }
+        const safeArchiveName = resolved.archiveName.replace(/["\\\r\n]/g, "_");
+        res.writeHead(200, {
+          "Content-Type": "application/gzip",
+          "Content-Disposition": `attachment; filename="${safeArchiveName}"`,
+          "X-Compute-Artifact-Kind": "tar.gz",
+          "Cache-Control": "no-store",
+        });
+        const tarChild = spawn("tar", ["-czf", "-", "-C", resolved.dirPath, "."], {
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        res.on("close", () => {
+          if (!tarChild.killed) tarChild.kill("SIGTERM");
+        });
+        tarChild.stdout.pipe(res);
+        tarChild.on("error", () => {
+          res.destroy();
+        });
         return;
       }
 

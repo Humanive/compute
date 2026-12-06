@@ -34,13 +34,18 @@ import {
 import {
   checkKaggleAccountHealth,
   importKaggleAccount,
+  kaggleDatasetDownload,
+  kaggleDatasetFiles,
+  kaggleDatasetsSearch,
   kaggleDoctor,
   kaggleLogs,
   kagglePs,
   kagglePull,
   kaggleStatus,
   kaggleSubmit,
+  normalizeSafeRelativePath,
   saveKaggleCredentials,
+  validateKaggleDatasetRef,
 } from "./backends/kaggle.js";
 import type {
   AccountImportInput,
@@ -56,7 +61,11 @@ import type {
   ColabLoginStartInput,
   ComputeConfig,
   ExecInput,
+  KaggleDatasetDownloadInput,
+  KaggleDatasetFilesInput,
+  KaggleDatasetSearchInput,
   KaggleLoginInput,
+  KaggleSubmitInput,
   LogsInput,
   OwnershipCheckResult,
   OwnershipRecord,
@@ -1096,12 +1105,305 @@ export async function acquireCompute(
   return { ok: false, status: 400, error: `Unsupported provider '${provider}'` };
 }
 
-export async function execCompute(
+function sanitizeKaggleResponse(res: ActionResponse): ActionResponse {
+  return {
+    ...res,
+    ...(typeof res.output === "string" ? { output: redactSecrets(res.output) } : {}),
+    ...(typeof res.error === "string" ? { error: redactSecrets(res.error) } : {}),
+  };
+}
+
+export async function submitKaggleCompute(
   cfg: ComputeConfig,
-  { provider, target, command, card = "t4x2", async_mode = false, timeout_sec = 120 }: ExecInput,
+  input: KaggleSubmitInput,
   principal: Principal
 ): Promise<ActionResponse> {
-  if (!provider || !command) {
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use 'kaggle'.`,
+    };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  const res = sanitizeKaggleResponse(
+    await kaggleSubmit(cfg.state_dir, {
+      ...input,
+      kaggleBin: cfg.kaggle_bin,
+    })
+  );
+  if (res.ok && typeof res.job_id === "string") {
+    recordOwnership(cfg.state_dir, `kaggle:${res.job_id}`, principal.user, {
+      provider: "kaggle",
+      kernel_ref: typeof res.kernel_ref === "string" ? res.kernel_ref : undefined,
+    });
+  }
+  return res;
+}
+
+function safeUserDirSegment(user: string): string {
+  const cleaned = String(user || "user").replace(/[^a-z0-9_-]/gi, "_");
+  return cleaned || "user";
+}
+
+export function kaggleDatasetDestDir(
+  stateDir: string,
+  user: string,
+  owner: string,
+  slug: string
+): string {
+  const base = path.resolve(stateDir, "datasets", safeUserDirSegment(user));
+  const dest = path.resolve(base, `${owner}__${slug}`);
+  if (dest !== base && !dest.startsWith(base + path.sep)) {
+    throw new Error("Invalid dataset destination path");
+  }
+  return dest;
+}
+
+export async function searchKaggleDatasets(
+  cfg: ComputeConfig,
+  input: KaggleDatasetSearchInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use 'kaggle'.`,
+    };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  return sanitizeKaggleResponse(
+    await kaggleDatasetsSearch(cfg.state_dir, {
+      ...input,
+      kaggleBin: cfg.kaggle_bin,
+    })
+  );
+}
+
+export async function listKaggleDatasetFiles(
+  cfg: ComputeConfig,
+  input: KaggleDatasetFilesInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use 'kaggle'.`,
+    };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  return sanitizeKaggleResponse(
+    await kaggleDatasetFiles(cfg.state_dir, {
+      ...input,
+      kaggleBin: cfg.kaggle_bin,
+    })
+  );
+}
+
+function readDatasetFilePreview(
+  destDir: string,
+  relFile: string
+): { file: string; content: string } | { file_error: string } {
+  const norm = normalizeSafeRelativePath(relFile);
+  if (!norm) return { file_error: `Invalid file path '${relFile}'` };
+  if (!fs.existsSync(destDir)) return { file_error: "Dataset directory not found" };
+  const realRoot = fs.realpathSync(destDir);
+  const candidate = path.resolve(destDir, norm);
+  if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+    return { file_error: `File '${norm}' escapes dataset directory` };
+  }
+  if (!fs.existsSync(candidate)) {
+    return { file_error: `File '${norm}' not found in output_dir` };
+  }
+  const realTarget = fs.realpathSync(candidate);
+  if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+    return { file_error: `File '${norm}' escapes dataset directory` };
+  }
+  const st = fs.statSync(realTarget);
+  if (!st.isFile()) {
+    return { file_error: `'${norm}' is not a regular file` };
+  }
+  const raw = fs.readFileSync(realTarget, "utf8");
+  return { file: norm, content: redactSecrets(raw.slice(0, 16_000)) };
+}
+
+export async function downloadKaggleDataset(
+  cfg: ComputeConfig,
+  {
+    dataset = "",
+    file = "",
+    unzip = false,
+    force = false,
+    read_file = "",
+    async_mode = false,
+    account = "",
+    timeout_sec = 180,
+  }: KaggleDatasetDownloadInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use 'kaggle'.`,
+    };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  const valid = validateKaggleDatasetRef(dataset);
+  if (!valid.ok) {
+    return { ok: false, status: 400, error: valid.error };
+  }
+  const destDir = kaggleDatasetDestDir(cfg.state_dir, principal.user, valid.owner, valid.slug);
+  const timeoutMs = Math.max(5, Math.min(600, Number(timeout_sec) || 180)) * 1000;
+
+  const runDownload = async (): Promise<ActionResponse> => {
+    const res = sanitizeKaggleResponse(
+      await kaggleDatasetDownload(cfg.state_dir, {
+        dataset: valid.ref,
+        destDir,
+        file,
+        unzip: Boolean(unzip),
+        force: Boolean(force),
+        account,
+        timeoutMs,
+        kaggleBin: cfg.kaggle_bin,
+      })
+    );
+    if (res.ok === false) return res;
+    const extra: Record<string, unknown> = {
+      mount_hint: `Pass dataset_sources: ["${valid.ref}"] when submitting a Kaggle job to mount at /kaggle/input/${valid.slug}`,
+    };
+    if (read_file) {
+      Object.assign(extra, readDatasetFilePreview(destDir, read_file));
+    }
+    return { ...res, ...extra };
+  };
+
+  if (async_mode) {
+    const started = startAsyncTask(cfg.state_dir, {
+      kind: "kaggle_dataset_download",
+      provider: "kaggle",
+      owner: principal.user,
+      extraMeta: { dataset: valid.ref, ...(file ? { file } : {}) },
+      task: runDownload,
+    });
+    return { ...started };
+  }
+
+  return await runDownload();
+}
+
+export type ResolvedKaggleDatasetArtifact =
+  | { ok: true; kind: "file"; filePath: string; filename: string }
+  | { ok: true; kind: "dir"; dirPath: string; archiveName: string }
+  | { ok: false; status: number; error: string };
+
+export function resolveKaggleDatasetArtifact(
+  cfg: ComputeConfig,
+  { dataset = "", file = "" }: { dataset?: string; file?: string },
+  principal: Principal
+): ResolvedKaggleDatasetArtifact {
+  if (!isProviderAllowed(principal, "kaggle")) {
+    return {
+      ok: false,
+      status: 403,
+      error: `Key for '${principal.user}' is not authorized to use 'kaggle'.`,
+    };
+  }
+  if (!cfg.kaggle_enabled) {
+    return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+  }
+  const valid = validateKaggleDatasetRef(dataset);
+  if (!valid.ok) {
+    return { ok: false, status: 400, error: valid.error };
+  }
+  const destDir = kaggleDatasetDestDir(cfg.state_dir, principal.user, valid.owner, valid.slug);
+  if (!fs.existsSync(destDir)) {
+    return {
+      ok: false,
+      status: 404,
+      error: `Dataset '${valid.ref}' has not been downloaded for '${principal.user}' yet`,
+    };
+  }
+  const realRoot = fs.realpathSync(destDir);
+  if (file && String(file).trim()) {
+    const norm = normalizeSafeRelativePath(String(file));
+    if (!norm) {
+      return { ok: false, status: 400, error: `Invalid file path '${file}'` };
+    }
+    const candidate = path.resolve(destDir, norm);
+    if (candidate !== realRoot && !candidate.startsWith(realRoot + path.sep)) {
+      return { ok: false, status: 400, error: `File '${norm}' escapes dataset directory` };
+    }
+    if (!fs.existsSync(candidate)) {
+      return { ok: false, status: 404, error: `File '${norm}' not found in dataset '${valid.ref}'` };
+    }
+    const realTarget = fs.realpathSync(candidate);
+    if (realTarget !== realRoot && !realTarget.startsWith(realRoot + path.sep)) {
+      return { ok: false, status: 400, error: `File '${norm}' escapes dataset directory` };
+    }
+    const st = fs.statSync(realTarget);
+    if (!st.isFile()) {
+      return { ok: false, status: 400, error: `'${norm}' is not a regular file` };
+    }
+    return { ok: true, kind: "file", filePath: realTarget, filename: path.basename(realTarget) };
+  }
+  return {
+    ok: true,
+    kind: "dir",
+    dirPath: realRoot,
+    archiveName: `${valid.owner}-${valid.slug}.tar.gz`,
+  };
+}
+
+export async function execCompute(
+  cfg: ComputeConfig,
+  input: ExecInput,
+  principal: Principal
+): Promise<ActionResponse> {
+  const { provider, target, command, card = "t4x2", async_mode = false, timeout_sec = 120 } = input;
+  if (!provider) {
+    return { ok: false, status: 400, error: "provider and command are required" };
+  }
+
+  if (provider === "kaggle") {
+    return await submitKaggleCompute(
+      cfg,
+      {
+        command,
+        script_file: input.script_file,
+        script_content: input.script_content,
+        script_base64: input.script_base64,
+        args: input.args,
+        files: input.files,
+        archive_base64: input.archive_base64,
+        card,
+        name: target || "",
+        account: input.account,
+        kernel_type: input.kernel_type,
+        language: input.language,
+        dataset_sources: input.dataset_sources,
+        competition_sources: input.competition_sources,
+        kernel_sources: input.kernel_sources,
+        model_sources: input.model_sources,
+        enable_internet: input.enable_internet,
+        ...(input.timeout_sec !== undefined ? { timeout_sec: input.timeout_sec } : {}),
+      },
+      principal
+    );
+  }
+
+  if (!command) {
     return { ok: false, status: 400, error: "provider and command are required" };
   }
 
@@ -1164,26 +1466,6 @@ export async function execCompute(
       return { ...started };
     }
     return await runTask();
-  }
-
-  if (provider === "kaggle") {
-    if (!isProviderAllowed(principal, "kaggle")) {
-      return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use 'kaggle'.` };
-    }
-    if (!cfg.kaggle_enabled) return { ok: false, status: 400, error: "Kaggle provider is disabled" };
-    const res = await kaggleSubmit(cfg.state_dir, {
-      command,
-      card,
-      name: target || "",
-      kaggleBin: cfg.kaggle_bin,
-    });
-    if (res.ok && typeof res.job_id === "string") {
-      recordOwnership(cfg.state_dir, `kaggle:${res.job_id}`, principal.user, {
-        provider: "kaggle",
-        kernel_ref: typeof res.kernel_ref === "string" ? res.kernel_ref : undefined,
-      });
-    }
-    return res;
   }
 
   return { ok: false, status: 400, error: `Unsupported provider '${provider}'` };
@@ -1774,7 +2056,11 @@ export async function uploadCompute(
     });
   }
 
-  return { ok: false, status: 400, error: `Upload currently supports 'ssh:<id>' and 'colab' (got '${provider}')` };
+  return {
+    ok: false,
+    status: 400,
+    error: `Upload supports 'ssh:<id>' and 'colab' (got '${provider}'; for Kaggle batch jobs, submit files via 'compute kaggle submit' or 'compute exec kaggle --script/--file')`,
+  };
 }
 
 const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp"]);
