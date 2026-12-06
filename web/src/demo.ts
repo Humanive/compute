@@ -148,7 +148,28 @@ export async function demoHandle(method: string, path: string, body?: Record<str
     return { ok: true, status: j?.status || "complete" };
   }
   if (p === "/v1/logs") {
+    if (q.get("op_id")) {
+      const o = ops.find((x) => x.op_id === q.get("op_id"));
+      const sample = "NVIDIA GeForce RTX 3090 OK\n";
+      return {
+        ok: true,
+        op_id: o?.op_id || q.get("op_id"),
+        status: o?.status || "completed",
+        done: (o?.status || "completed") !== "running",
+        logs: sample,
+        stdout: sample,
+        offset: 0,
+        next_offset: sample.length,
+        total_bytes: sample.length,
+        truncated: false,
+      };
+    }
     return { ok: true, logs: "[00:00:04] Installing requirements…\n[00:01:12] Starting eval on 2× T4\n[00:05:40] step 400/1200  acc 0.712" };
+  }
+  if (p.startsWith("/v1/ops/") && p.endsWith("/cancel") && method === "POST") {
+    const opId = decodeURIComponent(p.split("/")[3] || "");
+    ops = ops.map((o) => (o.op_id === opId ? { ...o, status: "cancelled" } : o));
+    return { ok: true, op_id: opId, status: "cancelled", cancelled: true };
   }
   if (p === "/v1/pull") {
     return { ok: true, files: [String(body?.file || "results.json")], saved_to: "~/.compute/pulls/" + String(body?.target || "") };

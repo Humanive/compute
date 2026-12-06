@@ -10,6 +10,7 @@ import { authenticateBearer } from "./auth.js";
 import {
   acquireCompute,
   addSshProvider,
+  cancelAsyncOp,
   completeColabLogin,
   discoverProviders,
   execCompute,
@@ -211,6 +212,22 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
           type: "number",
           description: "Optional per-request HTTP timeout in seconds for Colab assign (5-120; defaults to 45, or 20 with fast_fallback)",
         },
+        watch: {
+          type: "boolean",
+          description: "Polite watch mode for scarce Colab GPUs (H100/A100/L4): periodically retries with jitter and backoff without hammering Colab",
+        },
+        watch_interval_sec: {
+          type: "number",
+          description: "Base polite interval in seconds between watch rounds (10-600; default 60)",
+        },
+        watch_max_wait_sec: {
+          type: "number",
+          description: "Maximum total watch wait duration in seconds (30-21600; default 1800)",
+        },
+        watch_max_rounds: {
+          type: "number",
+          description: "Optional maximum number of watch sweep rounds (1-500)",
+        },
       },
       additionalProperties: false,
     },
@@ -248,14 +265,15 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "compute_logs",
-    description: "Fetch logs for a Kaggle batch job.",
+    description: "Fetch live or completed logs for an async operation (op-...) or a Kaggle batch job.",
     inputSchema: {
       type: "object",
-      required: ["target"],
       properties: {
-        provider: { type: "string", description: "'kaggle' (default)" },
-        target: { type: "string", description: "Kaggle job_id" },
-        tail: { type: "number", description: "Number of lines (default 50)" },
+        op_id: { type: "string", description: "Async operation ID (op-...) for live logs" },
+        provider: { type: "string", description: "'op' for async ops, or 'kaggle' for Kaggle batch jobs" },
+        target: { type: "string", description: "Async op_id (op-...) or Kaggle job_id" },
+        tail: { type: "number", description: "Number of trailing lines (default 50)" },
+        offset: { type: "number", description: "Optional byte offset for incremental live log streaming (async ops)" },
       },
       additionalProperties: false,
     },
@@ -276,13 +294,13 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
   {
     name: "compute_release",
-    description: "Explicitly release/stop an owned Colab runtime session.",
+    description: "Explicitly release/stop an owned Colab runtime session or cancel a running async operation (op-...).",
     inputSchema: {
       type: "object",
       required: ["target"],
       properties: {
-        provider: { type: "string", description: "'colab' (default)" },
-        target: { type: "string", description: "Colab session name" },
+        provider: { type: "string", description: "'colab' (default) or 'op' to cancel a running async operation" },
+        target: { type: "string", description: "Colab session name or async op_id (op-...)" },
       },
       additionalProperties: false,
     },
@@ -383,6 +401,10 @@ async function handleAcquireOrMatch(
         retries: args.retries,
         retry_backoff_sec: args.retry_backoff_sec,
         request_timeout_sec: args.request_timeout_sec,
+        watch: args.watch,
+        watch_interval_sec: args.watch_interval_sec,
+        watch_max_wait_sec: args.watch_max_wait_sec,
+        watch_max_rounds: args.watch_max_rounds,
       },
       principal
     );
@@ -434,7 +456,9 @@ async function dispatchAction(
     case "compute_status":
       return await getComputeStatus(cfg, args as StatusInput, principal);
     case "compute_logs":
-      return await getComputeLogs(cfg, { provider: "kaggle", ...(args as LogsInput) }, principal);
+      return await getComputeLogs(cfg, args as LogsInput, principal);
+    case "compute_op_cancel":
+      return cancelAsyncOp(cfg.state_dir, String(args?.op_id || ""), principal);
     case "compute_pull":
       return await pullComputeOutput(cfg, { provider: "kaggle", ...(args as PullInput) }, principal);
     case "compute_release":
@@ -728,13 +752,25 @@ export function createComputeServer({
       }
 
       if (req.method === "GET" && pathname === "/v1/logs") {
+        const tailRaw = url.searchParams.get("tail");
+        const offsetRaw = url.searchParams.get("offset");
         const args: Record<string, unknown> = {
-          provider: url.searchParams.get("provider") || "kaggle",
+          op_id: url.searchParams.get("op_id") || undefined,
+          provider: url.searchParams.get("provider") || undefined,
           target: url.searchParams.get("target") || undefined,
-          tail: Number(url.searchParams.get("tail") || 50),
+          ...(tailRaw !== null && tailRaw !== "" ? { tail: Number(tailRaw) } : {}),
+          ...(offsetRaw !== null && offsetRaw !== "" ? { offset: Number(offsetRaw) } : {}),
         };
         const result = await dispatchAction(stateDir, "compute_logs", args, principal);
         sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result);
+        return;
+      }
+
+      const cancelOpMatch = req.method === "POST" && pathname.match(/^\/v1\/ops\/([^/]+)\/cancel$/);
+      if (cancelOpMatch) {
+        const op_id = decodeURIComponent(cancelOpMatch[1]);
+        const result = await dispatchAction(stateDir, "compute_op_cancel", { op_id }, principal);
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
         return;
       }
 

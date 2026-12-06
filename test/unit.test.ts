@@ -1,18 +1,24 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { authenticateBearer, createKey, isProviderAllowed, listKeys, revokeKey } from "../src/auth.js";
 import {
+  colabGrab,
   colabTokenPath,
   completeColabOAuth,
+  computePoliteWatchDelaySec,
   extractHttpStatus,
+  isRetryableColabFailure,
   parseColabCard,
   resolveColabGrabCards,
   resolveColabRetryPolicy,
+  resolveColabWatchPolicy,
   startColabOAuth,
 } from "../src/backends/colab.js";
 import {
@@ -26,8 +32,11 @@ import {
 import {
   acquireCompute,
   addSshProvider,
+  cancelAsyncOp,
   checkOwnership,
   completeColabLogin,
+  execCompute,
+  getAsyncOpLogs,
   getAsyncOpStatus,
   listActiveCompute,
   loadComputeConfig,
@@ -1104,4 +1113,403 @@ test("Mobile Kaggle card renders GPU/TPU remaining hours and progress bars clean
     /\.m-meter-col\s*\{[^}]*align-content:\s*start;/s,
     "expected .m-meter-col to top-align columns cleanly"
   );
+});
+
+test("Colab polite watch policy enforces respectful intervals, jitter, 429 backoff, and non-retryable detection", () => {
+  assert.deepEqual(resolveColabWatchPolicy({ watch: true }), {
+    enabled: true,
+    intervalSec: 60,
+    maxWaitSec: 1800,
+    maxRounds: null,
+    maxBackoffSec: 300,
+  });
+  // Too-aggressive intervals are clamped up to polite minimum (10s)
+  assert.deepEqual(
+    resolveColabWatchPolicy({ watch: true, intervalSec: 1, maxWaitSec: 5, maxRounds: 20 }),
+    {
+      enabled: true,
+      intervalSec: 10,
+      maxWaitSec: 30,
+      maxRounds: 20,
+      maxBackoffSec: 300,
+    }
+  );
+  // Watch mode defaults to polite single-probe requests (retries=0)
+  assert.deepEqual(resolveColabRetryPolicy({ watch: true }), {
+    fastFallback: false,
+    retries: 0,
+    backoff: 1,
+    timeout: 30,
+  });
+
+  // Gentle linear backoff across scarce-pool 503 rounds + 0..25% jitter
+  const r1Min = computePoliteWatchDelaySec({
+    baseIntervalSec: 60,
+    maxBackoffSec: 300,
+    round: 1,
+    lastHttpStatus: 503,
+    jitterRatio: 0,
+  });
+  const r1Max = computePoliteWatchDelaySec({
+    baseIntervalSec: 60,
+    maxBackoffSec: 300,
+    round: 1,
+    lastHttpStatus: 503,
+    jitterRatio: 1,
+  });
+  const r3 = computePoliteWatchDelaySec({
+    baseIntervalSec: 60,
+    maxBackoffSec: 300,
+    round: 3,
+    lastHttpStatus: 503,
+    jitterRatio: 0,
+  });
+  assert.equal(r1Min, 60);
+  assert.equal(r1Max, 75);
+  assert.equal(r3, 90);
+
+  // HTTP 429 backs off more strongly (>= 120s)
+  const r429 = computePoliteWatchDelaySec({
+    baseIntervalSec: 30,
+    maxBackoffSec: 300,
+    round: 1,
+    consecutive429: 1,
+    lastHttpStatus: 429,
+    jitterRatio: 0,
+  });
+  assert.ok(r429 >= 120, `expected 429 backoff >= 120s, got ${r429}`);
+
+  // Retryable vs non-retryable classification
+  assert.equal(isRetryableColabFailure(503, "Service Unavailable"), true);
+  assert.equal(isRetryableColabFailure(429, "Too Many Requests"), true);
+  assert.equal(isRetryableColabFailure(412, "Precondition Failed"), true);
+  assert.equal(isRetryableColabFailure(401, "Unauthorized"), false);
+  assert.equal(isRetryableColabFailure(403, "Forbidden"), false);
+  assert.equal(isRetryableColabFailure(null, "OAuth token expired: invalid_grant"), false);
+});
+
+test("colabGrab polite watch retries across 503/429 rounds, stops on non-retryable 401, and respects cancellation", async () => {
+  const dir = mkTmpDir();
+  try {
+    const tpath = colabTokenPath(dir, "ultra1");
+    fs.writeFileSync(tpath, JSON.stringify({ token: "ya29.fake-token" }), { mode: 0o600 });
+
+    const counterFile = path.join(dir, "counter.txt");
+    const modeFile = path.join(dir, "mode.txt");
+    fs.writeFileSync(counterFile, "0");
+    fs.writeFileSync(modeFile, "recover");
+
+    const fakeBin = path.join(dir, "fake-colab-watch");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env node
+const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const home = process.env.HOME || "";
+const cfgDir = path.join(home, ".config", "colab-cli");
+fs.mkdirSync(cfgDir, { recursive: true });
+const logFile = path.join(cfgDir, "colab.log");
+
+if (args[0] === "usage") {
+  fs.appendFileSync(logFile, JSON.stringify({ eligibleGpus: ["A100", "T4"] }) + "\\n");
+  console.log("Current balance: 100.0 compute units\\nActive assignments: 0");
+  process.exit(0);
+}
+
+if (args[0] === "new") {
+  const mode = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
+  const n = Number(fs.readFileSync(${JSON.stringify(counterFile)}, "utf8").trim()) + 1;
+  fs.writeFileSync(${JSON.stringify(counterFile)}, String(n));
+  const sessIdx = args.indexOf("-s");
+  const sess = sessIdx >= 0 ? args[sessIdx + 1] : "s";
+  if (mode === "auth_fail") {
+    console.error("[colab] Backend returned HTTP 401 Unauthorized");
+    process.exit(1);
+  }
+  if (mode === "always_503") {
+    console.error("[colab] Backend returned HTTP 503 Service Unavailable");
+    process.exit(1);
+  }
+  if (n === 1) {
+    console.error("[colab] Backend returned HTTP 503 Service Unavailable");
+    process.exit(1);
+  }
+  if (n === 2) {
+    console.error("[colab] Backend returned HTTP 429 Too Many Requests");
+    process.exit(1);
+  }
+  const sessFile = path.join(cfgDir, "sessions.json");
+  fs.writeFileSync(sessFile, JSON.stringify({ sessions: { [sess]: { endpoint: "ep-a100", gpu: "A100" } } }));
+  console.log("Created session " + sess);
+  process.exit(0);
+}
+
+if (args[0] === "exec") {
+  console.log("NVIDIA A100-SXM4-40GB, 40960");
+  process.exit(0);
+}
+if (args[0] === "stop") process.exit(0);
+process.exit(1);
+`,
+      { mode: 0o755 }
+    );
+
+    // 1. Recover on round 3 after 503 -> 429 with polite sleeps
+    let fakeNow = Date.parse("2026-12-06T00:00:00.000Z");
+    const sleptMs: number[] = [];
+    const logs: string[] = [];
+    const phases: string[] = [];
+    const res = await colabGrab(dir, {
+      card: "A100",
+      session: "watch-a100",
+      colabBin: fakeBin,
+      watch: true,
+      watchIntervalSec: 30,
+      watchMaxWaitSec: 1800,
+      onProgress: (p) => phases.push(p.phase),
+      onLog: (l) => logs.push(l),
+      nowFn: () => fakeNow,
+      randomFn: () => 0,
+      sleepFn: async (ms) => {
+        sleptMs.push(ms);
+        fakeNow += ms;
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.card, "A100");
+    assert.equal(res.watch, true);
+    assert.equal(res.watch_rounds, 3);
+    assert.deepEqual(sleptMs, [30_000, 120_000]);
+    assert.equal(phases.includes("waiting"), true);
+    assert.equal(logs.some((l) => l.includes("rate-limit backoff")), true);
+
+    // 2. Non-retryable HTTP 401 fails immediately on round 1 without sleeping
+    fs.writeFileSync(counterFile, "0");
+    fs.writeFileSync(modeFile, "auth_fail");
+    const sleptAuth: number[] = [];
+    const authRes = await colabGrab(dir, {
+      card: "A100",
+      colabBin: fakeBin,
+      watch: true,
+      watchIntervalSec: 30,
+      watchMaxRounds: 5,
+      sleepFn: async (ms) => {
+        sleptAuth.push(ms);
+      },
+    });
+    assert.equal(authRes.ok, false);
+    assert.equal(authRes.watch_rounds, 1);
+    assert.equal(authRes.last_http_status, 401);
+    assert.equal(sleptAuth.length, 0);
+
+    // 3. maxRounds cap stops cleanly with HTTP 408
+    fs.writeFileSync(counterFile, "0");
+    fs.writeFileSync(modeFile, "always_503");
+    const maxRoundsRes = await colabGrab(dir, {
+      card: "A100",
+      colabBin: fakeBin,
+      watch: true,
+      watchIntervalSec: 15,
+      watchMaxRounds: 2,
+      nowFn: () => fakeNow,
+      randomFn: () => 0,
+      sleepFn: async (ms) => {
+        fakeNow += ms;
+      },
+    });
+    assert.equal(maxRoundsRes.ok, false);
+    assert.equal(maxRoundsRes.status, 408);
+    assert.equal(maxRoundsRes.watch_rounds, 2);
+
+    // 4. Cancellation wakes up sleeping watch immediately
+    fs.writeFileSync(counterFile, "0");
+    fs.writeFileSync(modeFile, "always_503");
+    const ac = new AbortController();
+    const cancelRes = await colabGrab(dir, {
+      card: "A100",
+      colabBin: fakeBin,
+      watch: true,
+      watchIntervalSec: 60,
+      signal: ac.signal,
+      sleepFn: async (_ms, sig) => {
+        ac.abort();
+        assert.equal(sig?.aborted, true);
+      },
+    });
+    assert.equal(cancelRes.ok, false);
+    assert.equal(cancelRes.cancelled, true);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("async ops stream live logs with offset pagination, secret redaction, ownership checks, and cancellation", async () => {
+  const dir = mkTmpDir();
+  const server = createComputeServer({ stateDir: dir });
+
+  try {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const ownerKey = createKey(dir, { user: "owner", role: "admin", allowed_providers: ["*"] });
+    const bobKey = createKey(dir, { user: "bob", role: "user", allowed_providers: ["*"] });
+    const owner: Principal = { key_id: ownerKey.id, user: "owner", role: "admin", allowed_providers: ["*"] };
+    const bob: Principal = { key_id: bobKey.id, user: "bob", role: "user", allowed_providers: ["*"] };
+
+    const cfg0 = loadComputeConfig(dir);
+    addSshProvider(cfg0, { id: "localbox", host: "localhost", owner: "owner" }, owner);
+    const cfg = loadComputeConfig(dir);
+
+    // 1. Start async SSH command that emits output incrementally over ~450ms including a secret
+    const started = await execCompute(
+      cfg,
+      {
+        provider: "ssh:localbox",
+        command:
+          'echo "step-1 token=cgw_0123456789abcdef0123456789abcdef"; sleep 0.35; echo "step-2 Bearer superSecretValue999999"',
+        async_mode: true,
+      },
+      owner
+    );
+    assert.equal(started.ok, true);
+    assert.equal(started.async, true);
+    const opId = String(started.op_id);
+    assert.equal(started.logs_with, `compute logs ${opId}`);
+
+    // Unauthenticated /v1/logs must be rejected (401)
+    const unauth = await fetch(`${baseUrl}/v1/logs?op_id=${opId}`);
+    assert.equal(unauth.status, 401);
+
+    // Cross-user /v1/logs must be denied (403)
+    const bobDenied = await fetch(`${baseUrl}/v1/logs?op_id=${opId}`, {
+      headers: { Authorization: `Bearer ${bobKey.token}` },
+    });
+    assert.equal(bobDenied.status, 403);
+
+    // Observe step-1 live while op is still running, then read step-2 incrementally via offset
+    let sawRunningStep1 = false;
+    let cursor = 0;
+    let collected = "";
+    const deadline = Date.now() + 8_000;
+    while (Date.now() < deadline) {
+      const r = await fetch(`${baseUrl}/v1/logs?op_id=${opId}&offset=${cursor}`, {
+        headers: { Authorization: `Bearer ${ownerKey.token}` },
+      });
+      assert.equal(r.status, 200);
+      const j = (await r.json()) as {
+        ok: boolean;
+        status: string;
+        done: boolean;
+        logs: string;
+        next_offset: number;
+        total_bytes: number;
+      };
+      assert.equal(j.ok, true);
+      if (j.logs) collected += j.logs;
+      cursor = j.next_offset;
+      if (!j.done && collected.includes("step-1")) {
+        sawRunningStep1 = true;
+      }
+      if (j.done && cursor >= j.total_bytes) break;
+      await new Promise((res2) => setTimeout(res2, 60));
+    }
+
+    assert.equal(sawRunningStep1, true, "expected to observe live step-1 log while async op was still running");
+    assert.match(collected, /step-1 token=\[REDACTED\]/);
+    assert.match(collected, /step-2 \[REDACTED\]/);
+    assert.equal(collected.includes("cgw_012345"), false);
+    assert.equal(collected.includes("superSecretValue999999"), false);
+
+    // Persisted .log file on disk is mode 0600 and never contains raw secrets
+    const logPath = path.join(dir, "ops", `${opId}.log`);
+    assert.equal(fs.statSync(logPath).mode & 0o777, 0o600);
+    const diskLogs = fs.readFileSync(logPath, "utf8");
+    assert.equal(diskLogs.includes("cgw_012345"), false);
+    assert.equal(diskLogs.includes("superSecretValue999999"), false);
+
+    // MCP compute_logs supports op_id directly and tool count remains 13
+    const mcpList = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+    });
+    const mcpListJson = (await mcpList.json()) as { result: { tools: Array<{ name: string }> } };
+    assert.equal(mcpListJson.result.tools.length, 13);
+
+    const mcpLogs = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: { name: "compute_logs", arguments: { op_id: opId, tail: 20 } },
+      }),
+    });
+    const mcpLogsJson = (await mcpLogs.json()) as { result: { isError: boolean; content: Array<{ text: string }> } };
+    assert.equal(mcpLogsJson.result.isError, false);
+    assert.match(mcpLogsJson.result.content[0].text, /step-2/);
+
+    // 2. Long-running async op can be cancelled by owner (denied for non-owner)
+    const longOp = await execCompute(
+      cfg,
+      { provider: "ssh:localbox", command: 'echo "started-long"; sleep 30', async_mode: true },
+      owner
+    );
+    const longOpId = String(longOp.op_id);
+    assert.equal(cancelAsyncOp(dir, longOpId, bob).status, 403);
+
+    const cancelRes = await fetch(`${baseUrl}/v1/ops/${longOpId}/cancel`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ownerKey.token}` },
+    });
+    assert.equal(cancelRes.status, 200);
+    const cancelJson = (await cancelRes.json()) as { ok: boolean; status: string; cancelled: boolean };
+    assert.equal(cancelJson.ok, true);
+    assert.equal(cancelJson.status, "cancelled");
+    assert.equal(cancelJson.cancelled, true);
+
+    const stAfter = getAsyncOpStatus(dir, longOpId, owner);
+    assert.equal(stAfter.status, "cancelled");
+    const logsAfter = getAsyncOpLogs(dir, longOpId, owner, { tail: 20 });
+    assert.equal(logsAfter.ok, true);
+    assert.equal(logsAfter.done, true);
+    assert.match(String(logsAfter.logs), /cancelled by owner/i);
+
+    // 3. JobsPage Web UI supports live op log streaming and cancellation
+    const jobsSrc = fs.readFileSync(
+      fileURLToPath(new URL("../../web/src/pages/JobsPage.tsx", import.meta.url)),
+      "utf8"
+    );
+    assert.equal(jobsSrc.includes("/v1/logs?op_id="), true);
+    assert.equal(jobsSrc.includes("/cancel"), true);
+
+    // 4. CLI supports boolean flags before positionals (--async, --follow, -f, --watch) and streams live logs
+    const execFileAsync = promisify(execFile);
+    const cliPath = fileURLToPath(new URL("../src/cli.js", import.meta.url));
+    const cliEnv = {
+      ...process.env,
+      COMPUTE_URL: baseUrl,
+      COMPUTE_KEY: ownerKey.token,
+      COMPUTE_CLIENT_CONFIG: path.join(dir, "no-client.json"),
+    };
+    const followedExec = await execFileAsync(
+      "node",
+      [cliPath, "exec", "--async", "--follow", "ssh:localbox", 'echo "cli-live-1"; sleep 0.1; echo "cli-live-2"'],
+      { env: cliEnv, timeout: 10_000 }
+    );
+    assert.match(followedExec.stdout, /cli-live-1/);
+    assert.match(followedExec.stdout, /cli-live-2/);
+
+    const followedLogs = await execFileAsync("node", [cliPath, "logs", "-f", opId], {
+      env: cliEnv,
+      timeout: 10_000,
+    });
+    assert.match(followedLogs.stdout, /step-1 token=\[REDACTED\]/);
+    assert.match(followedLogs.stdout, /step-2 \[REDACTED\]/);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

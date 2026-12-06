@@ -121,18 +121,20 @@ export interface ColabRetryPolicy {
 
 export function resolveColabRetryPolicy({
   fastFallback = false,
+  watch = false,
   retries,
   backoff,
   timeout,
 }: {
   fastFallback?: boolean;
+  watch?: boolean;
   retries?: number;
   backoff?: number;
   timeout?: number;
 } = {}): ColabRetryPolicy {
-  const defaultRetries = fastFallback ? 0 : 2;
-  const defaultBackoff = fastFallback ? 1 : 5;
-  const defaultTimeout = fastFallback ? 20 : 45;
+  const defaultRetries = fastFallback || watch ? 0 : 2;
+  const defaultBackoff = fastFallback || watch ? 1 : 5;
+  const defaultTimeout = fastFallback ? 20 : watch ? 30 : 45;
 
   const clampInt = (v: number | undefined, fallback: number, min: number, max: number): number => {
     if (v === undefined || v === null || !Number.isFinite(Number(v))) return fallback;
@@ -145,6 +147,113 @@ export function resolveColabRetryPolicy({
     backoff: clampInt(backoff, defaultBackoff, 0, 30),
     timeout: clampInt(timeout, defaultTimeout, 5, 120),
   };
+}
+
+export interface ColabWatchPolicy {
+  enabled: boolean;
+  intervalSec: number;
+  maxWaitSec: number;
+  maxRounds: number | null;
+  maxBackoffSec: number;
+}
+
+export function resolveColabWatchPolicy({
+  watch = false,
+  intervalSec,
+  maxWaitSec,
+  maxRounds,
+}: {
+  watch?: boolean;
+  intervalSec?: number;
+  maxWaitSec?: number;
+  maxRounds?: number;
+} = {}): ColabWatchPolicy {
+  const clampInt = (v: number | undefined, fallback: number, min: number, max: number): number => {
+    if (v === undefined || v === null || !Number.isFinite(Number(v))) return fallback;
+    return Math.max(min, Math.min(max, Math.round(Number(v))));
+  };
+
+  const interval = clampInt(intervalSec, 60, 10, 600);
+  const maxWait = clampInt(maxWaitSec, 1800, 30, 21_600);
+  const resolvedMaxRounds =
+    maxRounds !== undefined && maxRounds !== null && Number.isFinite(Number(maxRounds)) && Number(maxRounds) > 0
+      ? Math.max(1, Math.min(500, Math.round(Number(maxRounds))))
+      : null;
+  const maxBackoffSec = Math.min(900, Math.max(interval * 4, 300));
+
+  return {
+    enabled: Boolean(watch),
+    intervalSec: interval,
+    maxWaitSec: maxWait,
+    maxRounds: resolvedMaxRounds,
+    maxBackoffSec,
+  };
+}
+
+export function computePoliteWatchDelaySec({
+  baseIntervalSec,
+  maxBackoffSec,
+  round,
+  consecutive429 = 0,
+  lastHttpStatus = null,
+  jitterRatio = Math.random(),
+}: {
+  baseIntervalSec: number;
+  maxBackoffSec: number;
+  round: number;
+  consecutive429?: number;
+  lastHttpStatus?: number | null;
+  jitterRatio?: number;
+}): number {
+  const safeBase = Math.max(10, Math.round(baseIntervalSec));
+  const safeCap = Math.max(safeBase, Math.round(maxBackoffSec));
+  let target: number;
+
+  if (lastHttpStatus === 429 || consecutive429 > 0) {
+    const exp = Math.min(Math.max(1, consecutive429 || 1), 4);
+    target = Math.max(safeBase * 2, 120, safeBase * Math.pow(2, exp));
+  } else {
+    // Gentle linear backoff across consecutive scarce-pool rounds (1.0x -> up to 3.0x)
+    const step = Math.min(Math.max(0, round - 1), 8);
+    target = safeBase * (1 + 0.25 * step);
+  }
+
+  const capped = Math.min(safeCap, target);
+  const jitter = Math.max(0, Math.min(1, Number.isFinite(jitterRatio) ? jitterRatio : 0));
+  return Math.max(1, Math.round(capped * (1 + jitter * 0.25)));
+}
+
+export function isRetryableColabFailure(httpStatus: number | null, error = ""): boolean {
+  if (httpStatus === 401 || httpStatus === 403 || httpStatus === 400 || httpStatus === 404) {
+    return false;
+  }
+  if (
+    /invalid_grant|token.*expired|unauthorized|forbidden|authentication required|re-authenticate|no healthy colab accounts|unknown colab card/i.test(
+      error
+    )
+  ) {
+    return false;
+  }
+  if (httpStatus !== null) {
+    return [408, 412, 429, 500, 502, 503, 504].includes(httpStatus);
+  }
+  return true;
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    timer.unref();
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export function extractHttpStatus(text: string): number | null {
@@ -327,14 +436,26 @@ async function execColabObserved(
     timeoutMs = 45_000,
     logPath = "",
     pollIntervalMs = 500,
+    signal,
     onObservation,
   }: {
     timeoutMs?: number;
     logPath?: string;
     pollIntervalMs?: number;
+    signal?: AbortSignal;
     onObservation?: (obs: { httpStatus: number | null; retry: number; detail: string | null }) => void;
   } = {}
 ): Promise<ObservedColabResult> {
+  if (signal?.aborted) {
+    return {
+      ok: false,
+      code: 130,
+      stdout: "",
+      stderr: "Operation cancelled",
+      httpStatus: null,
+      retriesObserved: 0,
+    };
+  }
   return new Promise((resolve) => {
     let logOffset = logPath && fs.existsSync(logPath) ? fs.statSync(logPath).size : 0;
     let stdout = "";
@@ -383,13 +504,33 @@ async function execColabObserved(
         : null;
     if (pollTimer) pollTimer.unref();
 
+    const onAbort = (): void => {
+      try { child.kill("SIGTERM"); } catch {}
+      const killTimer = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+      }, 1000);
+      killTimer.unref();
+      pollLog(false);
+      finish({
+        ok: false,
+        code: 130,
+        stdout: cleanColabOutput(stdout),
+        stderr: "Operation cancelled",
+        httpStatus: lastHttpStatus,
+        retriesObserved: retryCount,
+      });
+    };
+
     const finish = (res: ObservedColabResult): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
       if (pollTimer) clearInterval(pollTimer);
+      if (signal) signal.removeEventListener("abort", onAbort);
       resolve(res);
     };
+
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
 
     const timeoutTimer = setTimeout(() => {
       try { child.kill("SIGTERM"); } catch {}
@@ -930,16 +1071,123 @@ function findSessionAccount(stateDir: string, session: string): string | null {
 }
 
 function buildShellExecPython(command: string): string {
-  // Reliably captures subprocess stdout/stderr inside the Colab Jupyter kernel
+  // Reliably streams subprocess stdout/stderr inside the Colab Jupyter kernel
   const b64 = Buffer.from(command, "utf8").toString("base64");
   return [
-    "import base64, subprocess, sys",
+    "import base64, subprocess, sys, threading",
     `cmd = base64.b64decode("${b64}").decode("utf-8")`,
-    "r = subprocess.run(cmd, shell=True, capture_output=True, text=True)",
-    "if r.stdout: sys.stdout.write(r.stdout)",
-    "if r.stderr: sys.stderr.write(r.stderr)",
-    "if r.returncode != 0: sys.exit(r.returncode)",
+    "p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1)",
+    "def _pump(src, dst):",
+    '    for line in iter(src.readline, ""):',
+    "        dst.write(line)",
+    "        dst.flush()",
+    "    src.close()",
+    "t_err = threading.Thread(target=_pump, args=(p.stderr, sys.stderr), daemon=True)",
+    "t_err.start()",
+    "_pump(p.stdout, sys.stdout)",
+    "t_err.join()",
+    "rc = p.wait()",
+    "if rc != 0: sys.exit(rc)",
   ].join("\n");
+}
+
+async function execColabStreaming(
+  colabBin: string,
+  args: string[],
+  env: NodeJS.ProcessEnv,
+  {
+    timeoutMs = 120_000,
+    onOutput,
+    signal,
+  }: {
+    timeoutMs?: number;
+    onOutput?: (chunk: string, stream: "stdout" | "stderr") => void;
+    signal?: AbortSignal;
+  } = {}
+): Promise<CmdResult> {
+  if (signal?.aborted) {
+    return { ok: false, code: 130, stdout: "", stderr: "Operation cancelled" };
+  }
+  return new Promise((resolve) => {
+    const child = spawn(colabBin, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+
+    const filterNoise = (text: string): string =>
+      text
+        .split(/(?<=\n)/)
+        .filter(
+          (line) =>
+            !line.includes("pypi.org/project/keyring") &&
+            !line.startsWith("[colab] A new version of Colab CLI") &&
+            !line.startsWith("[colab] Run 'colab update'") &&
+            !line.startsWith("[colab] To silence this check")
+        )
+        .join("");
+
+    const onAbort = (): void => {
+      try { child.kill("SIGTERM"); } catch {}
+      const kt = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+      }, 1000);
+      kt.unref();
+      finish({
+        ok: false,
+        code: 130,
+        stdout: cleanColabOutput(stdout),
+        stderr: "Operation cancelled",
+      });
+    };
+
+    const finish = (res: CmdResult): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve(res);
+    };
+
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      try { child.kill("SIGTERM"); } catch {}
+      const kt = setTimeout(() => {
+        try { child.kill("SIGKILL"); } catch {}
+      }, 1000);
+      kt.unref();
+      finish({
+        ok: false,
+        code: 124,
+        stdout: cleanColabOutput(stdout),
+        stderr: cleanColabOutput(stderr) || `Colab command timed out after ${Math.round(timeoutMs / 1000)}s`,
+      });
+    }, timeoutMs);
+
+    child.stdout.on("data", (d: Buffer) => {
+      const s = d.toString("utf8");
+      if (stdout.length < 4 * 1024 * 1024) stdout += s;
+      const clean = filterNoise(s);
+      if (clean && onOutput) onOutput(clean, "stdout");
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      const s = d.toString("utf8");
+      if (stderr.length < 4 * 1024 * 1024) stderr += s;
+      const clean = filterNoise(s);
+      if (clean && onOutput) onOutput(clean, "stderr");
+    });
+    child.on("error", (err) => {
+      finish({ ok: false, code: 1, stdout: cleanColabOutput(stdout), stderr: cleanColabOutput(err.message) });
+    });
+    child.on("close", (code) => {
+      finish({
+        ok: code === 0,
+        code: typeof code === "number" ? code : 1,
+        stdout: cleanColabOutput(stdout),
+        stderr: cleanColabOutput(stderr),
+      });
+    });
+  });
 }
 
 async function runColabPython(
@@ -947,11 +1195,25 @@ async function runColabPython(
   session: string,
   pyCode: string,
   env: NodeJS.ProcessEnv,
-  timeoutMs: number
+  timeoutMs: number,
+  {
+    onOutput,
+    signal,
+  }: {
+    onOutput?: (chunk: string, stream: "stdout" | "stderr") => void;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<CmdResult> {
   const tmpFile = path.join(os.tmpdir(), `compute-colab-${crypto.randomBytes(6).toString("hex")}.py`);
   fs.writeFileSync(tmpFile, pyCode, { mode: 0o600 });
   try {
+    if (onOutput || signal) {
+      return await execColabStreaming(colabBin, ["exec", "-s", session, "-f", tmpFile], env, {
+        timeoutMs,
+        onOutput,
+        signal,
+      });
+    }
     return await execColab(colabBin, ["exec", "-s", session, "-f", tmpFile], env, timeoutMs);
   } finally {
     try { fs.unlinkSync(tmpFile); } catch {}
@@ -962,7 +1224,17 @@ export async function colabExec(
   stateDir: string,
   session: string,
   command: string,
-  { colabBin = "", timeoutMs = 120_000 } = {}
+  {
+    colabBin = "",
+    timeoutMs = 120_000,
+    onOutput,
+    signal,
+  }: {
+    colabBin?: string;
+    timeoutMs?: number;
+    onOutput?: (chunk: string, stream: "stdout" | "stderr") => void;
+    signal?: AbortSignal;
+  } = {}
 ): Promise<CmdResult> {
   const acct = findSessionAccount(stateDir, session);
   if (!acct) {
@@ -970,7 +1242,7 @@ export async function colabExec(
   }
   const env = buildColabEnv(stateDir, acct);
   const pyCode = buildShellExecPython(command);
-  return await runColabPython(findColabBin(colabBin), session, pyCode, env, timeoutMs);
+  return await runColabPython(findColabBin(colabBin), session, pyCode, env, timeoutMs, { onOutput, signal });
 }
 
 export async function colabStatus(
@@ -1174,7 +1446,16 @@ export async function colabGrab(
     retries,
     backoff,
     timeout,
+    watch = false,
+    watchIntervalSec,
+    watchMaxWaitSec,
+    watchMaxRounds,
+    signal,
     onProgress,
+    onLog,
+    sleepFn = sleepAbortable,
+    nowFn = Date.now,
+    randomFn = Math.random,
   }: {
     card?: string;
     fallbackCards?: string[] | string;
@@ -1186,19 +1467,49 @@ export async function colabGrab(
     retries?: number;
     backoff?: number;
     timeout?: number;
+    watch?: boolean;
+    watchIntervalSec?: number;
+    watchMaxWaitSec?: number;
+    watchMaxRounds?: number;
+    signal?: AbortSignal;
     onProgress?: (progress: AsyncOpProgress) => void;
+    onLog?: (line: string) => void;
+    sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+    nowFn?: () => number;
+    randomFn?: () => number;
   } = {}
 ): Promise<ActionResponse> {
   const cardSpecs = resolveColabGrabCards(card, fallbackCards);
-  const policy = resolveColabRetryPolicy({ fastFallback, retries, backoff, timeout });
+  const watchPolicy = resolveColabWatchPolicy({
+    watch,
+    intervalSec: watchIntervalSec,
+    maxWaitSec: watchMaxWaitSec,
+    maxRounds: watchMaxRounds,
+  });
+  const policy = resolveColabRetryPolicy({
+    fastFallback,
+    watch: watchPolicy.enabled,
+    retries,
+    backoff,
+    timeout,
+  });
   const fallbackCanonical = cardSpecs.slice(1).map((c) => c.canonical);
   const attempts: ColabAttemptRecord[] = [];
   let attemptCount = 0;
+  let watchRound = 0;
+  let consecutive429 = 0;
   let lastHttpStatus: number | null = null;
   let lastError: string | null = null;
   let lastCard: string | null = cardSpecs[0]?.canonical ?? null;
   let lastAccount: string | null = null;
   let lastRoute: string | null = null;
+  const startedMs = nowFn();
+  const deadlineMs = watchPolicy.enabled ? startedMs + watchPolicy.maxWaitSec * 1000 : null;
+  const deadlineIso = deadlineMs !== null ? new Date(deadlineMs).toISOString() : null;
+
+  const log = (msg: string): void => {
+    if (onLog) onLog(msg);
+  };
 
   const emitProgress = (
     phase: string,
@@ -1216,228 +1527,435 @@ export async function colabGrab(
       last_error: extra.last_error !== undefined ? extra.last_error : lastError,
       fast_fallback: policy.fastFallback,
       ...(fallbackCanonical.length > 0 ? { fallback_cards: fallbackCanonical } : {}),
-      updated_at: new Date().toISOString(),
+      ...(watchPolicy.enabled
+        ? {
+            watch: true,
+            watch_round: extra.watch_round !== undefined ? extra.watch_round : watchRound,
+            watch_max_rounds: watchPolicy.maxRounds,
+            watch_interval_sec: watchPolicy.intervalSec,
+            watch_deadline: deadlineIso,
+            next_retry_at: extra.next_retry_at !== undefined ? extra.next_retry_at : null,
+            wait_sec: extra.wait_sec !== undefined ? extra.wait_sec : null,
+          }
+        : {}),
+      updated_at: new Date(nowFn()).toISOString(),
       attempts: attempts.slice(-20),
     });
   };
 
-  emitProgress("checking_accounts", { card: cardSpecs[0]?.canonical ?? null, account: null, route: null, attempt: 0 });
+  const cancelledResult = (): ActionResponse => {
+    lastError = "Operation cancelled";
+    log(
+      watchPolicy.enabled
+        ? `[watch] Cancelled after ${watchRound} round(s) and ${attemptCount} attempt(s).`
+        : "[acquire] Operation cancelled."
+    );
+    emitProgress("cancelled", { last_error: lastError, next_retry_at: null, wait_sec: null });
+    return {
+      ok: false,
+      status: 499,
+      cancelled: true,
+      error: lastError,
+      ...(watchPolicy.enabled ? { watch: true, watch_rounds: watchRound } : {}),
+      last_http_status: lastHttpStatus,
+      attempts,
+    };
+  };
 
-  const accounts = await Promise.all(
-    listColabAccounts(stateDir).map((a) => getColabAccountStatus(stateDir, a, colabBin))
-  );
-  const healthy = accounts
-    .filter((a) => a.ok !== false && !a.error)
-    .sort((a, b) => Number(b.balance_cu ?? 0) - Number(a.balance_cu ?? 0));
-
-  if (healthy.length === 0) {
-    lastError = "No healthy Colab accounts configured. Run `compute account login colab <name>`.";
-    emitProgress("failed", { account: null, route: null, last_error: lastError });
-    return { ok: false, status: 400, error: lastError };
+  if (watchPolicy.enabled) {
+    const cardsLabel = cardSpecs.map((c) => c.canonical).join(" -> ");
+    log(
+      `[watch] Starting polite watch for Colab ${cardsLabel} (interval=${watchPolicy.intervalSec}s, max_wait=${watchPolicy.maxWaitSec}s${watchPolicy.maxRounds ? `, max_rounds=${watchPolicy.maxRounds}` : ""}, retries_per_probe=${policy.retries})`
+    );
   }
 
   const bin = findColabBin(colabBin);
 
-  for (let cardIdx = 0; cardIdx < cardSpecs.length; cardIdx++) {
-    const spec = cardSpecs[cardIdx];
-    lastCard = spec.canonical;
-    const eligible = healthy.filter((a) => {
-      if (!spec.requiresPaid) return true;
-      if (Number(a.balance_cu ?? 0) <= 0) return false;
-      if (spec.accelType === "gpu" && Array.isArray(a.eligible_gpus) && a.eligible_gpus.length > 0) {
-        return a.eligible_gpus.some((g) => g.toUpperCase() === spec.variant.toUpperCase());
-      }
-      return true;
-    });
+  while (true) {
+    if (signal?.aborted) return cancelledResult();
+    watchRound++;
 
-    if (eligible.length === 0) {
-      lastError = "No eligible accounts with balance";
-      attempts.push({ card: spec.canonical, ok: false, error: lastError });
-      emitProgress(cardIdx + 1 < cardSpecs.length ? "fallback" : "failed", {
-        card: spec.canonical,
-        account: null,
-        route: null,
-        last_error: lastError,
-      });
-      continue;
+    emitProgress("checking_accounts", {
+      card: cardSpecs[0]?.canonical ?? null,
+      account: null,
+      route: null,
+      next_retry_at: null,
+      wait_sec: null,
+    });
+    if (watchPolicy.enabled) {
+      log(
+        `[watch] Round ${watchRound}${watchPolicy.maxRounds ? `/${watchPolicy.maxRounds}` : ""}: checking Colab account pool for ${cardSpecs.map((c) => c.canonical).join(", ")}`
+      );
+    } else {
+      log(`[acquire] Checking Colab account pool for ${cardSpecs.map((c) => c.canonical).join(", ")}`);
     }
 
-    for (let acctIdx = 0; acctIdx < eligible.length; acctIdx++) {
-      const acct = eligible[acctIdx];
-      lastAccount = acct.name;
-      const sessName = session || `cgw-${spec.canonical.toLowerCase().replace(/[^a-z0-9]/g, "")}-${Date.now().toString(36).slice(-4)}`;
-      const env = buildColabEnv(stateDir, acct.name, {
-        retries: policy.retries,
-        backoff: policy.backoff,
-        timeout: policy.timeout,
-      });
-      const args = ["new", "-s", sessName, ...cardToColabFlags(spec)];
-      const routes: Array<{ label: string; relayHost: string | null }> = [
-        { label: "local", relayHost: null },
-        ...relayHosts.map((host) => ({ label: `relay:${host}`, relayHost: host })),
-      ];
+    const accounts = await Promise.all(
+      listColabAccounts(stateDir).map((a) => getColabAccountStatus(stateDir, a, colabBin))
+    );
+    if (signal?.aborted) return cancelledResult();
 
-      let acquired = false;
-      let routeUsed = "local";
+    const healthy = accounts
+      .filter((a) => a.ok !== false && !a.error)
+      .sort((a, b) => Number(b.balance_cu ?? 0) - Number(a.balance_cu ?? 0));
 
-      for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
-        const route = routes[routeIdx];
-        routeUsed = route.label;
-        lastRoute = route.label;
-        attemptCount++;
-        const hasMoreTries =
-          routeIdx + 1 < routes.length || acctIdx + 1 < eligible.length || cardIdx + 1 < cardSpecs.length;
+    if (healthy.length === 0) {
+      lastError = "No healthy Colab accounts configured. Run `compute account login colab <name>`.";
+      log(`[acquire] Failed: ${lastError}`);
+      emitProgress("failed", { account: null, route: null, last_error: lastError });
+      return {
+        ok: false,
+        status: 400,
+        error: lastError,
+        ...(watchPolicy.enabled ? { watch: true, watch_rounds: watchRound } : {}),
+      };
+    }
 
-        emitProgress("acquiring", {
-          card: spec.canonical,
-          account: acct.name,
-          route: route.label,
-          attempt: attemptCount,
-          retry: 0,
-        });
+    let roundAttempted = false;
+    let roundHadRetryable = false;
+    let roundSaw429 = false;
 
-        let routeOk = false;
-        let routeErr = "";
-        let routeHttpStatus: number | null = null;
-
-        if (!route.relayHost) {
-          const r = await execColabObserved(bin, args, env, {
-            timeoutMs: ((policy.retries + 1) * (policy.timeout + policy.backoff + 10) + 15) * 1000,
-            logPath: colabLogPath(stateDir, acct.name),
-            onObservation: (obs) => {
-              if (obs.httpStatus !== null) lastHttpStatus = obs.httpStatus;
-              if (obs.detail) lastError = obs.detail;
-              emitProgress(obs.retry > 0 ? "retrying" : "acquiring", {
-                card: spec.canonical,
-                account: acct.name,
-                route: route.label,
-                attempt: attemptCount,
-                retry: obs.retry,
-                last_http_status: lastHttpStatus,
-                last_error: lastError,
-              });
-            },
-          });
-          routeOk = r.ok;
-          routeErr = r.stderr || r.stdout;
-          routeHttpStatus = r.httpStatus;
-        } else {
-          const rel = await tryRelayGrabAndAdopt(stateDir, acct.name, route.relayHost, spec, sessName, {
-            retries: policy.retries,
-            backoff: policy.backoff,
-            timeout: policy.timeout,
-          });
-          routeOk = rel.ok;
-          routeErr = rel.error || "relay grab failed";
-          routeHttpStatus = rel.httpStatus ?? null;
+    for (let cardIdx = 0; cardIdx < cardSpecs.length; cardIdx++) {
+      if (signal?.aborted) return cancelledResult();
+      const spec = cardSpecs[cardIdx];
+      lastCard = spec.canonical;
+      const eligible = healthy.filter((a) => {
+        if (!spec.requiresPaid) return true;
+        if (Number(a.balance_cu ?? 0) <= 0) return false;
+        if (spec.accelType === "gpu" && Array.isArray(a.eligible_gpus) && a.eligible_gpus.length > 0) {
+          return a.eligible_gpus.some((g) => g.toUpperCase() === spec.variant.toUpperCase());
         }
-
-        if (routeOk) {
-          acquired = true;
-          break;
-        }
-
-        if (routeHttpStatus !== null) lastHttpStatus = routeHttpStatus;
-        lastError = (routeErr || "Colab runtime allocation failed").slice(0, 240);
-        attempts.push({
-          card: spec.canonical,
-          account: acct.name,
-          route: route.label,
-          ok: false,
-          ...(routeHttpStatus !== null ? { http_status: routeHttpStatus } : {}),
-          error: lastError,
-        });
-        emitProgress(hasMoreTries ? "fallback" : "failed", {
-          card: spec.canonical,
-          account: acct.name,
-          route: route.label,
-          attempt: attemptCount,
-          last_http_status: lastHttpStatus,
-          last_error: lastError,
-        });
-      }
-
-      if (!acquired) {
-        continue;
-      }
-
-      // Guard against silent hardware downgrades
-      emitProgress("verifying_hardware", {
-        card: spec.canonical,
-        account: acct.name,
-        route: routeUsed,
-        attempt: attemptCount,
-        last_http_status: 200,
+        return true;
       });
-      const hw = await verifyHardwareNotDowngraded(stateDir, acct.name, sessName, spec, bin);
-      if (!hw.ok) {
-        await execColab(bin, ["stop", "-s", sessName], env, 25_000);
-        lastError = (hw.error || "Silent hardware downgrade detected").slice(0, 240);
-        attempts.push({
+
+      if (eligible.length === 0) {
+        lastError = "No eligible accounts with balance";
+        attempts.push({ card: spec.canonical, ok: false, error: lastError });
+        log(`[acquire] Skipping ${spec.canonical}: ${lastError}`);
+        emitProgress(cardIdx + 1 < cardSpecs.length ? "fallback" : "failed", {
           card: spec.canonical,
-          account: acct.name,
-          route: routeUsed,
-          ok: false,
-          error: lastError,
-        });
-        const hasMoreAfterDowngrade =
-          acctIdx + 1 < eligible.length || cardIdx + 1 < cardSpecs.length;
-        emitProgress(hasMoreAfterDowngrade ? "fallback" : "failed", {
-          card: spec.canonical,
-          account: acct.name,
-          route: routeUsed,
-          attempt: attemptCount,
+          account: null,
+          route: null,
           last_error: lastError,
         });
         continue;
       }
 
-      if (probe) {
-        emitProgress("stopping_probe", {
+      for (let acctIdx = 0; acctIdx < eligible.length; acctIdx++) {
+        if (signal?.aborted) return cancelledResult();
+        const acct = eligible[acctIdx];
+        lastAccount = acct.name;
+        const sessName =
+          session ||
+          `cgw-${spec.canonical.toLowerCase().replace(/[^a-z0-9]/g, "")}-${nowFn().toString(36).slice(-4)}`;
+        const env = buildColabEnv(stateDir, acct.name, {
+          retries: policy.retries,
+          backoff: policy.backoff,
+          timeout: policy.timeout,
+        });
+        const args = ["new", "-s", sessName, ...cardToColabFlags(spec)];
+        const routes: Array<{ label: string; relayHost: string | null }> = [
+          { label: "local", relayHost: null },
+          ...relayHosts.map((host) => ({ label: `relay:${host}`, relayHost: host })),
+        ];
+
+        let acquired = false;
+        let routeUsed = "local";
+
+        for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
+          if (signal?.aborted) return cancelledResult();
+          const route = routes[routeIdx];
+          routeUsed = route.label;
+          lastRoute = route.label;
+          attemptCount++;
+          roundAttempted = true;
+          const hasMoreInSweep =
+            routeIdx + 1 < routes.length || acctIdx + 1 < eligible.length || cardIdx + 1 < cardSpecs.length;
+
+          log(
+            `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Attempt ${attemptCount}: requesting ${spec.canonical} via account=${acct.name} route=${route.label}`
+          );
+          emitProgress("acquiring", {
+            card: spec.canonical,
+            account: acct.name,
+            route: route.label,
+            attempt: attemptCount,
+            retry: 0,
+          });
+
+          let routeOk = false;
+          let routeErr = "";
+          let routeHttpStatus: number | null = null;
+
+          if (!route.relayHost) {
+            const r = await execColabObserved(bin, args, env, {
+              timeoutMs: ((policy.retries + 1) * (policy.timeout + policy.backoff + 10) + 15) * 1000,
+              logPath: colabLogPath(stateDir, acct.name),
+              signal,
+              onObservation: (obs) => {
+                if (obs.httpStatus !== null) lastHttpStatus = obs.httpStatus;
+                if (obs.detail) lastError = obs.detail;
+                log(
+                  `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Observed${obs.httpStatus ? ` HTTP ${obs.httpStatus}` : ""}${obs.retry > 0 ? ` (retry ${obs.retry})` : ""} on ${acct.name}/${route.label}${obs.detail ? `: ${obs.detail}` : ""}`
+                );
+                emitProgress(obs.retry > 0 ? "retrying" : "acquiring", {
+                  card: spec.canonical,
+                  account: acct.name,
+                  route: route.label,
+                  attempt: attemptCount,
+                  retry: obs.retry,
+                  last_http_status: lastHttpStatus,
+                  last_error: lastError,
+                });
+              },
+            });
+            routeOk = r.ok;
+            routeErr = r.stderr || r.stdout;
+            routeHttpStatus = r.httpStatus;
+          } else {
+            const rel = await tryRelayGrabAndAdopt(stateDir, acct.name, route.relayHost, spec, sessName, {
+              retries: policy.retries,
+              backoff: policy.backoff,
+              timeout: policy.timeout,
+            });
+            routeOk = rel.ok;
+            routeErr = rel.error || "relay grab failed";
+            routeHttpStatus = rel.httpStatus ?? null;
+          }
+
+          if (signal?.aborted) {
+            if (routeOk) {
+              await execColab(bin, ["stop", "-s", sessName], env, 25_000);
+            }
+            return cancelledResult();
+          }
+
+          if (routeOk) {
+            acquired = true;
+            break;
+          }
+
+          if (routeHttpStatus !== null) lastHttpStatus = routeHttpStatus;
+          if (routeHttpStatus === 429) roundSaw429 = true;
+          lastError = (routeErr || "Colab runtime allocation failed").slice(0, 240);
+          if (isRetryableColabFailure(routeHttpStatus, lastError)) {
+            roundHadRetryable = true;
+          }
+          attempts.push({
+            card: spec.canonical,
+            account: acct.name,
+            route: route.label,
+            ok: false,
+            ...(routeHttpStatus !== null ? { http_status: routeHttpStatus } : {}),
+            error: lastError,
+          });
+          log(
+            `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Attempt ${attemptCount} failed (${spec.canonical}, ${acct.name}/${route.label}${routeHttpStatus ? `, HTTP ${routeHttpStatus}` : ""}): ${lastError}`
+          );
+          emitProgress(hasMoreInSweep ? "fallback" : watchPolicy.enabled ? "waiting" : "failed", {
+            card: spec.canonical,
+            account: acct.name,
+            route: route.label,
+            attempt: attemptCount,
+            last_http_status: lastHttpStatus,
+            last_error: lastError,
+          });
+        }
+
+        if (!acquired) {
+          continue;
+        }
+
+        // Guard against silent hardware downgrades
+        log(`[acquire] Allocated session '${sessName}' (${spec.canonical}) on ${acct.name}; verifying hardware...`);
+        emitProgress("verifying_hardware", {
           card: spec.canonical,
           account: acct.name,
           route: routeUsed,
           attempt: attemptCount,
           last_http_status: 200,
         });
-        await execColab(bin, ["stop", "-s", sessName], env, 25_000);
+        const hw = await verifyHardwareNotDowngraded(stateDir, acct.name, sessName, spec, bin);
+        if (signal?.aborted) {
+          await execColab(bin, ["stop", "-s", sessName], env, 25_000);
+          return cancelledResult();
+        }
+        if (!hw.ok) {
+          await execColab(bin, ["stop", "-s", sessName], env, 25_000);
+          lastError = (hw.error || "Silent hardware downgrade detected").slice(0, 240);
+          roundHadRetryable = true;
+          attempts.push({
+            card: spec.canonical,
+            account: acct.name,
+            route: routeUsed,
+            ok: false,
+            error: lastError,
+          });
+          log(`[acquire] Released downgraded session '${sessName}': ${lastError}`);
+          const hasMoreAfterDowngrade =
+            acctIdx + 1 < eligible.length || cardIdx + 1 < cardSpecs.length;
+          emitProgress(hasMoreAfterDowngrade ? "fallback" : watchPolicy.enabled ? "waiting" : "failed", {
+            card: spec.canonical,
+            account: acct.name,
+            route: routeUsed,
+            attempt: attemptCount,
+            last_error: lastError,
+          });
+          continue;
+        }
+
+        if (probe) {
+          log(`[acquire] Probe succeeded (${hw.gpu || spec.canonical}); stopping probe session '${sessName}'...`);
+          emitProgress("stopping_probe", {
+            card: spec.canonical,
+            account: acct.name,
+            route: routeUsed,
+            attempt: attemptCount,
+            last_http_status: 200,
+          });
+          await execColab(bin, ["stop", "-s", sessName], env, 25_000);
+        }
+
+        attempts.push({
+          card: spec.canonical,
+          account: acct.name,
+          route: routeUsed,
+          ok: true,
+          http_status: 200,
+        });
+        log(
+          `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Ready: session='${sessName}' card=${spec.canonical} gpu=${hw.gpu || spec.canonical} account=${acct.name} route=${routeUsed}`
+        );
+        emitProgress("completed", {
+          card: spec.canonical,
+          account: acct.name,
+          route: routeUsed,
+          attempt: attemptCount,
+          last_http_status: 200,
+          last_error: null,
+          next_retry_at: null,
+          wait_sec: null,
+        });
+
+        return {
+          ok: true,
+          provider: "colab",
+          account: acct.name,
+          session: sessName,
+          card: spec.canonical,
+          requested_card: cardSpecs[0]?.canonical || spec.canonical,
+          fallback_used: spec.canonical !== (cardSpecs[0]?.canonical || spec.canonical),
+          gpu: hw.gpu,
+          route: routeUsed,
+          stopped: probe,
+          ...(watchPolicy.enabled ? { watch: true, watch_rounds: watchRound } : {}),
+          attempts,
+        };
       }
+    }
 
-      attempts.push({
-        card: spec.canonical,
-        account: acct.name,
-        route: routeUsed,
-        ok: true,
-        http_status: 200,
-      });
-      emitProgress("completed", {
-        card: spec.canonical,
-        account: acct.name,
-        route: routeUsed,
+    if (!watchPolicy.enabled) {
+      break;
+    }
+
+    if (signal?.aborted) return cancelledResult();
+
+    if (!roundAttempted) {
+      lastError = lastError || "No eligible accounts with balance";
+      log(`[watch] Stopping: ${lastError}`);
+      break;
+    }
+
+    if (!roundHadRetryable) {
+      log(`[watch] Stopping: encountered non-retryable failure (${lastError || "unknown error"}).`);
+      break;
+    }
+
+    consecutive429 = roundSaw429 ? consecutive429 + 1 : 0;
+
+    if (watchPolicy.maxRounds !== null && watchRound >= watchPolicy.maxRounds) {
+      const msg = `Reached watch max rounds (${watchPolicy.maxRounds}) without acquiring ${cardSpecs[0]?.canonical || card}${lastHttpStatus ? ` (last HTTP ${lastHttpStatus})` : ""}`;
+      log(`[watch] ${msg}`);
+      emitProgress("failed", {
+        card: lastCard,
+        account: lastAccount,
+        route: lastRoute,
         attempt: attemptCount,
-        last_http_status: 200,
-        last_error: null,
+        last_http_status: lastHttpStatus,
+        last_error: msg,
+        next_retry_at: null,
+        wait_sec: null,
       });
-
       return {
-        ok: true,
-        provider: "colab",
-        account: acct.name,
-        session: sessName,
-        card: spec.canonical,
-        requested_card: cardSpecs[0]?.canonical || spec.canonical,
-        fallback_used: spec.canonical !== (cardSpecs[0]?.canonical || spec.canonical),
-        gpu: hw.gpu,
-        route: routeUsed,
-        stopped: probe,
+        ok: false,
+        status: 408,
+        error: msg,
+        watch: true,
+        watch_rounds: watchRound,
+        last_http_status: lastHttpStatus,
         attempts,
       };
     }
+
+    const remainingSec = deadlineMs !== null ? Math.floor((deadlineMs - nowFn()) / 1000) : 0;
+    const minPoliteWaitSec = Math.min(10, watchPolicy.intervalSec);
+    if (remainingSec < minPoliteWaitSec) {
+      const msg = `Watch max wait (${watchPolicy.maxWaitSec}s) reached after ${watchRound} round(s) without acquiring ${cardSpecs[0]?.canonical || card}${lastHttpStatus ? ` (last HTTP ${lastHttpStatus})` : ""}`;
+      log(`[watch] ${msg}`);
+      emitProgress("failed", {
+        card: lastCard,
+        account: lastAccount,
+        route: lastRoute,
+        attempt: attemptCount,
+        last_http_status: lastHttpStatus,
+        last_error: msg,
+        next_retry_at: null,
+        wait_sec: null,
+      });
+      return {
+        ok: false,
+        status: 408,
+        error: msg,
+        watch: true,
+        watch_rounds: watchRound,
+        last_http_status: lastHttpStatus,
+        attempts,
+      };
+    }
+
+    const politeDelaySec = computePoliteWatchDelaySec({
+      baseIntervalSec: watchPolicy.intervalSec,
+      maxBackoffSec: watchPolicy.maxBackoffSec,
+      round: watchRound,
+      consecutive429,
+      lastHttpStatus: roundSaw429 ? 429 : lastHttpStatus,
+      jitterRatio: randomFn(),
+    });
+    const waitSec = Math.min(politeDelaySec, remainingSec);
+    const nextRetryIso = new Date(nowFn() + waitSec * 1000).toISOString();
+
+    log(
+      `[watch] Round ${watchRound} unavailable${lastHttpStatus ? ` (HTTP ${lastHttpStatus})` : ""}${roundSaw429 ? " [rate-limit backoff]" : ""}; sleeping politely for ${waitSec}s until ${nextRetryIso} before round ${watchRound + 1}...`
+    );
+    emitProgress("waiting", {
+      card: lastCard,
+      account: lastAccount,
+      route: lastRoute,
+      attempt: attemptCount,
+      last_http_status: lastHttpStatus,
+      last_error: lastError,
+      next_retry_at: nextRetryIso,
+      wait_sec: waitSec,
+    });
+
+    await sleepFn(waitSec * 1000, signal);
+    if (signal?.aborted) return cancelledResult();
   }
 
   const finalError = lastHttpStatus
     ? `Could not acquire requested Colab runtime (last HTTP ${lastHttpStatus})`
     : "Could not acquire requested Colab runtime";
+  log(`[${watchPolicy.enabled ? "watch" : "acquire"}] Failed: ${finalError}`);
   emitProgress("failed", {
     card: lastCard,
     account: lastAccount,
@@ -1445,11 +1963,14 @@ export async function colabGrab(
     attempt: attemptCount,
     last_http_status: lastHttpStatus,
     last_error: lastError || finalError,
+    next_retry_at: null,
+    wait_sec: null,
   });
   return {
     ok: false,
     status: 400,
     error: finalError,
+    ...(watchPolicy.enabled ? { watch: true, watch_rounds: watchRound } : {}),
     last_http_status: lastHttpStatus,
     attempts,
   };

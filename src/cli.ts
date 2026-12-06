@@ -22,15 +22,16 @@ function usage(): void {
 Daily Compute:
   compute resources | res [--json]
   compute match [--gpu model] [--vram-gb N] [--count N] [--mode interactive|batch|any] [--include-partial]
-  compute request <card> [-s name] [--provider colab] [--probe] [--sync|--async] [--fast-fallback] [--fallback L4,T4] [--retries N] [--backoff N] [--timeout N]
-  compute request --gpu <model> [--vram-gb N] [--count N] [--mode interactive|batch|any] [--dry-run] [--include-partial]
-  compute exec <provider> <command...> [-t target] [--card t4x2] [--async] [--wait] [--timeout N]
+  compute request <card> [-s name] [--provider colab] [--probe] [--sync|--async] [--fast-fallback] [--fallback L4,T4] [--retries N] [--backoff N] [--timeout N] [--watch] [--interval N] [--max-wait N] [--max-rounds N] [--follow|-f]
+  compute request --gpu <model> [--vram-gb N] [--count N] [--mode interactive|batch|any] [--dry-run] [--include-partial] [--watch] [--follow|-f]
+  compute exec <provider> <command...> [-t target] [--card t4x2] [--async] [--wait] [--timeout N] [--follow|-f]
   compute upload <provider> <local_path> [remote_dir] [-t target]
   compute ps | list
   compute status <op_id | provider target>
-  compute logs <job_id> [--tail N]
+  compute logs <op_id | job_id> [--tail N] [--offset N] [--raw] [--follow|-f]
   compute pull <job_id> [--file name]
-  compute release <session> [--provider colab]
+  compute release <session | op_id> [--provider colab|op]
+  compute cancel <op_id>
   compute feedback <title...> [--body "..."] [--type bug|feature|gap|feedback] [--image <path>[,path2]] [--context "..."]
 
 Hosts (SSH GPU servers):
@@ -67,6 +68,24 @@ interface ParsedFlags {
   flags: Record<string, FlagValue>;
 }
 
+const BOOLEAN_FLAGS = new Set([
+  "watch",
+  "follow",
+  "f",
+  "async",
+  "sync",
+  "probe",
+  "fast-fallback",
+  "dry-run",
+  "include-partial",
+  "wait",
+  "json",
+  "refresh",
+  "no-verify",
+  "no-check",
+  "raw",
+]);
+
 function parseFlags(argv: string[]): ParsedFlags {
   const pos: string[] = [];
   const flags: Record<string, FlagValue> = {};
@@ -83,7 +102,7 @@ function parseFlags(argv: string[]): ParsedFlags {
       } else {
         const k = a.slice(2);
         const next = argv[i + 1];
-        if (!next || next.startsWith("-")) flags[k] = true;
+        if (BOOLEAN_FLAGS.has(k) || !next || next.startsWith("-")) flags[k] = true;
         else {
           flags[k] = next;
           i++;
@@ -92,7 +111,7 @@ function parseFlags(argv: string[]): ParsedFlags {
     } else if (a.startsWith("-") && a.length === 2) {
       const k = a.slice(1);
       const next = argv[i + 1];
-      if (!next || next.startsWith("-")) flags[k] = true;
+      if (BOOLEAN_FLAGS.has(k) || !next || next.startsWith("-")) flags[k] = true;
       else {
         flags[k] = next;
         i++;
@@ -458,6 +477,90 @@ async function runAccountLogin(
   throw new Error("Usage: compute account login <colab|kaggle> <name> ...");
 }
 
+interface OpLogsResponse {
+  ok: boolean;
+  op_id?: string;
+  status?: string;
+  done?: boolean;
+  logs?: string;
+  stdout?: string;
+  offset?: number;
+  next_offset?: number;
+  total_bytes?: number;
+  truncated?: boolean;
+  error?: string;
+}
+
+async function followAsyncOpLogs(
+  opId: string,
+  req: <T = ActionResponse>(method: string, route: string, body?: Record<string, unknown> | null) => Promise<T>,
+  {
+    tail = 50,
+    initialOffset,
+    stream = process.stdout,
+    pollMs = 1000,
+  }: {
+    tail?: number;
+    initialOffset?: number;
+    stream?: NodeJS.WriteStream;
+    pollMs?: number;
+  } = {}
+): Promise<{ detached: boolean; status: string }> {
+  let detached = false;
+  let wakeSleep: (() => void) | null = null;
+  const onSigInt = (): void => {
+    detached = true;
+    if (wakeSleep) wakeSleep();
+    process.stderr.write(
+      `\n[compute] Detached from ${opId} (still running on gateway; use 'compute logs ${opId} -f' or 'compute cancel ${opId}')\n`
+    );
+  };
+  process.on("SIGINT", onSigInt);
+
+  const sleep = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (detached) return resolve();
+      const timer = setTimeout(() => {
+        wakeSleep = null;
+        resolve();
+      }, ms);
+      wakeSleep = () => {
+        clearTimeout(timer);
+        wakeSleep = null;
+        resolve();
+      };
+    });
+
+  let status = "running";
+  try {
+    const firstQs = new URLSearchParams({ op_id: opId });
+    if (initialOffset !== undefined) firstQs.set("offset", String(initialOffset));
+    else firstQs.set("tail", String(tail));
+
+    let resp = await req<OpLogsResponse>("GET", `/v1/logs?${firstQs.toString()}`);
+    status = resp.status || "running";
+    if (resp.logs) stream.write(resp.logs);
+    let cursor = typeof resp.next_offset === "number" ? resp.next_offset : 0;
+
+    while (!detached) {
+      const total = typeof resp.total_bytes === "number" ? resp.total_bytes : cursor;
+      if (resp.done && cursor >= total) break;
+      if (cursor >= total) {
+        await sleep(pollMs);
+        if (detached) break;
+      }
+      const nextQs = new URLSearchParams({ op_id: opId, offset: String(cursor) });
+      resp = await req<OpLogsResponse>("GET", `/v1/logs?${nextQs.toString()}`);
+      status = resp.status || status;
+      if (resp.logs) stream.write(resp.logs);
+      if (typeof resp.next_offset === "number") cursor = resp.next_offset;
+    }
+  } finally {
+    process.off("SIGINT", onSigInt);
+  }
+  return { detached, status };
+}
+
 async function main(): Promise<void> {
   const [cmd, ...rest] = process.argv.slice(2);
   if (!cmd || cmd === "-h" || cmd === "--help") {
@@ -690,7 +793,42 @@ async function main(): Promise<void> {
       if (strFlag(flags, "retries") !== undefined) body.retries = Number(strFlag(flags, "retries"));
       if (strFlag(flags, "backoff") !== undefined) body.retry_backoff_sec = Number(strFlag(flags, "backoff"));
       if (strFlag(flags, "timeout") !== undefined) body.request_timeout_sec = Number(strFlag(flags, "timeout"));
-      out = await req("POST", "/v1/acquire", body);
+      if (flags.watch) body.watch = true;
+      const intervalFlag = strFlag(flags, "interval") || strFlag(flags, "watch-interval");
+      if (intervalFlag !== undefined) body.watch_interval_sec = Number(intervalFlag);
+      const maxWaitFlag = strFlag(flags, "max-wait") || strFlag(flags, "watch-timeout");
+      if (maxWaitFlag !== undefined) body.watch_max_wait_sec = Number(maxWaitFlag);
+      const maxRoundsFlag = strFlag(flags, "max-rounds");
+      if (maxRoundsFlag !== undefined) body.watch_max_rounds = Number(maxRoundsFlag);
+
+      const started = await req<ActionResponse>("POST", "/v1/acquire", body);
+      const startedOpId =
+        typeof started.op_id === "string"
+          ? started.op_id
+          : started.result && typeof started.result === "object" && typeof (started.result as { op_id?: unknown }).op_id === "string"
+            ? String((started.result as { op_id?: unknown }).op_id)
+            : null;
+      if ((flags.follow || flags.f) && startedOpId) {
+        process.stderr.write(
+          `[compute] Following ${startedOpId} (Ctrl-C to detach; 'compute cancel ${startedOpId}' to stop)\n`
+        );
+        const followed = await followAsyncOpLogs(startedOpId, req, {
+          initialOffset: 0,
+          stream: process.stderr,
+        });
+        if (followed.detached) {
+          out = started;
+        } else {
+          const finalSt = await req<ActionResponse>("GET", `/v1/status?op_id=${encodeURIComponent(startedOpId)}`);
+          out = finalSt;
+          if (finalSt.status !== "completed") {
+            console.log(JSON.stringify(out, null, 2));
+            process.exit(1);
+          }
+        }
+      } else {
+        out = started;
+      }
       break;
     }
     case "exec": {
@@ -704,7 +842,18 @@ async function main(): Promise<void> {
       if (flags.async) body.async_mode = true;
       if (flags.wait) body.wait = true;
       if (strFlag(flags, "timeout")) body.timeout_sec = Number(strFlag(flags, "timeout"));
-      out = await req("POST", "/v1/exec", body);
+      const started = await req<ActionResponse>("POST", "/v1/exec", body);
+      if ((flags.follow || flags.f) && typeof started.op_id === "string") {
+        const followed = await followAsyncOpLogs(started.op_id, req, {
+          initialOffset: 0,
+          stream: process.stdout,
+        });
+        if (!followed.detached && followed.status !== "completed") {
+          process.exit(1);
+        }
+        return;
+      }
+      out = started;
       break;
     }
     case "upload": {
@@ -762,13 +911,39 @@ async function main(): Promise<void> {
       break;
     }
     case "logs": {
-      if (!pos[0]) throw new Error("Usage: compute logs <job_id> [--tail N]");
-      const qs = new URLSearchParams({
-        provider: "kaggle",
-        target: pos[0],
-        tail: String(strFlag(flags, "tail") || 50),
-      });
-      out = await req("GET", `/v1/logs?${qs.toString()}`);
+      if (!pos[0]) throw new Error("Usage: compute logs <op_id | job_id> [--tail N] [--offset N] [--raw] [--follow|-f]");
+      const targetId = pos[0];
+      const providerFlag = strFlag(flags, "provider");
+      const isOp = providerFlag === "op" || (!providerFlag && targetId.startsWith("op-"));
+      const tailVal = Number(strFlag(flags, "tail") || 50);
+      const offsetFlag = strFlag(flags, "offset");
+      const offsetVal = offsetFlag !== undefined ? Number(offsetFlag) : undefined;
+
+      if (isOp && (flags.follow || flags.f)) {
+        const followed = await followAsyncOpLogs(targetId, req, {
+          tail: tailVal,
+          initialOffset: offsetVal,
+          stream: process.stdout,
+        });
+        if (!followed.detached && followed.status !== "completed") {
+          process.stderr.write(`[compute] ${targetId} finished with status=${followed.status}\n`);
+          process.exit(1);
+        }
+        return;
+      }
+
+      const qs = new URLSearchParams();
+      if (isOp) {
+        qs.set("op_id", targetId);
+        if (offsetVal !== undefined) qs.set("offset", String(offsetVal));
+        else qs.set("tail", String(tailVal));
+      } else {
+        qs.set("provider", providerFlag || "kaggle");
+        qs.set("target", targetId);
+        qs.set("tail", String(tailVal));
+      }
+      const res = await req<OpLogsResponse>("GET", `/v1/logs?${qs.toString()}`);
+      out = flags.raw ? String(res.logs ?? res.stdout ?? "") : res;
       break;
     }
     case "pull": {
@@ -784,11 +959,17 @@ async function main(): Promise<void> {
     }
     case "release":
     case "stop": {
-      if (!pos[0]) throw new Error("Usage: compute release <session> [--provider colab]");
+      if (!pos[0]) throw new Error("Usage: compute release <session | op_id> [--provider colab|op]");
+      const defaultProvider = pos[0].startsWith("op-") ? "op" : "colab";
       out = await req("POST", "/v1/release", {
-        provider: strFlag(flags, "provider") || "colab",
+        provider: strFlag(flags, "provider") || defaultProvider,
         target: pos[0],
       });
+      break;
+    }
+    case "cancel": {
+      if (!pos[0]) throw new Error("Usage: compute cancel <op_id>");
+      out = await req("POST", `/v1/ops/${encodeURIComponent(pos[0])}/cancel`);
       break;
     }
     case "feedback": {
