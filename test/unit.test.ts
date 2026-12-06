@@ -864,6 +864,23 @@ test("Mobile UI optimizes navigation, safe areas, iOS inputs, overlays, and zero
     assert.equal(mobileCss.includes(snippet), true, `expected mobile CSS to include: ${snippet}`);
   }
 
+  // Mobile shell stacks as flex column so .side stays compact on short pages and sticky while scrolling
+  assert.match(
+    mobileCss,
+    /\.app-shell,\s*\.app-shell\.collapsed\s*\{[^}]*display:\s*flex;[^}]*flex-direction:\s*column;/s,
+    "expected mobile .app-shell to use flex column layout instead of stretching implicit grid rows"
+  );
+  assert.match(
+    mobileCss,
+    /\.side\s*\{[^}]*position:\s*sticky;[^}]*flex:\s*none;[^}]*height:\s*auto;/s,
+    "expected mobile .side top bar to stay compact (flex: none; height: auto)"
+  );
+  assert.match(
+    mobileCss,
+    /\bmain\s*\{[^}]*flex:\s*1 0 auto;[^}]*min-width:\s*0;/s,
+    "expected mobile main to absorb remaining vertical space cleanly"
+  );
+
   // All four main pages provide dedicated mobile card lists alongside desktop tables
   for (const [name, src] of [
     ["ResourcesPage", resourcesSrc],

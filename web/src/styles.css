@@ -1326,7 +1326,9 @@ td .g {
 @media (max-width: 720px) {
   .app-shell,
   .app-shell.collapsed {
-    grid-template-columns: 1fr;
+    display: flex;
+    flex-direction: column;
+    grid-template-columns: none;
   }
   .side-toggle {
     display: none;
@@ -1359,6 +1361,8 @@ td .g {
     position: sticky;
     top: 0;
     z-index: 15;
+    flex: none;
+    width: 100%;
     height: auto;
     flex-direction: row;
     flex-wrap: nowrap;
@@ -1376,6 +1380,7 @@ td .g {
   }
   .side-top {
     min-height: 0;
+    flex: none;
   }
   .side .brand {
     padding: 0;
@@ -1479,6 +1484,8 @@ td .g {
 
   /* Main content & spacing */
   main {
+    flex: 1 0 auto;
+    min-width: 0;
     padding: 14px 12px calc(76px + env(safe-area-inset-bottom));
   }
   .head {
