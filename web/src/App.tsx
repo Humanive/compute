@@ -41,7 +41,7 @@ function parseTab(): Tab {
 }
 
 export function App() {
-  const { lang, setLang, toggleLang, t } = useI18n();
+  const { lang, toggleLang, t } = useI18n();
   const [theme, setThemeState] = useState<Theme>(
     () => (document.documentElement.dataset.theme as Theme) || "paper"
   );
@@ -296,20 +296,26 @@ export function App() {
               {t("login.tryDemo")}
             </button>
             <div className="login-prefs">
-              <div className="seg lang" role="group" aria-label={t("lang.label")}>
-                {LANGS.map((l) => (
-                  <button key={l.id} type="button" aria-pressed={lang === l.id} onClick={() => setLang(l.id)}>
-                    {l.label}
-                  </button>
-                ))}
-              </div>
-              <div className="seg theme" role="group" aria-label={t("theme.label")}>
-                {THEMES.map((item) => (
-                  <button key={item.id} type="button" aria-pressed={theme === item.id} onClick={() => setTheme(item.id)}>
-                    {t(item.labelKey)}
-                  </button>
-                ))}
-              </div>
+              <button
+                className="pref-btn lang-cycle"
+                type="button"
+                aria-label={t("lang.switch", { lang: currentLangLabel })}
+                title={t("lang.switch", { lang: currentLangLabel })}
+                onClick={toggleLang}
+              >
+                <IconLang />
+                <span>{currentLangLabel}</span>
+              </button>
+              <button
+                className="pref-btn theme-cycle"
+                type="button"
+                aria-label={t("theme.cycle", { theme: currentThemeLabel })}
+                title={t("theme.cycle", { theme: currentThemeLabel })}
+                onClick={cycleTheme}
+              >
+                <IconTheme theme={theme} />
+                <span>{currentThemeLabel}</span>
+              </button>
             </div>
           </div>
         </div>
@@ -363,39 +369,27 @@ export function App() {
 
         <div className="side-foot">
           <div className="side-prefs">
-            <div className="seg lang" role="group" aria-label={t("lang.label")}>
-              {LANGS.map((l) => (
-                <button key={l.id} type="button" aria-pressed={lang === l.id} onClick={() => setLang(l.id)}>
-                  {l.label}
-                </button>
-              ))}
-            </div>
-            <div className="seg theme" role="group" aria-label={t("theme.label")}>
-              {THEMES.map((item) => (
-                <button key={item.id} type="button" aria-pressed={theme === item.id} onClick={() => setTheme(item.id)}>
-                  {t(item.labelKey)}
-                </button>
-              ))}
-            </div>
+            <button
+              className="pref-btn lang-cycle"
+              type="button"
+              aria-label={t("lang.switch", { lang: currentLangLabel })}
+              title={t("lang.switch", { lang: currentLangLabel })}
+              onClick={toggleLang}
+            >
+              <IconLang />
+              <span className="lbl">{currentLangLabel}</span>
+            </button>
+            <button
+              className="pref-btn theme-cycle"
+              type="button"
+              aria-label={t("theme.cycle", { theme: currentThemeLabel })}
+              title={t("theme.cycle", { theme: currentThemeLabel })}
+              onClick={cycleTheme}
+            >
+              <IconTheme theme={theme} />
+              <span className="lbl">{currentThemeLabel}</span>
+            </button>
           </div>
-          <button
-            className="icon-btn lang-cycle"
-            type="button"
-            aria-label={t("lang.switch", { lang: currentLangLabel })}
-            title={t("lang.switch", { lang: currentLangLabel })}
-            onClick={toggleLang}
-          >
-            <IconLang />
-          </button>
-          <button
-            className="icon-btn theme-cycle"
-            type="button"
-            aria-label={t("theme.cycle", { theme: currentThemeLabel })}
-            title={t("theme.cycle", { theme: currentThemeLabel })}
-            onClick={cycleTheme}
-          >
-            <IconTheme />
-          </button>
           <div className="who">
             <span className="avatar" title={me.user} aria-hidden="true">
               {(me.user || "?").slice(0, 1)}
