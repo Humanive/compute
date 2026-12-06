@@ -1,3 +1,4 @@
+import { translate, type Lang } from "./i18n";
 import type { FeedbackItem, HostItem, KeyItem, Principal } from "./types";
 
 const now = () => new Date().toISOString();
@@ -49,8 +50,8 @@ let feedbacks: FeedbackItem[] = [
     timestamp: new Date(Date.now() - 900e3).toISOString(),
     reporter: "junjie",
     category: "gap",
-    title: "Colab A100/L4 503 时增加更清晰的重试进度与快速回退选项",
-    body: "希望在 compute status 中看到当前正在尝试的账号与节点。",
+    title: translate("zh", "demo.feedbackTitle"),
+    body: translate("zh", "demo.feedbackBody"),
     attachments: [],
     issue_number: 1,
     issue_url: "https://github.com/Humanive/compute/issues/1",
@@ -125,7 +126,12 @@ let demoKeys: KeyItem[] = [
   { id: "k_demo_m1", user: "huyiqing", role: "user", allowed_providers: ["*"], label: "member:huyiqing", created_at: new Date(Date.now() - 3600e3 * 5).toISOString() },
 ];
 
-export async function demoHandle(method: string, path: string, body?: Record<string, unknown>): Promise<unknown> {
+export async function demoHandle(
+  method: string,
+  path: string,
+  body?: Record<string, unknown>,
+  lang: Lang = "zh"
+): Promise<unknown> {
   await new Promise((r) => setTimeout(r, 180 + Math.random() * 200));
   const [p, qs] = path.split("?");
   const q = new URLSearchParams(qs || "");
@@ -236,7 +242,16 @@ export async function demoHandle(method: string, path: string, body?: Record<str
     return { ok: true, account: body?.account, username: body?.username, creds_saved: true };
   }
   if (p === "/v1/feedback" && method === "GET") {
-    return { ok: true, repo: "Humanive/compute", items: feedbacks };
+    const localized = feedbacks.map((f, idx) =>
+      idx === feedbacks.length - 1 && f.issue_number === 1
+        ? {
+            ...f,
+            title: translate(lang, "demo.feedbackTitle"),
+            body: translate(lang, "demo.feedbackBody"),
+          }
+        : f
+    );
+    return { ok: true, repo: "Humanive/compute", items: localized };
   }
   if (p === "/v1/feedback" && method === "POST") {
     const num = (feedbacks[0]?.issue_number || 1) + 1;
@@ -263,5 +278,5 @@ export async function demoHandle(method: string, path: string, body?: Record<str
       images_uploaded: atts.length,
     };
   }
-  return { ok: false, error: `演示模式不支持 ${method} ${path}` };
+  return { ok: false, error: translate(lang, "demo.unsupported", { method, path }) };
 }

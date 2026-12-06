@@ -120,6 +120,13 @@
   --pill: 10px;
   --shadow: none;
 }
+:root[data-lang="ja"] {
+  --font: "Hanken Grotesk Variable", "Hanken Grotesk", "Helvetica Neue", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", "Noto Sans JP", Arial, sans-serif;
+  --mono: "Google Sans Code Variable", "Google Sans Code", ui-monospace, Menlo, "Hiragino Sans", "Yu Gothic", monospace;
+}
+[data-theme="sketch"][data-lang="ja"] {
+  --font: "Nunito Variable", "Nunito", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Yu Gothic", "Meiryo", "Noto Sans JP", sans-serif;
+}
 
 /* ================= base ================= */
 * {
@@ -427,6 +434,16 @@ textarea.in.mono {
   gap: 10px;
   font-size: 14px;
 }
+.login-prefs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.login-alt .seg button {
+  padding: 4px 10px;
+  font-size: 13px;
+}
 
 /* ================= sidebar ================= */
 .app-shell {
@@ -539,17 +556,25 @@ textarea.in.mono {
   display: grid;
   gap: 14px;
 }
+.side-prefs {
+  display: grid;
+  gap: 8px;
+}
 .side-foot .seg {
   justify-self: stretch;
   display: grid;
   grid-template-columns: repeat(3, 1fr);
+}
+.side-foot .seg.lang {
+  grid-template-columns: repeat(2, 1fr);
 }
 .side-foot .seg button {
   justify-content: center;
   padding: 4px 0;
   font-size: 13px;
 }
-.theme-cycle {
+.theme-cycle,
+.lang-cycle {
   display: none;
 }
 .who {
@@ -616,6 +641,7 @@ textarea.in.mono {
 /* collapsed rail */
 .app-shell.collapsed .lbl,
 .app-shell.collapsed .who-t,
+.app-shell.collapsed .side-prefs,
 .app-shell.collapsed .side-foot .seg {
   display: none;
 }
@@ -642,7 +668,8 @@ textarea.in.mono {
   background: var(--accent);
   color: var(--paper);
 }
-.app-shell.collapsed .theme-cycle {
+.app-shell.collapsed .theme-cycle,
+.app-shell.collapsed .lang-cycle {
   display: grid;
   justify-self: center;
 }
@@ -1426,10 +1453,12 @@ td .g {
     gap: 4px;
     min-width: 0;
   }
-  .side-foot .seg {
+  .side-foot .seg,
+  .side-foot .side-prefs {
     display: none;
   }
-  .side-foot .theme-cycle {
+  .side-foot .theme-cycle,
+  .side-foot .lang-cycle {
     display: grid;
   }
   .who {
@@ -1492,6 +1521,10 @@ td .g {
     border-radius: var(--r-sm);
     font-size: 11.5px;
     line-height: 1.2;
+  }
+  [data-lang="ja"] .nav a,
+  [data-lang="ja"] .app-shell.collapsed .nav a {
+    font-size: 10px;
   }
   .nav a .ic {
     width: 20px;

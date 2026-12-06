@@ -1,22 +1,26 @@
 import { useEffect, useRef, useState } from "react";
-import { ago, type ApiClient, type AsyncOpProgressInfo, type ComputeListResponse } from "../types";
+import type { MessageKey } from "../i18n";
+import { useI18n } from "../i18n-context";
+import type { ApiClient, AsyncOpProgressInfo, ComputeListResponse } from "../types";
 
 const G: Record<string, string> = { ssh: "g-live", colab: "g-ondemand", kaggle: "g-batch" };
-const STATUS_CN: Record<string, string> = {
-  running: "运行中",
-  queued: "排队",
-  pending: "排队",
-  completed: "完成",
-  complete: "完成",
-  success: "完成",
-  failed: "失败",
-  error: "失败",
-  cancelled: "取消",
+const STATUS_KEYS: Record<string, MessageKey> = {
+  running: "jobs.status.running",
+  queued: "jobs.status.queued",
+  pending: "jobs.status.queued",
+  completed: "jobs.status.completed",
+  complete: "jobs.status.completed",
+  success: "jobs.status.completed",
+  failed: "jobs.status.failed",
+  error: "jobs.status.failed",
+  cancelled: "jobs.status.cancelled",
 };
 
 function StatusPill({ status }: { status?: string }) {
+  const { t } = useI18n();
   const k = String(status || "running").toLowerCase();
-  const label = STATUS_CN[k] || k;
+  const key = STATUS_KEYS[k];
+  const label = key ? t(key) : k;
   const cls = /complete|success|done/.test(k)
     ? "p-ok"
     : /fail|error|cancel/.test(k)
@@ -38,6 +42,7 @@ export function JobsPage({
   setJobs: (v: ComputeListResponse) => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
+  const { t, ago } = useI18n();
   const [loading, setLoading] = useState(!jobs);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -65,11 +70,11 @@ export function JobsPage({
   }, [api]);
 
   async function releaseColab(session: string) {
-    if (!window.confirm(`释放 ${session}？`)) return;
+    if (!window.confirm(t("jobs.confirmRelease", { session }))) return;
     setBusyId(session);
     try {
       await api.call("POST", "/v1/release", { provider: "colab", target: session });
-      toast("已释放 " + session);
+      toast(t("jobs.released", { session }));
       await load(true);
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), true);
@@ -128,11 +133,11 @@ export function JobsPage({
   return (
     <>
       <div className="head">
-        <h2>任务</h2>
+        <h2>{t("jobs.title")}</h2>
         <div className="acts">
           <button className="btn ghost sm" type="button" disabled={refreshing} onClick={() => void load(true)}>
             {refreshing && <span className="spin" />}
-            刷新
+            {t("common.refresh")}
           </button>
         </div>
       </div>
@@ -147,7 +152,7 @@ export function JobsPage({
             <div className="err">{error}</div>
           </div>
         ) : rows.length === 0 ? (
-          <div className="empty">没有任务</div>
+          <div className="empty">{t("jobs.empty")}</div>
         ) : (
           <>
             <div className="tbl-wrap desktop-only">
@@ -155,10 +160,10 @@ export function JobsPage({
                 <thead>
                   <tr>
                     <th />
-                    <th>任务</th>
-                    <th>资源</th>
-                    <th>状态</th>
-                    {isAdmin && <th>所有者</th>}
+                    <th>{t("jobs.colJob")}</th>
+                    <th>{t("jobs.colResource")}</th>
+                    <th>{t("jobs.colStatus")}</th>
+                    {isAdmin && <th>{t("jobs.colOwner")}</th>}
                     <th />
                   </tr>
                 </thead>
@@ -184,17 +189,17 @@ export function JobsPage({
                             onClick={() => void releaseColab(r.id)}
                           >
                             {busyId === r.id && <span className="spin" />}
-                            释放
+                            {t("jobs.release")}
                           </button>
                         )}
                         {r.action === "kaggle" && (
                           <button className="btn sm ghost" type="button" onClick={() => setDrawer({ kind: "kaggle", id: r.id })}>
-                            日志
+                            {t("jobs.logs")}
                           </button>
                         )}
                         {r.action === "op" && (
                           <button className="btn sm ghost" type="button" onClick={() => setDrawer({ kind: "op", id: r.id })}>
-                            输出
+                            {t("jobs.output")}
                           </button>
                         )}
                       </td>
@@ -228,17 +233,17 @@ export function JobsPage({
                           onClick={() => void releaseColab(r.id)}
                         >
                           {busyId === r.id && <span className="spin" />}
-                          释放
+                          {t("jobs.release")}
                         </button>
                       )}
                       {r.action === "kaggle" && (
                         <button className="btn sm ghost" type="button" onClick={() => setDrawer({ kind: "kaggle", id: r.id })}>
-                          日志
+                          {t("jobs.logs")}
                         </button>
                       )}
                       {r.action === "op" && (
                         <button className="btn sm ghost" type="button" onClick={() => setDrawer({ kind: "op", id: r.id })}>
-                          输出
+                          {t("jobs.output")}
                         </button>
                       )}
                     </div>
@@ -291,8 +296,10 @@ function JobDrawer({
   onChanged: () => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
+  const { t } = useI18n();
   const [status, setStatus] = useState<string>("");
   const [output, setOutput] = useState<string>("");
+  const [waitingLogs, setWaitingLogs] = useState(false);
   const [errText, setErrText] = useState<string>("");
   const [loading, setLoading] = useState(true);
   const [file, setFile] = useState("");
@@ -335,7 +342,7 @@ function JobDrawer({
           { raw: true }
         );
         if (lg.ok === false) {
-          throw new Error(lg.error || "无法读取日志");
+          throw new Error(lg.error || t("jobs.logReadError"));
         }
         const st = lg.status || "";
         setStatus(st);
@@ -343,10 +350,13 @@ function JobDrawer({
         offsetRef.current = typeof lg.next_offset === "number" ? lg.next_offset : 0;
         const text = lg.logs ?? lg.stdout ?? "";
         if (text) {
+          setWaitingLogs(false);
           setOutput(text);
         } else if (st === "running") {
-          setOutput("等待实时日志输出…");
+          setWaitingLogs(true);
+          setOutput("");
         } else {
+          setWaitingLogs(false);
           const full = await api.call<Record<string, unknown>>(
             "GET",
             `/v1/status?op_id=${encodeURIComponent(id)}`,
@@ -394,7 +404,8 @@ function JobDrawer({
         }
         const chunk = lg.logs || "";
         if (chunk) {
-          setOutput((prev) => (prev === "等待实时日志输出…" ? chunk : prev + chunk));
+          setWaitingLogs(false);
+          setOutput((prev) => prev + chunk);
           window.requestAnimationFrame(() => {
             if (preRef.current) {
               preRef.current.scrollTop = preRef.current.scrollHeight;
@@ -417,11 +428,11 @@ function JobDrawer({
   }, [api, id, kind, status]);
 
   async function cancelOp() {
-    if (!window.confirm(`停止任务 ${id}？`)) return;
+    if (!window.confirm(t("jobs.confirmCancel", { id }))) return;
     setCancelling(true);
     try {
       await api.call("POST", `/v1/ops/${encodeURIComponent(id)}/cancel`);
-      toast("已取消 " + id);
+      toast(t("jobs.cancelled", { id }));
       onChanged();
       await refresh();
     } catch (e) {
@@ -435,8 +446,9 @@ function JobDrawer({
     setPulling(true);
     try {
       const r = await api.call("POST", "/v1/pull", { provider: "kaggle", target: id, file: file.trim() || null });
+      setWaitingLogs(false);
       setOutput(JSON.stringify(r, null, 2));
-      toast("已下载到 gateway");
+      toast(t("jobs.pulledToGateway"));
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), true);
     } finally {
@@ -451,7 +463,7 @@ function JobDrawer({
           {kind === "kaggle" && <span className="g g-batch" />}
           <span className="mono">{id}</span>
         </h3>
-        <button className="btn sm ghost" type="button" aria-label="关闭" onClick={onClose}>
+        <button className="btn sm ghost" type="button" aria-label={t("common.close")} onClick={onClose}>
           ✕
         </button>
       </header>
@@ -465,15 +477,15 @@ function JobDrawer({
             {kind === "op" && status === "running" && (
               <button className="btn sm danger" type="button" disabled={cancelling} onClick={() => void cancelOp()}>
                 {cancelling && <span className="spin" />}
-                取消
+                {t("common.cancel")}
               </button>
             )}
             <button className="link" type="button" onClick={() => void refresh()}>
-              刷新
+              {t("common.refresh")}
             </button>
           </span>
         </header>
-        <pre ref={preRef}>{loading ? "加载中…" : errText ? errText : output}</pre>
+        <pre ref={preRef}>{loading ? t("common.loading") : errText ? errText : waitingLogs ? t("jobs.waitingLogs") : output}</pre>
       </div>
       {kind === "kaggle" && (
         <div className="acts">
@@ -481,11 +493,11 @@ function JobDrawer({
             className="in"
             value={file}
             onChange={(e) => setFile(e.target.value)}
-            placeholder="文件名（空 = 全部）"
+            placeholder={t("jobs.filePlaceholder")}
           />
           <button className="btn sm" type="button" disabled={pulling} onClick={() => void pull()}>
             {pulling && <span className="spin" />}
-            下载结果
+            {t("jobs.downloadResult")}
           </button>
         </div>
       )}

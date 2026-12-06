@@ -1,17 +1,80 @@
+import type { Lang } from "./i18n";
+
 export function buildOnboardingMarkdown({
   baseUrl,
   user,
   role,
   token,
+  lang = "zh",
 }: {
   baseUrl: string;
   user: string;
   role: string;
   token: string;
+  lang?: Lang;
 }): string {
-  const cleanBase = (baseUrl && baseUrl !== "demo" ? baseUrl : window.location.origin).replace(/\/+$/, "");
+  const fallbackOrigin = typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8787";
+  const cleanBase = (baseUrl && baseUrl !== "demo" ? baseUrl : fallbackOrigin).replace(/\/+$/, "");
   const mcpUrl = `${cleanBase}/mcp`;
   const keyText = token || "<YOUR_CGW_KEY>";
+  const mcpJson = JSON.stringify(
+    {
+      mcpServers: {
+        compute: {
+          url: mcpUrl,
+          headers: {
+            Authorization: `Bearer ${keyText}`,
+          },
+        },
+      },
+    },
+    null,
+    2
+  );
+
+  if (lang === "ja") {
+    return [
+      `# Compute Gateway 接続ガイド（${user}）`,
+      "",
+      "> このファイルには個人専用の API Key が含まれています。安全に保管し、Git リポジトリへのコミットや公開はしないでください。",
+      "> このドキュメント全文をそのまま AI Agent（Antigravity / Claude Code / Codex / T3 Code）に渡せば、手順どおりに自動インストール・検証できます。",
+      "",
+      "## 1. 接続情報",
+      `- **Gateway Base URL**: \`${cleanBase}\``,
+      `- **Web コンソール**: \`${cleanBase}/\``,
+      `- **MCP エンドポイント (Streamable HTTP)**: \`${mcpUrl}\``,
+      `- **ユーザー / 権限**: \`${user}\` (\`${role}\`)`,
+      `- **API Key**: \`${keyText}\``,
+      "",
+      "## 2. CLI のインストール（Node.js >= 20 のみ必要、Colab/Kaggle/SSH のローカル設定不要）",
+      "```bash",
+      "git clone https://github.com/Humanive/compute.git ~/compute-cli",
+      "cd ~/compute-cli && npm ci && npm run build && npm link",
+      `compute login ${cleanBase} --key ${keyText}`,
+      "compute resources",
+      "```",
+      "",
+      "## 3. MCP の設定（AI Agent から計算資源を直接呼び出す）",
+      "```json",
+      mcpJson,
+      "```",
+      "",
+      "## 4. よく使うコマンド一覧",
+      "```bash",
+      "compute resources                                              # 全バックエンドのリアルタイム計算資源と残枠を確認",
+      "compute match --min-vram 20                                    # VRAM 条件に合う推奨リソースを検索",
+      "compute request A100 --fallback L4,T4 --fast-fallback -s exp1  # Colab GPU を確保（高速フォールバック対応）",
+      "compute request A100 --watch --interval 120 -s exp1            # 希少 GPU を礼儀正しく待機取得",
+      "compute upload colab ./my-exp --target exp1 --dest /content/x  # ローカルコードディレクトリをアップロード",
+      'compute exec colab "python /content/x/train.py" --target exp1  # 実験コマンドを実行',
+      "compute pull colab exp1 --file /content/x/results.json         # 実験成果物を取得",
+      "compute logs <op_id|job_id>                                    # 非同期ジョブ / Kaggle ログを確認",
+      "compute release exp1                                           # Colab セッションを解放",
+      'compute feedback "問題の説明" --type bug --image ./err.png      # フィードバックを送信（自動で Issue を作成）',
+      "```",
+    ].join("\n");
+  }
+
   return [
     `# Compute Gateway 接入指南（${user}）`,
     "",
@@ -35,20 +98,7 @@ export function buildOnboardingMarkdown({
     "",
     "## 3. 配置 MCP（给 AI Agent 直接调用算力）",
     "```json",
-    JSON.stringify(
-      {
-        mcpServers: {
-          compute: {
-            url: mcpUrl,
-            headers: {
-              Authorization: `Bearer ${keyText}`,
-            },
-          },
-        },
-      },
-      null,
-      2
-    ),
+    mcpJson,
     "```",
     "",
     "## 4. 常用命令速查",

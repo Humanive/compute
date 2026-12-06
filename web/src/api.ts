@@ -1,4 +1,5 @@
 import { demoHandle } from "./demo";
+import { getActiveLang, translate } from "./i18n";
 import type { ApiClient } from "./types";
 
 export function createApiClient(base: string, key: string, demo: boolean): ApiClient {
@@ -13,8 +14,9 @@ export function createApiClient(base: string, key: string, demo: boolean): ApiCl
       body?: Record<string, unknown>,
       opts?: { raw?: boolean }
     ): Promise<T> {
+      const lang = getActiveLang();
       if (demo) {
-        return (await demoHandle(method, path, body)) as T;
+        return (await demoHandle(method, path, body, lang)) as T;
       }
       let r: Response;
       const ctrl = new AbortController();
@@ -32,9 +34,9 @@ export function createApiClient(base: string, key: string, demo: boolean): ApiCl
         });
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") {
-          throw new Error(`请求超时（${Math.round(timeoutMs / 1000)}s）：${path}`);
+          throw new Error(translate(lang, "api.timeout", { sec: Math.round(timeoutMs / 1000), path }));
         }
-        throw new Error("连不上 gateway：" + (cleanBase || location.origin));
+        throw new Error(translate(lang, "api.unreachable", { base: cleanBase || location.origin }));
       } finally {
         window.clearTimeout(timer);
       }
@@ -44,7 +46,7 @@ export function createApiClient(base: string, key: string, demo: boolean): ApiCl
       } catch {
         // non-json response
       }
-      if (r.status === 401) throw new Error("Key 无效或已过期");
+      if (r.status === 401) throw new Error(translate(lang, "api.unauthorized"));
       if (opts?.raw) return (j ?? { ok: false, error: "HTTP " + r.status }) as T;
       if (!r.ok || j?.ok === false) {
         throw new Error(String(j?.error || "HTTP " + r.status));

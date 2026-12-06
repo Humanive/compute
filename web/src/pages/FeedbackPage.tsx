@@ -1,16 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { ago, type ApiClient, type FeedbackAttachmentPayload, type FeedbackItem } from "../types";
+import type { MessageKey } from "../i18n";
+import { useI18n } from "../i18n-context";
+import type { ApiClient, FeedbackAttachmentPayload, FeedbackItem } from "../types";
 
 type Category = "bug" | "gap" | "feature" | "feedback";
 
-const CATEGORIES: Array<{ id: Category; label: string }> = [
-  { id: "bug", label: "Bug" },
-  { id: "gap", label: "体验缺口" },
-  { id: "feature", label: "新需求" },
-  { id: "feedback", label: "其他" },
+const CATEGORIES: Array<{ id: Category; labelKey: MessageKey }> = [
+  { id: "bug", labelKey: "feedback.cat.bug" },
+  { id: "gap", labelKey: "feedback.cat.gap" },
+  { id: "feature", labelKey: "feedback.cat.feature" },
+  { id: "feedback", labelKey: "feedback.cat.feedback" },
 ];
 
-const CATEGORY_LABELS: Record<string, string> = Object.fromEntries(CATEGORIES.map((c) => [c.id, c.label]));
+const CATEGORY_LABEL_KEYS: Record<string, MessageKey> = Object.fromEntries(CATEGORIES.map((c) => [c.id, c.labelKey]));
 
 const MAX_IMAGES = 5;
 const MAX_BYTES = 5 * 1024 * 1024;
@@ -25,7 +27,7 @@ interface PendingImage {
   size: number;
 }
 
-function fileToBase64(file: File): Promise<string> {
+function fileToBase64(file: File, readErrMsg: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
@@ -33,7 +35,7 @@ function fileToBase64(file: File): Promise<string> {
       const idx = result.indexOf(",");
       resolve(idx >= 0 ? result.slice(idx + 1) : result);
     };
-    reader.onerror = () => reject(new Error("读取图片失败"));
+    reader.onerror = () => reject(new Error(readErrMsg));
     reader.readAsDataURL(file);
   });
 }
@@ -58,6 +60,7 @@ export function FeedbackPage({
   setCache: (v: { items: FeedbackItem[]; repo: string }) => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
+  const { t, ago } = useI18n();
   const [category, setCategory] = useState<Category>("bug");
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
@@ -95,19 +98,19 @@ export function FeedbackPage({
     const next: PendingImage[] = [];
     for (const file of files) {
       if (images.length + next.length >= MAX_IMAGES) {
-        toast(`最多上传 ${MAX_IMAGES} 张截图`, true);
+        toast(t("feedback.errMaxImages", { max: MAX_IMAGES }), true);
         break;
       }
       if (!ALLOWED_TYPES.has(file.type)) {
-        toast(`不支持的图片格式：${file.name}（仅支持 PNG / JPG / GIF / WebP）`, true);
+        toast(t("feedback.errBadFormat", { name: file.name }), true);
         continue;
       }
       if (file.size === 0 || file.size > MAX_BYTES) {
-        toast(`图片 ${file.name} 超过 5 MB 上限`, true);
+        toast(t("feedback.errTooLarge", { name: file.name }), true);
         continue;
       }
       try {
-        const b64 = await fileToBase64(file);
+        const b64 = await fileToBase64(file, t("feedback.errReadImage"));
         const ext = file.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
         const filename = file.name && file.name !== "image.png" ? file.name : `screenshot-${Date.now()}.${ext}`;
         next.push({
@@ -119,7 +122,7 @@ export function FeedbackPage({
           size: file.size,
         });
       } catch (e) {
-        toast(e instanceof Error ? e.message : "读取图片失败", true);
+        toast(e instanceof Error ? e.message : t("feedback.errReadImage"), true);
       }
     }
     if (next.length) setImages((prev) => [...prev, ...next]);
@@ -142,7 +145,7 @@ export function FeedbackPage({
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (!title.trim()) {
-      toast("请填写反馈标题", true);
+      toast(t("feedback.errTitleRequired"), true);
       return;
     }
     setSubmitting(true);
@@ -175,7 +178,7 @@ export function FeedbackPage({
       setBody("");
       setContext("");
       setImages([]);
-      toast(res.issue_number ? `已创建 Issue #${res.issue_number}` : "反馈已保存");
+      toast(res.issue_number ? t("feedback.createdIssue", { num: res.issue_number }) : t("feedback.savedLocal"));
       await loadHistory();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
@@ -187,7 +190,7 @@ export function FeedbackPage({
   return (
     <div onPaste={handlePaste}>
       <div className="head">
-        <h2>反馈</h2>
+        <h2>{t("feedback.titlePage")}</h2>
         <div className="acts">
           <span className="hint mono">{repo}</span>
         </div>
@@ -195,8 +198,8 @@ export function FeedbackPage({
 
       <div className="block">
         <header>
-          <h3>提交反馈</h3>
-          <div className="seg seg-grid-4" role="group" aria-label="反馈类型">
+          <h3>{t("feedback.submitHeading")}</h3>
+          <div className="seg seg-grid-4" role="group" aria-label={t("feedback.typeAria")}>
             {CATEGORIES.map((c) => (
               <button
                 key={c.id}
@@ -204,7 +207,7 @@ export function FeedbackPage({
                 aria-pressed={category === c.id}
                 onClick={() => setCategory(c.id)}
               >
-                {c.label}
+                {t(c.labelKey)}
               </button>
             ))}
           </div>
@@ -212,40 +215,41 @@ export function FeedbackPage({
         <div className="body">
           <form className="form" onSubmit={(e) => void handleSubmit(e)}>
             <label className="f">
-              标题
+              {t("feedback.fieldTitle")}
               <input
                 className="in"
                 required
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="简述问题或建议"
+                placeholder={t("feedback.fieldTitlePlaceholder")}
               />
             </label>
 
             <label className="f">
-              描述
+              {t("feedback.fieldBody")}
               <textarea
                 className="in"
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
-                placeholder="问题详情或复现步骤"
+                placeholder={t("feedback.fieldBodyPlaceholder")}
               />
             </label>
 
             <label className="f">
-              日志 / 上下文
+              {t("feedback.fieldContext")}
               <textarea
                 className="in mono"
                 style={{ minHeight: 72 }}
                 value={context}
                 onChange={(e) => setContext(e.target.value)}
-                placeholder="可选，粘贴命令输出或 op_id"
+                placeholder={t("feedback.fieldContextPlaceholder")}
               />
             </label>
 
             <div className="f-group">
               <span className="f-label">
-                截图{images.length > 0 ? ` (${images.length}/${MAX_IMAGES})` : ""}
+                {t("feedback.screenshots")}
+                {images.length > 0 ? ` (${images.length}/${MAX_IMAGES})` : ""}
               </span>
               <input
                 ref={fileInputRef}
@@ -280,7 +284,7 @@ export function FeedbackPage({
                   if (e.dataTransfer.files) void addFiles(e.dataTransfer.files);
                 }}
               >
-                点击上传、拖拽或粘贴截图
+                {t("feedback.dropzone")}
               </div>
               {images.length > 0 && (
                 <div className="thumbs">
@@ -293,7 +297,7 @@ export function FeedbackPage({
                       <button
                         type="button"
                         className="tx"
-                        aria-label="移除图片"
+                        aria-label={t("feedback.removeImage")}
                         onClick={() => setImages((prev) => prev.filter((x) => x.id !== img.id))}
                       >
                         ✕
@@ -307,13 +311,15 @@ export function FeedbackPage({
             {lastCreated && (
               <div className="ok-box">
                 <span>
-                  已提交
+                  {t("feedback.submitted")}
                   {lastCreated.issue_number ? ` #${lastCreated.issue_number}` : ""}
-                  {lastCreated.images_uploaded ? ` · ${lastCreated.images_uploaded} 张截图` : ""}
+                  {lastCreated.images_uploaded
+                    ? ` · ${t("feedback.imagesUploaded", { n: lastCreated.images_uploaded })}`
+                    : ""}
                 </span>
                 {lastCreated.issue_url && (
                   <a href={lastCreated.issue_url} target="_blank" rel="noopener noreferrer">
-                    查看 Issue ↗
+                    {t("feedback.viewIssue")}
                   </a>
                 )}
               </div>
@@ -322,7 +328,7 @@ export function FeedbackPage({
             <div className="actrow">
               <button className="btn" type="submit" disabled={submitting}>
                 {submitting && <span className="spin" />}
-                提交反馈
+                {t("feedback.submitHeading")}
               </button>
             </div>
           </form>
@@ -331,9 +337,9 @@ export function FeedbackPage({
 
       <div className="block">
         <header>
-          <h3>最近提交</h3>
+          <h3>{t("feedback.recentHeading")}</h3>
           <button className="btn ghost sm" type="button" onClick={() => void loadHistory()}>
-            刷新
+            {t("common.refresh")}
           </button>
         </header>
         {loadingList ? (
@@ -341,19 +347,19 @@ export function FeedbackPage({
             <span className="spin" />
           </div>
         ) : items.length === 0 ? (
-          <div className="empty">暂无反馈</div>
+          <div className="empty">{t("feedback.empty")}</div>
         ) : (
           <>
             <div className="tbl-wrap desktop-only">
               <table>
                 <thead>
                   <tr>
-                    <th>类型</th>
-                    <th>标题</th>
-                    {isAdmin && <th>提交人</th>}
-                    <th>附件</th>
-                    <th>时间</th>
-                    <th className="right">Issue</th>
+                    <th>{t("feedback.colType")}</th>
+                    <th>{t("feedback.colTitle")}</th>
+                    {isAdmin && <th>{t("feedback.colReporter")}</th>}
+                    <th>{t("feedback.colAttachments")}</th>
+                    <th>{t("feedback.colTime")}</th>
+                    <th className="right">{t("feedback.colIssue")}</th>
                   </tr>
                 </thead>
                 <tbody>
@@ -361,20 +367,22 @@ export function FeedbackPage({
                     <tr key={`${it.timestamp}-${idx}`}>
                       <td>
                         <span className={`pill ${catPillClass(it.category)}`}>
-                          {CATEGORY_LABELS[it.category] || it.category}
+                          {CATEGORY_LABEL_KEYS[it.category] ? t(CATEGORY_LABEL_KEYS[it.category]) : it.category}
                         </span>
                       </td>
                       <td className="nm">{it.title}</td>
                       {isAdmin && <td className="dim">{it.reporter}</td>}
-                      <td className="dim">{it.attachments?.length ? `${it.attachments.length} 张图` : "—"}</td>
+                      <td className="dim">
+                        {it.attachments?.length ? t("feedback.imageCount", { n: it.attachments.length }) : "—"}
+                      </td>
                       <td className="hint">{ago(it.timestamp)}</td>
                       <td className="right">
                         {it.issue_url ? (
                           <a href={it.issue_url} target="_blank" rel="noopener noreferrer" className="mono">
-                            #{it.issue_number ?? "查看"} ↗
+                            #{it.issue_number ?? t("feedback.viewFallback")} ↗
                           </a>
                         ) : (
-                          <span className="hint">仅本地</span>
+                          <span className="hint">{t("feedback.localOnly")}</span>
                         )}
                       </td>
                     </tr>
@@ -388,7 +396,7 @@ export function FeedbackPage({
                   <div className="m-top" style={{ alignItems: "flex-start" }}>
                     <div className="m-title" style={{ flexWrap: "wrap" }}>
                       <span className={`pill ${catPillClass(it.category)}`}>
-                        {CATEGORY_LABELS[it.category] || it.category}
+                        {CATEGORY_LABEL_KEYS[it.category] ? t(CATEGORY_LABEL_KEYS[it.category]) : it.category}
                       </span>
                       <span style={{ overflowWrap: "anywhere" }}>{it.title}</span>
                     </div>
@@ -396,16 +404,16 @@ export function FeedbackPage({
                   <div className="m-foot">
                     <div className="m-meta">
                       {isAdmin && <span>{it.reporter}</span>}
-                      {it.attachments?.length ? <span>{it.attachments.length} 张图</span> : null}
+                      {it.attachments?.length ? <span>{t("feedback.imageCount", { n: it.attachments.length })}</span> : null}
                       <span className="hint">{ago(it.timestamp)}</span>
                     </div>
                     <div>
                       {it.issue_url ? (
                         <a href={it.issue_url} target="_blank" rel="noopener noreferrer" className="mono">
-                          #{it.issue_number ?? "查看"} ↗
+                          #{it.issue_number ?? t("feedback.viewFallback")} ↗
                         </a>
                       ) : (
-                        <span className="hint">仅本地</span>
+                        <span className="hint">{t("feedback.localOnly")}</span>
                       )}
                     </div>
                   </div>
