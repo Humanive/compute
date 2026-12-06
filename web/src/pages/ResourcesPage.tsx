@@ -12,9 +12,22 @@ function kaggleHours(a: {
   gpu_hours_total?: number | null;
   quota_hours_total?: number | null;
 }) {
-  const left = a.gpu_hours_left ?? a.quota_hours_left;
-  const total = a.gpu_hours_total ?? a.quota_hours_total;
-  return left != null && total ? { left: Number(left), total: Number(total) } : null;
+  const rawLeft = a.gpu_hours_left ?? a.quota_hours_left;
+  const rawTotal = a.gpu_hours_total ?? a.quota_hours_total;
+  if (rawLeft == null || rawTotal == null) return null;
+  const left = Number(rawLeft);
+  const total = Number(rawTotal);
+  return Number.isFinite(left) && Number.isFinite(total) && total > 0 ? { left, total } : null;
+}
+
+function kaggleTpuHours(a: {
+  tpu_hours_left?: number | null;
+  tpu_hours_total?: number | null;
+}) {
+  if (a.tpu_hours_left == null || a.tpu_hours_total == null) return null;
+  const left = Number(a.tpu_hours_left);
+  const total = Number(a.tpu_hours_total);
+  return Number.isFinite(left) && Number.isFinite(total) && total > 0 ? { left, total } : null;
 }
 
 export function ResourcesPage({
@@ -603,10 +616,7 @@ function KaggleBlock({
               <tbody>
                 {accts.map((a) => {
                   const gh = kaggleHours(a);
-                  const th =
-                    a.tpu_hours_left != null && a.tpu_hours_total
-                      ? { left: Number(a.tpu_hours_left), total: Number(a.tpu_hours_total) }
-                      : null;
+                  const th = kaggleTpuHours(a);
                   const gPct = gh ? Math.max(0, Math.min(100, (gh.left / gh.total) * 100)) : 0;
                   const tPct = th ? Math.max(0, Math.min(100, (th.left / th.total) * 100)) : 0;
                   return (
@@ -671,10 +681,7 @@ function KaggleBlock({
           <div className="m-list">
             {accts.map((a) => {
               const gh = kaggleHours(a);
-              const th =
-                a.tpu_hours_left != null && a.tpu_hours_total
-                  ? { left: Number(a.tpu_hours_left), total: Number(a.tpu_hours_total) }
-                  : null;
+              const th = kaggleTpuHours(a);
               const gPct = gh ? Math.max(0, Math.min(100, (gh.left / gh.total) * 100)) : 0;
               const tPct = th ? Math.max(0, Math.min(100, (th.left / th.total) * 100)) : 0;
               return (
@@ -697,7 +704,7 @@ function KaggleBlock({
                   <div className="m-meters">
                     <div className="m-meter-col">
                       <div className="m-top">
-                        <span className="hint">GPU</span>
+                        <span className="hint">{gh ? "GPU 剩余" : "GPU"}</span>
                         {gh ? (
                           <span className="mono">
                             <b>{gh.left}h</b>
@@ -708,14 +715,21 @@ function KaggleBlock({
                         )}
                       </div>
                       {gh && (
-                        <div className="meter">
+                        <div
+                          className="meter"
+                          role="progressbar"
+                          aria-label="GPU 剩余时长"
+                          aria-valuenow={gh.left}
+                          aria-valuemin={0}
+                          aria-valuemax={gh.total}
+                        >
                           <i style={{ width: `${gPct}%` }} />
                         </div>
                       )}
                     </div>
                     <div className="m-meter-col">
                       <div className="m-top">
-                        <span className="hint">TPU</span>
+                        <span className="hint">{th ? "TPU 剩余" : "TPU"}</span>
                         {th ? (
                           <span className="mono">
                             <b>{th.left}h</b>
@@ -726,7 +740,14 @@ function KaggleBlock({
                         )}
                       </div>
                       {th && (
-                        <div className="meter">
+                        <div
+                          className="meter"
+                          role="progressbar"
+                          aria-label="TPU 剩余时长"
+                          aria-valuenow={th.left}
+                          aria-valuemin={0}
+                          aria-valuemax={th.total}
+                        >
                           <i style={{ width: `${tPct}%` }} />
                         </div>
                       )}

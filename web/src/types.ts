@@ -45,6 +45,7 @@ export interface KaggleAccount {
   tpu_hours_total?: number | null;
   quota_hours_left?: number | null;
   quota_hours_total?: number | null;
+  quota_refresh_time?: string | null;
   quota?: string;
   error?: string;
   owner?: string | null;

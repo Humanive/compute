@@ -286,10 +286,19 @@ export async function discoverResources(
       }))
       .filter((it) => principal.role === "admin" || it.owner === principal.user);
 
-    const accounts: KaggleAccountInfo[] = doc.accounts.map((a) => ({
-      ...a,
-      quota: "unconfirmed (weekly GPU/TPU quota is not exposed by Kaggle CLI)",
-    }));
+    const accounts: KaggleAccountInfo[] = doc.accounts.map((a) => {
+      const parts: string[] = [];
+      if (a.gpu_hours_left != null && a.gpu_hours_total) {
+        parts.push(`GPU ${a.gpu_hours_left}/${a.gpu_hours_total}h left`);
+      }
+      if (a.tpu_hours_left != null && a.tpu_hours_total) {
+        parts.push(`TPU ${a.tpu_hours_left}/${a.tpu_hours_total}h left`);
+      }
+      return {
+        ...a,
+        quota: parts.length > 0 ? parts.join(", ") : "unconfirmed (weekly GPU/TPU quota unavailable)",
+      };
+    });
     const hasHealthy = accounts.some((a) => a.ok !== false && !a.error);
 
     const catalog: KaggleCatalogEntry[] = KAGGLE_CATALOG.map((item) => ({
