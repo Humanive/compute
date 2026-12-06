@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { ago, gb, store, type ApiClient, type ProviderInventory, type ResourcesResponse } from "../types";
+import { useI18n } from "../i18n-context";
+import { gb, store, type ApiClient, type ProviderInventory, type ResourcesResponse } from "../types";
 
 type FilterKind = "all" | "ssh" | "colab" | "kaggle";
 
@@ -43,6 +44,7 @@ export function ResourcesPage({
   setInv: (v: ResourcesResponse) => void;
   onNavigate: (tab: string) => void;
 }) {
+  const { t, ago } = useI18n();
   const [loading, setLoading] = useState(!inv);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -78,46 +80,46 @@ export function ResourcesPage({
   const nAcct = (k: Exclude<FilterKind, "all">) => (providers.find((p) => kindOf(p) === k)?.accounts || []).length;
 
   const allTabs: Array<{ k: FilterKind; label: string; glyph?: string; count: string | number }> = [
-    { k: "all", label: "全部", count: "" },
-    { k: "ssh", label: "SSH", glyph: "g-live", count: allGpu ? `${freeGpu}/${allGpu} 空闲` : ssh.length },
+    { k: "all", label: t("common.all"), count: "" },
+    { k: "ssh", label: "SSH", glyph: "g-live", count: allGpu ? t("resources.sshFreeCount", { free: freeGpu, total: allGpu }) : ssh.length },
     { k: "colab", label: "Colab", glyph: "g-ondemand", count: nAcct("colab") },
     { k: "kaggle", label: "Kaggle", glyph: "g-batch", count: nAcct("kaggle") },
   ];
-  const tabs = allTabs.filter((t) => t.k === "all" || providers.some((p) => kindOf(p) === t.k));
+  const tabs = allTabs.filter((tab) => tab.k === "all" || providers.some((p) => kindOf(p) === tab.k));
 
-  const activeFilter = tabs.some((t) => t.k === filter) ? filter : "all";
+  const activeFilter = tabs.some((tab) => tab.k === filter) ? filter : "all";
   const visible = providers.filter((p) => activeFilter === "all" || kindOf(p) === activeFilter);
 
   return (
     <>
       <div className="head">
-        <h2>资源</h2>
+        <h2>{t("resources.title")}</h2>
         <div className="acts">
           <span className="stamp">{ago(inv?.observed_at)}</span>
           <button className="btn ghost sm" type="button" disabled={refreshing} onClick={() => void load(true)}>
             {refreshing && <span className="spin" />}
-            刷新
+            {t("common.refresh")}
           </button>
         </div>
       </div>
 
       {providers.length > 0 && (
-        <div className="seg filter" role="tablist" aria-label="筛选">
-          {tabs.map((t) => (
+        <div className="seg filter" role="tablist" aria-label={t("resources.filterAria")}>
+          {tabs.map((tab) => (
             <button
-              key={t.k}
+              key={tab.k}
               type="button"
               role="tab"
-              aria-pressed={activeFilter === t.k}
-              aria-selected={activeFilter === t.k}
+              aria-pressed={activeFilter === tab.k}
+              aria-selected={activeFilter === tab.k}
               onClick={() => {
-                setFilter(t.k);
-                store.set("invFilter", t.k);
+                setFilter(tab.k);
+                store.set("invFilter", tab.k);
               }}
             >
-              {t.glyph && <span className={`g ${t.glyph}`} />}
-              {t.label}
-              {t.count !== "" && <span className="n">{t.count}</span>}
+              {tab.glyph && <span className={`g ${tab.glyph}`} />}
+              {tab.label}
+              {tab.count !== "" && <span className="n">{tab.count}</span>}
             </button>
           ))}
         </div>
@@ -142,12 +144,12 @@ export function ResourcesPage({
       {!loading && !error && providers.length === 0 && (
         <div className="block">
           <div className="empty">
-            没有可用资源
+            {t("resources.empty")}
             {isAdmin && (
               <>
-                ，
+                {t("resources.emptySep")}
                 <button className="link" type="button" onClick={() => onNavigate("manage")}>
-                  去添加
+                  {t("resources.goAdd")}
                 </button>
               </>
             )}
@@ -167,6 +169,7 @@ export function ResourcesPage({
 }
 
 function SshBlock({ p }: { p: ProviderInventory }) {
+  const { t } = useI18n();
   const ok = p.status === "ready";
   const devs = p.devices || [];
   return (
@@ -179,19 +182,19 @@ function SshBlock({ p }: { p: ProviderInventory }) {
         </h3>
         {ok && p.cpu_cores ? (
           <span className="kv">
-            <span>{p.cpu_cores} 核</span>
+            <span>{t("resources.cpuCores", { n: p.cpu_cores })}</span>
             <span>
-              内存 <b>{gb(p.ram_available_mb)}</b>/{gb(p.ram_total_mb)} GB
+              {t("resources.ram")} <b>{gb(p.ram_available_mb)}</b>/{gb(p.ram_total_mb)} GB
             </span>
           </span>
         ) : null}
       </header>
       {!ok ? (
         <div className="body">
-          <div className="err">连不上：{p.error || "unreachable"}</div>
+          <div className="err">{t("resources.unreachable", { error: p.error || "unreachable" })}</div>
         </div>
       ) : devs.length === 0 ? (
-        <div className="empty">没有 GPU</div>
+        <div className="empty">{t("resources.noGpu")}</div>
       ) : (
         <>
           <div className="tbl-wrap desktop-only">
@@ -200,9 +203,9 @@ function SshBlock({ p }: { p: ProviderInventory }) {
                 <tr>
                   <th>#</th>
                   <th>GPU</th>
-                  <th>显存</th>
+                  <th>{t("resources.colVram")}</th>
                   <th className="num">GB</th>
-                  <th className="num">利用率</th>
+                  <th className="num">{t("resources.colUtil")}</th>
                   <th />
                 </tr>
               </thead>
@@ -228,13 +231,13 @@ function SshBlock({ p }: { p: ProviderInventory }) {
                       <td className="num">{d.utilization_pct}%</td>
                       <td>
                         {d.state === "unoccupied_observed" ? (
-                          <span className="pill p-free">空闲</span>
+                          <span className="pill p-free">{t("resources.gpuFree")}</span>
                         ) : held ? (
-                          <span className="pill p-bad">被占</span>
+                          <span className="pill p-bad">{t("resources.gpuHeld")}</span>
                         ) : d.state === "partially_occupied" ? (
-                          <span className="pill p-part">部分</span>
+                          <span className="pill p-part">{t("resources.gpuPartial")}</span>
                         ) : (
-                          <span className="pill p-busy">忙</span>
+                          <span className="pill p-busy">{t("resources.gpuBusy")}</span>
                         )}
                       </td>
                     </tr>
@@ -256,13 +259,13 @@ function SshBlock({ p }: { p: ProviderInventory }) {
                       <span>{d.name.replace(/^NVIDIA (GeForce )?/, "")}</span>
                     </div>
                     {d.state === "unoccupied_observed" ? (
-                      <span className="pill p-free">空闲</span>
+                      <span className="pill p-free">{t("resources.gpuFree")}</span>
                     ) : held ? (
-                      <span className="pill p-bad">被占</span>
+                      <span className="pill p-bad">{t("resources.gpuHeld")}</span>
                     ) : d.state === "partially_occupied" ? (
-                      <span className="pill p-part">部分</span>
+                      <span className="pill p-part">{t("resources.gpuPartial")}</span>
                     ) : (
-                      <span className="pill p-busy">忙</span>
+                      <span className="pill p-busy">{t("resources.gpuBusy")}</span>
                     )}
                   </div>
                   <div className="m-bar-row">
@@ -313,6 +316,7 @@ function ColabBlock({
   isAdmin: boolean;
   onNavigate: (tab: string) => void;
 }) {
+  const { t } = useI18n();
   const [showHours, setShowHours] = useState(false);
   const [selectedAcct, setSelectedAcct] = useState<string>("__all__");
   const accts = p.accounts || [];
@@ -360,21 +364,21 @@ function ColabBlock({
                 setShowHours(true);
               }}
             >
-              折算时长
+              {t("resources.cuHoursBtn")}
             </button>
           )}
-          <span className="sub">{accts.length} 个账号</span>
+          <span className="sub">{t("resources.accountCount", { n: accts.length })}</span>
         </div>
       </header>
       {accts.length === 0 ? (
         <div className="body">
           <div className="note">
-            没有可用的 Colab 账号
+            {t("resources.noColabAccounts")}
             {isAdmin && (
               <>
-                ，
+                {t("resources.emptySep")}
                 <button className="link" type="button" onClick={() => onNavigate("manage")}>
-                  去添加
+                  {t("resources.goAdd")}
                 </button>
               </>
             )}
@@ -386,10 +390,10 @@ function ColabBlock({
             <table className="acct-tbl">
               <thead>
                 <tr>
-                  <th>账号</th>
-                  <th>剩余</th>
-                  <th>可用 GPU</th>
-                  <th className="right">会话</th>
+                  <th>{t("resources.colAccount")}</th>
+                  <th>{t("resources.colRemaining")}</th>
+                  <th>{t("resources.colEligibleGpu")}</th>
+                  <th className="right">{t("resources.colSessions")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -405,7 +409,7 @@ function ColabBlock({
                             type="button"
                             className="link"
                             style={{ color: "inherit", fontFamily: "var(--mono)", fontSize: "inherit" }}
-                            title="点击查看各卡型折算时长"
+                            title={t("resources.clickCuHours")}
                             onClick={() => {
                               setSelectedAcct(a.name);
                               setShowHours(true);
@@ -427,7 +431,7 @@ function ColabBlock({
                           ))
                         ) : a.ok === false ? (
                           <span className="pill p-bad" title={a.error || ""}>
-                            异常
+                            {t("common.error")}
                           </span>
                         ) : null}
                       </td>
@@ -448,7 +452,7 @@ function ColabBlock({
                       <span>{a.name}</span>
                       {a.ok === false && (
                         <span className="pill p-bad" title={a.error || ""}>
-                          异常
+                          {t("common.error")}
                         </span>
                       )}
                     </div>
@@ -456,7 +460,7 @@ function ColabBlock({
                       <button
                         type="button"
                         className="link m-cu-btn"
-                        title="点击查看各卡型折算时长"
+                        title={t("resources.clickCuHours")}
                         onClick={() => {
                           setSelectedAcct(a.name);
                           setShowHours(true);
@@ -501,20 +505,20 @@ function ColabBlock({
             <header>
               <h3 id="cuModalTitle">
                 <span className="g g-ondemand" />
-                Colab 算力折算时长
+                {t("resources.cuModalTitle")}
               </h3>
-              <button className="btn sm ghost" type="button" aria-label="关闭" onClick={() => setShowHours(false)}>
+              <button className="btn sm ghost" type="button" aria-label={t("common.close")} onClick={() => setShowHours(false)}>
                 ✕
               </button>
             </header>
             <div className="body">
-              <div className="seg seg-wrap" role="group" aria-label="选择账号">
+              <div className="seg seg-wrap" role="group" aria-label={t("resources.cuSelectAccountAria")}>
                 <button
                   type="button"
                   aria-pressed={selectedAcct === "__all__"}
                   onClick={() => setSelectedAcct("__all__")}
                 >
-                  全部合计 ({totalCu.toFixed(1)} CU)
+                  {t("resources.cuAllTotal", { cu: totalCu.toFixed(1) })}
                 </button>
                 {accts
                   .filter((a) => Number(a.balance_cu ?? a.balance ?? 0) > 0)
@@ -533,10 +537,10 @@ function ColabBlock({
                 <table>
                   <thead>
                     <tr>
-                      <th>卡型</th>
-                      <th>规格</th>
-                      <th className="num">约 CU / h</th>
-                      <th className="num">约可用时长</th>
+                      <th>{t("resources.cuColCard")}</th>
+                      <th>{t("resources.cuColSpec")}</th>
+                      <th className="num">{t("resources.cuColRate")}</th>
+                      <th className="num">{t("resources.cuColHours")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -553,7 +557,7 @@ function ColabBlock({
                   </tbody>
                 </table>
               </div>
-              <span className="hint">按 Colab 常见消耗速率估算，实际速率会随 Google 动态计费略有浮动。</span>
+              <span className="hint">{t("resources.cuDisclaimer")}</span>
             </div>
           </div>
         </div>
@@ -571,6 +575,7 @@ function KaggleBlock({
   isAdmin: boolean;
   onNavigate: (tab: string) => void;
 }) {
+  const { t } = useI18n();
   const accts = p.accounts || [];
   const jobsBy: Record<string, number> = {};
   (p.active_jobs || []).forEach((j) => {
@@ -585,17 +590,17 @@ function KaggleBlock({
           <span className="g g-batch" />
           Kaggle
         </h3>
-        <span className="sub">{accts.length} 个账号</span>
+        <span className="sub">{t("resources.accountCount", { n: accts.length })}</span>
       </header>
       {accts.length === 0 ? (
         <div className="body">
           <div className="note">
-            没有可用的 Kaggle 账号
+            {t("resources.noKaggleAccounts")}
             {isAdmin && (
               <>
-                ，
+                {t("resources.emptySep")}
                 <button className="link" type="button" onClick={() => onNavigate("manage")}>
-                  去添加
+                  {t("resources.goAdd")}
                 </button>
               </>
             )}
@@ -607,10 +612,10 @@ function KaggleBlock({
             <table className="acct-tbl">
               <thead>
                 <tr>
-                  <th>账号</th>
-                  <th>GPU 时长</th>
-                  <th>TPU 时长</th>
-                  <th className="right">任务</th>
+                  <th>{t("resources.colAccount")}</th>
+                  <th>{t("resources.colGpuHours")}</th>
+                  <th>{t("resources.colTpuHours")}</th>
+                  <th className="right">{t("resources.colJobs")}</th>
                 </tr>
               </thead>
               <tbody>
@@ -640,8 +645,8 @@ function KaggleBlock({
                             </div>
                           </div>
                         ) : (
-                          <span className="mono dim" title="Kaggle 公开 API 暂不返回实时剩余小时，每周免费额度 30h">
-                            30h <span className="hint">/ 周</span>
+                          <span className="mono dim" title={t("resources.kaggleGpuHint")}>
+                            30h <span className="hint">{t("resources.perWeek")}</span>
                           </span>
                         )}
                       </td>
@@ -656,20 +661,20 @@ function KaggleBlock({
                             </div>
                           </div>
                         ) : (
-                          <span className="mono dim" title="Kaggle 公开 API 暂不返回实时剩余小时，每周免费额度 20h">
-                            20h <span className="hint">/ 周</span>
+                          <span className="mono dim" title={t("resources.kaggleTpuHint")}>
+                            20h <span className="hint">{t("resources.perWeek")}</span>
                           </span>
                         )}
                       </td>
                       <td className="right">
                         {jobsBy[a.name] ? (
-                          <span className="pill p-run">{jobsBy[a.name]} 个任务</span>
+                          <span className="pill p-run">{t("resources.jobCount", { n: jobsBy[a.name] })}</span>
                         ) : a.ok === false ? (
                           <span className="pill p-bad" title={a.error || ""}>
-                            异常
+                            {t("common.error")}
                           </span>
                         ) : (
-                          <span className="pill p-ok">就绪</span>
+                          <span className="pill p-ok">{t("common.ready")}</span>
                         )}
                       </td>
                     </tr>
@@ -692,33 +697,33 @@ function KaggleBlock({
                       {a.username && <span className="hint mono">{a.username}</span>}
                     </div>
                     {jobsBy[a.name] ? (
-                      <span className="pill p-run">{jobsBy[a.name]} 个任务</span>
+                      <span className="pill p-run">{t("resources.jobCount", { n: jobsBy[a.name] })}</span>
                     ) : a.ok === false ? (
                       <span className="pill p-bad" title={a.error || ""}>
-                        异常
+                        {t("common.error")}
                       </span>
                     ) : (
-                      <span className="pill p-ok">就绪</span>
+                      <span className="pill p-ok">{t("common.ready")}</span>
                     )}
                   </div>
                   <div className="m-meters">
                     <div className="m-meter-col">
                       <div className="m-top">
-                        <span className="hint">{gh ? "GPU 剩余" : "GPU"}</span>
+                        <span className="hint">{gh ? t("resources.gpuLeft") : "GPU"}</span>
                         {gh ? (
                           <span className="mono">
                             <b>{gh.left}h</b>
                             <span className="hint">/{gh.total}h</span>
                           </span>
                         ) : (
-                          <span className="mono dim">30h/周</span>
+                          <span className="mono dim">{t("resources.perWeekCompact", { hours: 30 })}</span>
                         )}
                       </div>
                       {gh && (
                         <div
                           className="meter"
                           role="progressbar"
-                          aria-label="GPU 剩余时长"
+                          aria-label={t("resources.gpuLeftAria")}
                           aria-valuenow={gh.left}
                           aria-valuemin={0}
                           aria-valuemax={gh.total}
@@ -729,21 +734,21 @@ function KaggleBlock({
                     </div>
                     <div className="m-meter-col">
                       <div className="m-top">
-                        <span className="hint">{th ? "TPU 剩余" : "TPU"}</span>
+                        <span className="hint">{th ? t("resources.tpuLeft") : "TPU"}</span>
                         {th ? (
                           <span className="mono">
                             <b>{th.left}h</b>
                             <span className="hint">/{th.total}h</span>
                           </span>
                         ) : (
-                          <span className="mono dim">20h/周</span>
+                          <span className="mono dim">{t("resources.perWeekCompact", { hours: 20 })}</span>
                         )}
                       </div>
                       {th && (
                         <div
                           className="meter"
                           role="progressbar"
-                          aria-label="TPU 剩余时长"
+                          aria-label={t("resources.tpuLeftAria")}
                           aria-valuenow={th.left}
                           aria-valuemin={0}
                           aria-valuemax={th.total}

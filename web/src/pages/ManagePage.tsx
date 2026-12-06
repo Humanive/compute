@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { KeysPanel } from "../components/KeysPanel";
+import { useI18n } from "../i18n-context";
 import type { ApiClient, ColabAccount, HostItem, KaggleAccount, Principal, ResourcesResponse } from "../types";
 
 const G: Record<string, string> = { ssh: "g-live", colab: "g-ondemand", kaggle: "g-batch" };
@@ -22,6 +23,7 @@ export function ManagePage({
   invalidateCaches: () => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
+  const { t } = useI18n();
   const hosts = cache?.hosts || [];
   const colab = cache?.colab || [];
   const kaggle = cache?.kaggle || [];
@@ -62,10 +64,10 @@ export function ManagePage({
   }, [api]);
 
   async function removeHost(id: string) {
-    if (!window.confirm(`移除 ${id}？`)) return;
+    if (!window.confirm(t("manage.confirmRemoveHost", { id }))) return;
     try {
       await api.call("DELETE", "/v1/hosts/" + encodeURIComponent(id));
-      toast("已移除 " + id);
+      toast(t("manage.removed", { id }));
       invalidateCaches();
       await load(false);
     } catch (e) {
@@ -78,7 +80,7 @@ export function ManagePage({
   const rows = [
     ...hosts.map((x) => {
       const p = live(x.provider);
-      const ownerLabel = x.members?.length ? `共享 (${x.members.join(", ")})` : x.owner || "—";
+      const ownerLabel = x.members?.length ? t("manage.shared", { members: x.members.join(", ") }) : x.owner || "—";
       return {
         key: "ssh:" + x.id,
         k: "ssh" as const,
@@ -99,8 +101,8 @@ export function ManagePage({
       detail: `${x.balance_cu ?? x.balance ?? "-"} CU${x.eligible_gpus?.length ? " · " + x.eligible_gpus.join(" / ") : ""}`,
       ok: x.ok !== false,
       err: x.error,
-      owner: x.owner || "管理员",
-      extra: x.active ? `${x.active} 会话` : "",
+      owner: x.owner || t("role.admin"),
+      extra: x.active ? t("manage.sessionsCount", { n: x.active }) : "",
       canManage: x.can_manage ?? isAdmin,
       rmId: null as string | null,
     })),
@@ -118,7 +120,7 @@ export function ManagePage({
         detail: parts.join(" · "),
         ok: x.ok !== false,
         err: x.error,
-        owner: x.owner || "管理员",
+        owner: x.owner || t("role.admin"),
         extra: "",
         canManage: x.can_manage ?? isAdmin,
         rmId: null as string | null,
@@ -140,16 +142,16 @@ export function ManagePage({
   return (
     <>
       <div className="head">
-        <h2>管理</h2>
+        <h2>{t("manage.title")}</h2>
         <div className="acts">
           {subTab === "resources" && (
             <>
               <button className="btn ghost sm" type="button" disabled={refreshing} onClick={() => void load(true)}>
                 {refreshing && <span className="spin" />}
-                检查状态
+                {t("manage.checkStatus")}
               </button>
               <button className="btn sm" type="button" onClick={() => setShowAdd(true)}>
-                添加资源
+                {t("manage.addResource")}
               </button>
             </>
           )}
@@ -158,14 +160,14 @@ export function ManagePage({
 
       {isAdmin && (
         <div className="manage-bar">
-          <div className="seg" role="tablist" aria-label="管理分类">
+          <div className="seg" role="tablist" aria-label={t("manage.sectionAria")}>
             <button
               type="button"
               role="tab"
               aria-pressed={subTab === "resources"}
               onClick={() => setSubTab("resources")}
             >
-              资源与账号 <span className="n">{rows.length}</span>
+              {t("manage.tabResources")} <span className="n">{rows.length}</span>
             </button>
             <button
               type="button"
@@ -173,7 +175,7 @@ export function ManagePage({
               aria-pressed={subTab === "users"}
               onClick={() => setSubTab("users")}
             >
-              用户与 Key
+              {t("manage.tabUsers")}
             </button>
           </div>
         </div>
@@ -184,10 +186,10 @@ export function ManagePage({
       ) : (
         <div className="block">
           <header>
-            <div className="seg" role="group" aria-label="类型筛选">
+            <div className="seg" role="group" aria-label={t("manage.kindFilterAria")}>
               {(
                 [
-                  ["all", "全部", rows.length],
+                  ["all", t("common.all"), rows.length],
                   ["ssh", "SSH", hosts.length],
                   ["colab", "Colab", colab.length],
                   ["kaggle", "Kaggle", kaggle.length],
@@ -207,7 +209,7 @@ export function ManagePage({
               className="in manage-search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索名称 / 所有者 / 详情…"
+              placeholder={t("manage.searchPlaceholder")}
             />
           </header>
           {loading ? (
@@ -222,13 +224,13 @@ export function ManagePage({
             <div className="empty">
               {rows.length === 0 ? (
                 <>
-                  还没有资源 ·{" "}
+                  {t("manage.emptyNoResources")} ·{" "}
                   <button className="link" type="button" onClick={() => setShowAdd(true)}>
-                    添加
+                    {t("common.add")}
                   </button>
                 </>
               ) : (
-                "没有匹配的资源"
+                t("manage.emptyNoMatch")
               )}
             </div>
           ) : (
@@ -237,11 +239,11 @@ export function ManagePage({
                 <table>
                   <thead>
                     <tr>
-                      <th>类型</th>
-                      <th>名称</th>
-                      <th>详情</th>
-                      <th>状态</th>
-                      <th>所有者</th>
+                      <th>{t("manage.colType")}</th>
+                      <th>{t("manage.colName")}</th>
+                      <th>{t("manage.colDetail")}</th>
+                      <th>{t("manage.colStatus")}</th>
+                      <th>{t("manage.colOwner")}</th>
                       <th />
                     </tr>
                   </thead>
@@ -261,10 +263,10 @@ export function ManagePage({
                         {r.ok === null ? (
                           <span className="hint">—</span>
                         ) : r.ok ? (
-                          <span className="pill p-ok">正常</span>
+                          <span className="pill p-ok">{t("common.normal")}</span>
                         ) : (
                           <span className="pill p-bad" title={r.err || ""}>
-                            异常
+                            {t("common.error")}
                           </span>
                         )}
                       </td>
@@ -275,7 +277,7 @@ export function ManagePage({
                       <td className="right">
                         {r.canManage && r.rmId && (
                           <button className="btn sm danger" type="button" onClick={() => void removeHost(r.rmId!)}>
-                            移除
+                            {t("manage.remove")}
                           </button>
                         )}
                         {r.canManage && (r.k === "colab" || r.k === "kaggle") && (
@@ -284,7 +286,7 @@ export function ManagePage({
                             type="button"
                             onClick={() => setReloginTarget({ kind: r.k as "colab" | "kaggle", account: r.name })}
                           >
-                            管理
+                            {t("manage.manageBtn")}
                           </button>
                         )}
                       </td>
@@ -307,10 +309,10 @@ export function ManagePage({
                     {r.ok === null ? (
                       <span className="hint">—</span>
                     ) : r.ok ? (
-                      <span className="pill p-ok">正常</span>
+                      <span className="pill p-ok">{t("common.normal")}</span>
                     ) : (
                       <span className="pill p-bad" title={r.err || ""}>
-                        异常
+                        {t("common.error")}
                       </span>
                     )}
                   </div>
@@ -323,7 +325,7 @@ export function ManagePage({
                     <div>
                       {r.canManage && r.rmId && (
                         <button className="btn sm danger" type="button" onClick={() => void removeHost(r.rmId!)}>
-                          移除
+                          {t("manage.remove")}
                         </button>
                       )}
                       {r.canManage && (r.k === "colab" || r.k === "kaggle") && (
@@ -332,7 +334,7 @@ export function ManagePage({
                           type="button"
                           onClick={() => setReloginTarget({ kind: r.k as "colab" | "kaggle", account: r.name })}
                         >
-                          管理
+                          {t("manage.manageBtn")}
                         </button>
                       )}
                     </div>
@@ -383,6 +385,7 @@ function AddModal({
   onDone: (msg: string) => void;
   toast: (msg: string, bad?: boolean) => void;
 }) {
+  const { t } = useI18n();
   const [kind, setKind] = useState<"ssh" | "colab" | "kaggle">(relogin?.kind || "ssh");
   const [busy, setBusy] = useState(false);
   const backdropDown = useRef(false);
@@ -417,7 +420,7 @@ function AddModal({
       await api.call("PATCH", `/v1/accounts/${relogin.kind}/${encodeURIComponent(relogin.account)}`, {
         new_name: next,
       });
-      onDone(`已将 ${relogin.account} 重命名为 ${next}`);
+      onDone(t("manage.renamed", { from: relogin.account, to: next }));
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -427,13 +430,13 @@ function AddModal({
 
   async function handleDeleteAccount() {
     if (!relogin) return;
-    if (!window.confirm(`确定删除 ${LABEL[relogin.kind]} 账号「${relogin.account}」？删除后需要重新登录才能使用。`)) {
+    if (!window.confirm(t("manage.confirmDeleteAccount", { kind: LABEL[relogin.kind], account: relogin.account }))) {
       return;
     }
     setBusy(true);
     try {
       await api.call("DELETE", `/v1/accounts/${relogin.kind}/${encodeURIComponent(relogin.account)}`);
-      onDone(`已删除 ${relogin.account}`);
+      onDone(t("manage.deletedAccount", { account: relogin.account }));
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -446,15 +449,15 @@ function AddModal({
       const text = await file.text();
       const parsed = JSON.parse(text) as { username?: string; key?: string };
       if (!parsed.username || !parsed.key) {
-        toast("kaggle.json 缺少 username 或 key 字段", true);
+        toast(t("manage.kaggleJsonMissingFields"), true);
         return;
       }
       setKgUser(parsed.username);
       setKgKey(parsed.key);
       if (!kgName.trim()) setKgName(parsed.username.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 24) || "main");
-      toast("已从 kaggle.json 自动填充凭据");
+      toast(t("manage.kaggleJsonLoaded"));
     } catch {
-      toast("无法解析 kaggle.json，请确认文件内容是合法 JSON", true);
+      toast(t("manage.kaggleJsonInvalid"), true);
     }
   }
 
@@ -474,7 +477,7 @@ function AddModal({
       if (sshDesc.trim()) body.description = sshDesc.trim();
       if (sshOwner.trim()) body.owner = sshOwner.trim();
       await api.call("POST", "/v1/hosts", body);
-      onDone("已添加 " + body.id);
+      onDone(t("manage.added", { id: body.id }));
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -508,7 +511,7 @@ function AddModal({
         state: cbState,
         code: cbCode.trim(),
       });
-      onDone("已添加 " + cbName.trim());
+      onDone(t("manage.added", { id: cbName.trim() }));
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -525,7 +528,7 @@ function AddModal({
         username: kgUser.trim(),
         key: kgKey.trim(),
       });
-      onDone("已添加 " + (r.account || kgName.trim()));
+      onDone(t("manage.added", { id: r.account || kgName.trim() }));
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
     } finally {
@@ -550,9 +553,9 @@ function AddModal({
         <header>
           <h3 id="addModalTitle">
             {relogin && <span className={`g ${G[relogin.kind]}`} />}
-            {relogin ? `管理 ${relogin.account}` : "添加资源"}
+            {relogin ? t("manage.manageAccountTitle", { account: relogin.account }) : t("manage.addResource")}
           </h3>
-          <button className="btn sm ghost" type="button" aria-label="关闭" onClick={onClose}>
+          <button className="btn sm ghost" type="button" aria-label={t("common.close")} onClick={onClose}>
             ✕
           </button>
         </header>
@@ -560,7 +563,7 @@ function AddModal({
         {relogin && (
           <div className="form" style={{ paddingBottom: 14, borderBottom: "1px var(--sep) var(--rule-2)" }}>
             <label className="f">
-              账号名称（改名）
+              {t("manage.renameLabel")}
               <div style={{ display: "flex", gap: 8 }}>
                 <input
                   className="in"
@@ -575,17 +578,17 @@ function AddModal({
                   disabled={busy || !renameVal.trim() || renameVal.trim() === relogin.account}
                   onClick={() => void handleRename()}
                 >
-                  改名
+                  {t("manage.renameBtn")}
                 </button>
               </div>
             </label>
           </div>
         )}
         {!relogin && (
-          <div className="seg seg-grid-3" role="group" aria-label="类型">
+          <div className="seg seg-grid-3" role="group" aria-label={t("manage.typeAria")}>
             <button type="button" aria-pressed={kind === "ssh"} onClick={() => setKind("ssh")}>
               <span className="g g-live" />
-              SSH 主机
+              {t("manage.sshHost")}
             </button>
             <button type="button" aria-pressed={kind === "colab"} onClick={() => setKind("colab")}>
               <span className="g g-ondemand" />
@@ -601,25 +604,25 @@ function AddModal({
         {kind === "ssh" && (
           <form className="form" onSubmit={(e) => void submitSsh(e)}>
             <label className="f">
-              名称
+              {t("manage.colName")}
               <input className="in" required pattern="[A-Za-z0-9_-]+" value={sshId} onChange={(e) => setSshId(e.target.value)} placeholder="gpu-box" />
             </label>
             <label className="f">
-              SSH 地址
-              <input className="in mono" required value={sshHost} onChange={(e) => setSshHost(e.target.value)} placeholder="user@10.0.0.5 或 ~/.ssh/config 别名" />
+              {t("manage.sshAddress")}
+              <input className="in mono" required value={sshHost} onChange={(e) => setSshHost(e.target.value)} placeholder={t("manage.sshAddressPlaceholder")} />
             </label>
             <label className="f">
-              说明
-              <input className="in" value={sshDesc} onChange={(e) => setSshDesc(e.target.value)} placeholder="可选" />
+              {t("manage.sshDesc")}
+              <input className="in" value={sshDesc} onChange={(e) => setSshDesc(e.target.value)} placeholder={t("common.optional")} />
             </label>
             <label className="f">
-              所有者
+              {t("manage.colOwner")}
               <input className="in" value={sshOwner} onChange={(e) => setSshOwner(e.target.value)} placeholder={me.user} />
             </label>
             <div className="actrow">
               <button className="btn" type="submit" disabled={busy}>
                 {busy && <span className="spin" />}
-                {relogin ? "更新凭据" : "添加"}
+                {relogin ? t("manage.updateCredentials") : t("common.add")}
               </button>
               {relogin && (
                 <button
@@ -629,44 +632,37 @@ function AddModal({
                   style={{ marginLeft: "auto" }}
                   onClick={() => void handleDeleteAccount()}
                 >
-                  删除账号
+                  {t("manage.deleteAccountBtn")}
                 </button>
               )}
             </div>
           </form>
         )}
-        {relogin && kind === "colab" && (
-          <div style={{ paddingTop: 12, borderTop: "1px var(--sep) var(--rule-2)", display: "flex", justifyContent: "flex-end" }}>
-            <button className="btn danger sm" type="button" disabled={busy} onClick={() => void handleDeleteAccount()}>
-              删除账号
-            </button>
-          </div>
-        )}
 
         {kind === "colab" && (
           <div className="form">
             <label className="f">
-              名称
+              {t("manage.colName")}
               <input className="in" pattern="[A-Za-z0-9_-]+" value={cbName} onChange={(e) => setCbName(e.target.value)} placeholder="ultra3" />
             </label>
             <div>
               <button className="btn" type="button" disabled={busy} onClick={() => void startColab()}>
                 {busy && <span className="spin" />}
-                用 Google 登录
+                {t("manage.colabGoogleLogin")}
               </button>
             </div>
             {cbUrl && (
               <div className="form">
                 <label className="f">
-                  授权码
-                  <input className="in mono" value={cbCode} onChange={(e) => setCbCode(e.target.value)} placeholder="粘贴 Google 页面上的授权码" />
+                  {t("manage.colabAuthCode")}
+                  <input className="in mono" value={cbCode} onChange={(e) => setCbCode(e.target.value)} placeholder={t("manage.colabAuthCodePlaceholder")} />
                 </label>
                 <div className="actrow">
                   <button className="btn" type="button" disabled={busy} onClick={() => void completeColab()}>
-                    完成
+                    {t("common.done")}
                   </button>
                   <a className="hint" href={cbUrl} target="_blank" rel="noopener noreferrer">
-                    重新打开授权页
+                    {t("manage.colabReopenAuth")}
                   </a>
                 </div>
               </div>
@@ -683,9 +679,9 @@ function AddModal({
                 target="_blank"
                 rel="noopener noreferrer"
               >
-                打开 Kaggle API 设置页 ↗
+                {t("manage.kaggleOpenApiSettings")}
               </a>
-              <span className="hint">点击 Create New Token 下载 kaggle.json</span>
+              <span className="hint">{t("manage.kaggleCreateTokenHint")}</span>
             </div>
             <label
               className={`dropzone${kgDrag ? " over" : ""}`}
@@ -711,24 +707,24 @@ function AddModal({
                   e.target.value = "";
                 }}
               />
-              点击选择或拖拽 <code>kaggle.json</code> 到此处自动填充
+              {t("manage.kaggleDropPrefix")} <code>kaggle.json</code> {t("manage.kaggleDropSuffix")}
             </label>
             <label className="f">
-              名称
+              {t("manage.colName")}
               <input className="in" required pattern="[A-Za-z0-9_-]+" value={kgName} onChange={(e) => setKgName(e.target.value)} placeholder="main" />
             </label>
             <label className="f">
-              Kaggle 用户名
+              {t("manage.kaggleUsername")}
               <input className="in" required value={kgUser} onChange={(e) => setKgUser(e.target.value)} />
             </label>
             <label className="f">
-              API key
+              {t("manage.kaggleApiKey")}
               <input className="in mono" type="password" required spellCheck={false} value={kgKey} onChange={(e) => setKgKey(e.target.value)} />
             </label>
             <div className="actrow">
               <button className="btn" type="submit" disabled={busy}>
                 {busy && <span className="spin" />}
-                {relogin ? "更新凭据" : "添加"}
+                {relogin ? t("manage.updateCredentials") : t("common.add")}
               </button>
               {relogin && (
                 <button
@@ -738,7 +734,7 @@ function AddModal({
                   style={{ marginLeft: "auto" }}
                   onClick={() => void handleDeleteAccount()}
                 >
-                  删除账号
+                  {t("manage.deleteAccountBtn")}
                 </button>
               )}
             </div>
@@ -747,7 +743,7 @@ function AddModal({
         {relogin && kind === "colab" && (
           <div style={{ paddingTop: 12, borderTop: "1px var(--sep) var(--rule-2)", display: "flex", justifyContent: "flex-end" }}>
             <button className="btn danger sm" type="button" disabled={busy} onClick={() => void handleDeleteAccount()}>
-              删除账号
+              {t("manage.deleteAccountBtn")}
             </button>
           </div>
         )}

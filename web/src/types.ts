@@ -1,3 +1,5 @@
+import { formatAgo, type Lang } from "./i18n";
+
 export interface Principal {
   key_id: string;
   user: string;
@@ -181,11 +183,6 @@ export function gb(mb?: number | null): string {
   return ((Number(mb) || 0) / 1024).toFixed(1);
 }
 
-export function ago(iso?: string | null): string {
-  if (!iso) return "";
-  const s = Math.round((Date.now() - new Date(iso).getTime()) / 1000);
-  if (s < 60) return "刚刚";
-  if (s < 3600) return `${Math.round(s / 60)} 分钟前`;
-  if (s < 86400) return `${Math.round(s / 3600)} 小时前`;
-  return new Date(iso).toLocaleDateString();
+export function ago(iso?: string | null, lang: Lang = "zh"): string {
+  return formatAgo(iso, lang);
 }

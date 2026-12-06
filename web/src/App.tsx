@@ -4,6 +4,7 @@ import {
   IconConnect,
   IconFeedback,
   IconJobs,
+  IconLang,
   IconLogout,
   IconManage,
   IconResources,
@@ -12,6 +13,8 @@ import {
   Logo,
 } from "./components/Icons";
 import { DEMO_ME } from "./demo";
+import { LANGS, type MessageKey } from "./i18n";
+import { useI18n } from "./i18n-context";
 import { ConnectPage } from "./pages/ConnectPage";
 import { FeedbackPage } from "./pages/FeedbackPage";
 import { JobsPage } from "./pages/JobsPage";
@@ -23,10 +26,10 @@ import { store, type ColabAccount, type ComputeListResponse, type FeedbackItem, 
 type Theme = "paper" | "dark" | "sketch";
 type Tab = "resources" | "jobs" | "feedback" | "connect" | "manage";
 
-const THEMES: Array<{ id: Theme; label: string }> = [
-  { id: "paper", label: "浅色" },
-  { id: "dark", label: "深色" },
-  { id: "sketch", label: "手绘" },
+const THEMES: Array<{ id: Theme; labelKey: MessageKey }> = [
+  { id: "paper", labelKey: "theme.paper" },
+  { id: "dark", labelKey: "theme.dark" },
+  { id: "sketch", labelKey: "theme.sketch" },
 ];
 
 function parseTab(): Tab {
@@ -38,6 +41,7 @@ function parseTab(): Tab {
 }
 
 export function App() {
+  const { lang, setLang, toggleLang, t } = useI18n();
   const [theme, setThemeState] = useState<Theme>(
     () => (document.documentElement.dataset.theme as Theme) || "paper"
   );
@@ -235,6 +239,9 @@ export function App() {
 
   const effectiveTab: Tab = tab;
 
+  const currentThemeLabel = t(THEMES.find((item) => item.id === theme)?.labelKey || "theme.paper");
+  const currentLangLabel = LANGS.find((item) => item.id === lang)?.label || lang;
+
   if (booting) {
     return (
       <section className="login-page">
@@ -276,24 +283,33 @@ export function App() {
               />
             </label>
             <label className="check">
-              <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> 记住我
+              <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} /> {t("login.remember")}
             </label>
             {loginErr && <div className="err">{loginErr}</div>}
             <button className="btn" type="submit" disabled={loginBusy}>
               {loginBusy && <span className="spin" />}
-              登录
+              {t("login.submit")}
             </button>
           </form>
           <div className="login-alt">
             <button className="link" type="button" onClick={enterDemo}>
-              用演示数据试试
+              {t("login.tryDemo")}
             </button>
-            <div className="seg theme" role="group" aria-label="主题">
-              {THEMES.map((t) => (
-                <button key={t.id} type="button" aria-pressed={theme === t.id} onClick={() => setTheme(t.id)}>
-                  {t.label}
-                </button>
-              ))}
+            <div className="login-prefs">
+              <div className="seg lang" role="group" aria-label={t("lang.label")}>
+                {LANGS.map((l) => (
+                  <button key={l.id} type="button" aria-pressed={lang === l.id} onClick={() => setLang(l.id)}>
+                    {l.label}
+                  </button>
+                ))}
+              </div>
+              <div className="seg theme" role="group" aria-label={t("theme.label")}>
+                {THEMES.map((item) => (
+                  <button key={item.id} type="button" aria-pressed={theme === item.id} onClick={() => setTheme(item.id)}>
+                    {t(item.labelKey)}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
         </div>
@@ -312,8 +328,8 @@ export function App() {
           <button
             className="icon-btn side-toggle"
             type="button"
-            aria-label={collapsed ? "展开侧边栏" : "收起侧边栏"}
-            title={collapsed ? "展开侧边栏" : "收起侧边栏"}
+            aria-label={collapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")}
+            title={collapsed ? t("nav.expandSidebar") : t("nav.collapseSidebar")}
             aria-expanded={!collapsed}
             onClick={toggleSide}
           >
@@ -321,43 +337,61 @@ export function App() {
           </button>
         </div>
 
-        <nav className="nav" aria-label="主导航">
-          <a href="#/resources" title="资源" aria-current={effectiveTab === "resources" ? "page" : undefined}>
+        <nav className="nav" aria-label={t("nav.aria")}>
+          <a href="#/resources" title={t("nav.resources")} aria-current={effectiveTab === "resources" ? "page" : undefined}>
             <IconResources />
-            <span className="lbl">资源</span>
+            <span className="lbl">{t("nav.resources")}</span>
           </a>
-          <a href="#/jobs" title="任务" aria-current={effectiveTab === "jobs" ? "page" : undefined}>
+          <a href="#/jobs" title={t("nav.jobs")} aria-current={effectiveTab === "jobs" ? "page" : undefined}>
             <IconJobs />
-            <span className="lbl">任务</span>
+            <span className="lbl">{t("nav.jobs")}</span>
             {activeJobCount > 0 && <span className="count">{activeJobCount}</span>}
           </a>
-          <a href="#/feedback" title="反馈" aria-current={effectiveTab === "feedback" ? "page" : undefined}>
+          <a href="#/feedback" title={t("nav.feedback")} aria-current={effectiveTab === "feedback" ? "page" : undefined}>
             <IconFeedback />
-            <span className="lbl">反馈</span>
+            <span className="lbl">{t("nav.feedback")}</span>
           </a>
-          <a href="#/connect" title="接入" aria-current={effectiveTab === "connect" ? "page" : undefined}>
+          <a href="#/connect" title={t("nav.connect")} aria-current={effectiveTab === "connect" ? "page" : undefined}>
             <IconConnect />
-            <span className="lbl">接入</span>
+            <span className="lbl">{t("nav.connect")}</span>
           </a>
-          <a href="#/manage" title="管理" aria-current={effectiveTab === "manage" ? "page" : undefined}>
+          <a href="#/manage" title={t("nav.manage")} aria-current={effectiveTab === "manage" ? "page" : undefined}>
             <IconManage />
-            <span className="lbl">管理</span>
+            <span className="lbl">{t("nav.manage")}</span>
           </a>
         </nav>
 
         <div className="side-foot">
-          <div className="seg theme" role="group" aria-label="主题">
-            {THEMES.map((t) => (
-              <button key={t.id} type="button" aria-pressed={theme === t.id} onClick={() => setTheme(t.id)}>
-                {t.label}
-              </button>
-            ))}
+          <div className="side-prefs">
+            <div className="seg lang" role="group" aria-label={t("lang.label")}>
+              {LANGS.map((l) => (
+                <button key={l.id} type="button" aria-pressed={lang === l.id} onClick={() => setLang(l.id)}>
+                  {l.label}
+                </button>
+              ))}
+            </div>
+            <div className="seg theme" role="group" aria-label={t("theme.label")}>
+              {THEMES.map((item) => (
+                <button key={item.id} type="button" aria-pressed={theme === item.id} onClick={() => setTheme(item.id)}>
+                  {t(item.labelKey)}
+                </button>
+              ))}
+            </div>
           </div>
+          <button
+            className="icon-btn lang-cycle"
+            type="button"
+            aria-label={t("lang.switch", { lang: currentLangLabel })}
+            title={t("lang.switch", { lang: currentLangLabel })}
+            onClick={toggleLang}
+          >
+            <IconLang />
+          </button>
           <button
             className="icon-btn theme-cycle"
             type="button"
-            aria-label={`切换主题（当前：${THEMES.find((t) => t.id === theme)?.label || theme}）`}
-            title={`切换主题（当前：${THEMES.find((t) => t.id === theme)?.label || theme}）`}
+            aria-label={t("theme.cycle", { theme: currentThemeLabel })}
+            title={t("theme.cycle", { theme: currentThemeLabel })}
             onClick={cycleTheme}
           >
             <IconTheme />
@@ -369,12 +403,12 @@ export function App() {
             <div className="who-t">
               <div className="who-l">
                 <span className="nm">{me.user}</span>
-                <span className="role">{isAdmin ? "管理员" : "成员"}</span>
-                {demo && <span className="demo-tag">演示</span>}
+                <span className="role">{isAdmin ? t("role.admin") : t("role.member")}</span>
+                {demo && <span className="demo-tag">{t("common.demo")}</span>}
               </div>
               {!demo && <div className="gw">{base.replace(/^https?:\/\//, "")}</div>}
             </div>
-            <button className="icon-btn" type="button" aria-label="退出登录" title="退出登录" onClick={logout}>
+            <button className="icon-btn" type="button" aria-label={t("common.logout")} title={t("common.logout")} onClick={logout}>
               <IconLogout />
             </button>
           </div>

@@ -11,8 +11,19 @@
     <script>
       try {
         document.documentElement.dataset.theme = localStorage.getItem("compute.theme") || "paper";
+        var savedLang = localStorage.getItem("compute.lang");
+        var lang =
+          savedLang === "ja" || savedLang === "zh"
+            ? savedLang
+            : (navigator.language || "").toLowerCase().startsWith("ja")
+              ? "ja"
+              : "zh";
+        document.documentElement.dataset.lang = lang;
+        document.documentElement.lang = lang === "ja" ? "ja" : "zh-CN";
       } catch {
         document.documentElement.dataset.theme = "paper";
+        document.documentElement.dataset.lang = "zh";
+        document.documentElement.lang = "zh-CN";
       }
     </script>
   </head>

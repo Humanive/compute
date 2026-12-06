@@ -847,7 +847,9 @@ process.exit(1);
 
 test("FeedbackPage keeps UI copy concise without verbose implementation hints", () => {
   const feedbackPagePath = fileURLToPath(new URL("../../web/src/pages/FeedbackPage.tsx", import.meta.url));
+  const i18nPath = fileURLToPath(new URL("../../web/src/i18n.ts", import.meta.url));
   const source = fs.readFileSync(feedbackPagePath, "utf8");
+  const i18nSrc = fs.readFileSync(i18nPath, "utf8");
 
   // Verbose / internal implementation explanations removed
   for (const noisy of [
@@ -858,19 +860,28 @@ test("FeedbackPage keeps UI copy concise without verbose implementation hints", 
     "提交到 GitHub Issue",
   ]) {
     assert.equal(source.includes(noisy), false, `expected FeedbackPage not to contain verbose hint: ${noisy}`);
+    assert.equal(i18nSrc.includes(noisy), false, `expected i18n not to contain verbose hint: ${noisy}`);
   }
 
-  // Concise labels and core UX affordances preserved
+  // Concise localized labels and core UX affordances preserved
   for (const expected of [
-    "提交反馈",
-    "标题",
-    "描述",
-    "日志 / 上下文",
-    "点击上传、拖拽或粘贴截图",
+    't("feedback.submitHeading")',
+    't("feedback.fieldTitle")',
+    't("feedback.fieldBody")',
+    't("feedback.fieldContext")',
+    't("feedback.dropzone")',
     "onPaste={handlePaste}",
-    'aria-label="反馈类型"',
+    'aria-label={t("feedback.typeAria")}',
   ]) {
     assert.equal(source.includes(expected), true, `expected FeedbackPage to preserve UX element: ${expected}`);
+  }
+  for (const expectedCopy of [
+    "提交反馈",
+    "点击上传、拖拽或粘贴截图",
+    "フィードバックを送信",
+    "クリック・ドラッグ＆ドロップ・貼り付けで画像を追加",
+  ]) {
+    assert.equal(i18nSrc.includes(expectedCopy), true, `expected i18n to include concise copy: ${expectedCopy}`);
   }
 });
 
@@ -962,10 +973,10 @@ test("ManagePage renders SSH/Colab/Kaggle add and relogin dialogs as a centered 
     'aria-modal="true"',
     'e.key === "Escape"',
     "backdropDown.current",
-    "SSH 主机",
+    't("manage.sshHost")',
     "Colab",
     "Kaggle",
-    "重新登录",
+    't("manage.confirmDeleteAccount"',
   ]) {
     assert.equal(source.includes(expected), true, `expected ManagePage to include: ${expected}`);
   }
@@ -1122,11 +1133,11 @@ test("Mobile Kaggle card renders GPU/TPU remaining hours and progress bars clean
   for (const snippet of [
     'className="m-meters"',
     'className="m-meter-col"',
-    "GPU 剩余",
-    "TPU 剩余",
+    't("resources.gpuLeft")',
+    't("resources.tpuLeft")',
     'role="progressbar"',
-    'aria-label="GPU 剩余时长"',
-    'aria-label="TPU 剩余时长"',
+    'aria-label={t("resources.gpuLeftAria")}',
+    'aria-label={t("resources.tpuLeftAria")}',
   ]) {
     assert.equal(resourcesSrc.includes(snippet), true, `expected ResourcesPage to include: ${snippet}`);
   }
@@ -2671,4 +2682,146 @@ test("CLI --version and --help report package metadata without requiring gateway
   const help = await execFileAsync("node", [cliPath, "--help"]);
   assert.match(help.stderr, /compute — personal compute gateway/);
   assert.match(help.stderr, /--version/);
+});
+
+test("Web console i18n provides complete Japanese (ja) and Chinese (zh) localization with zero hardcoded CJK in components", async () => {
+  const ts = await import("typescript");
+  const webRoot = fileURLToPath(new URL("../../web", import.meta.url));
+  const i18nSrc = fs.readFileSync(path.join(webRoot, "src/i18n.ts"), "utf8");
+  const onboardingSrc = fs.readFileSync(path.join(webRoot, "src/onboarding.ts"), "utf8");
+  const indexHtml = fs.readFileSync(path.join(webRoot, "index.html"), "utf8");
+  const css = fs.readFileSync(path.join(webRoot, "src/styles.css"), "utf8");
+
+  // Transpile pure TS modules to temp .mjs so we can execute real assertions on Node >= 20
+  const tmpDir = mkTmpDir();
+  try {
+    const i18nJs = ts.transpileModule(i18nSrc, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const onboardingJs = ts.transpileModule(onboardingSrc, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const i18nFile = path.join(tmpDir, "i18n.mjs");
+    const onboardingFile = path.join(tmpDir, "onboarding.mjs");
+    fs.writeFileSync(i18nFile, i18nJs);
+    fs.writeFileSync(onboardingFile, onboardingJs);
+
+    const i18nMod = (await import(`file://${i18nFile}`)) as {
+      LANGS: Array<{ id: string; label: string; htmlLang: string }>;
+      ZH_MESSAGES: Record<string, string>;
+      JA_MESSAGES: Record<string, string>;
+      detectLang: (saved?: string | null, browserLang?: string | null) => string;
+      htmlLangFor: (lang: string) => string;
+      translate: (lang: string, key: string, vars?: Record<string, string | number>) => string;
+      formatAgo: (iso?: string | null, lang?: string, nowMs?: number) => string;
+    };
+    const onboardingMod = (await import(`file://${onboardingFile}`)) as {
+      buildOnboardingMarkdown: (opts: {
+        baseUrl: string;
+        user: string;
+        role: string;
+        token: string;
+        lang?: string;
+      }) => string;
+    };
+
+    // 1. Supported language list includes zh and ja
+    assert.deepEqual(
+      i18nMod.LANGS.map((l) => l.id),
+      ["zh", "ja"]
+    );
+    assert.equal(i18nMod.LANGS.find((l) => l.id === "ja")?.label, "日本語");
+    assert.equal(i18nMod.htmlLangFor("ja"), "ja");
+    assert.equal(i18nMod.htmlLangFor("zh"), "zh-CN");
+
+    // 2. Complete key parity & placeholder parity between zh and ja
+    const zhKeys = Object.keys(i18nMod.ZH_MESSAGES).sort();
+    const jaKeys = Object.keys(i18nMod.JA_MESSAGES).sort();
+    assert.deepEqual(jaKeys, zhKeys, "expected JA_MESSAGES and ZH_MESSAGES to have identical key sets");
+    assert.ok(zhKeys.length > 120, "expected full web UI dictionary coverage");
+
+    const extractPlaceholders = (s: string) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
+    for (const k of zhKeys) {
+      const zhVal = i18nMod.ZH_MESSAGES[k];
+      const jaVal = i18nMod.JA_MESSAGES[k];
+      assert.ok(zhVal.trim().length > 0, `empty zh message for ${k}`);
+      assert.ok(jaVal.trim().length > 0, `empty ja message for ${k}`);
+      assert.deepEqual(
+        extractPlaceholders(jaVal),
+        extractPlaceholders(zhVal),
+        `placeholder mismatch for key "${k}": zh=${zhVal} vs ja=${jaVal}`
+      );
+    }
+
+    // 3. Language detection and persistence fallback
+    assert.equal(i18nMod.detectLang("ja", "zh-CN"), "ja");
+    assert.equal(i18nMod.detectLang("zh", "ja-JP"), "zh");
+    assert.equal(i18nMod.detectLang(null, "ja-JP"), "ja");
+    assert.equal(i18nMod.detectLang(null, "ja"), "ja");
+    assert.equal(i18nMod.detectLang(null, "en-US"), "zh");
+    assert.equal(i18nMod.detectLang(null, "zh-CN"), "zh");
+
+    // 4. Translation interpolation and relative timestamps
+    assert.equal(i18nMod.translate("ja", "resources.sshFreeCount", { free: 2, total: 4 }), "2/4 空き");
+    assert.equal(i18nMod.translate("zh", "resources.sshFreeCount", { free: 2, total: 4 }), "2/4 空闲");
+    assert.equal(i18nMod.translate("ja", "jobs.confirmRelease", { session: "work1" }), "work1 を解放しますか？");
+
+    const nowMs = Date.UTC(2026, 11, 6, 12, 0, 0);
+    assert.equal(i18nMod.formatAgo(new Date(nowMs - 15_000).toISOString(), "ja", nowMs), "たった今");
+    assert.equal(i18nMod.formatAgo(new Date(nowMs - 5 * 60_000).toISOString(), "ja", nowMs), "5 分前");
+    assert.equal(i18nMod.formatAgo(new Date(nowMs - 2 * 3600_000).toISOString(), "ja", nowMs), "2 時間前");
+    assert.equal(i18nMod.formatAgo(new Date(nowMs - 15_000).toISOString(), "zh", nowMs), "刚刚");
+
+    // 5. Onboarding markdown supports Japanese and preserves connection details
+    const jaDoc = onboardingMod.buildOnboardingMarkdown({
+      baseUrl: "https://compute.example.com",
+      user: "taro",
+      role: "user",
+      token: "cgw_testtoken123",
+      lang: "ja",
+    });
+    assert.match(jaDoc, /# Compute Gateway 接続ガイド（taro）/);
+    assert.match(jaDoc, /https:\/\/compute\.example\.com\/mcp/);
+    assert.match(jaDoc, /Bearer cgw_testtoken123/);
+    assert.match(jaDoc, /## 4\. よく使うコマンド一覧/);
+
+    const zhDoc = onboardingMod.buildOnboardingMarkdown({
+      baseUrl: "https://compute.example.com",
+      user: "taro",
+      role: "user",
+      token: "cgw_testtoken123",
+      lang: "zh",
+    });
+    assert.match(zhDoc, /# Compute Gateway 接入指南（taro）/);
+
+    // 6. HTML pre-hydration lang + CSS Japanese font & language switcher rules
+    assert.equal(indexHtml.includes('localStorage.getItem("compute.lang")'), true);
+    assert.equal(indexHtml.includes("document.documentElement.dataset.lang"), true);
+    assert.equal(css.includes(':root[data-lang="ja"]'), true);
+    assert.equal(css.includes(".side-foot .seg.lang"), true);
+    assert.equal(css.includes(".lang-cycle"), true);
+
+    // 7. No hardcoded CJK UI strings remain in React views or API client
+    const uiFiles = [
+      "src/App.tsx",
+      "src/api.ts",
+      "src/demo.ts",
+      "src/components/KeysPanel.tsx",
+      "src/pages/ResourcesPage.tsx",
+      "src/pages/JobsPage.tsx",
+      "src/pages/FeedbackPage.tsx",
+      "src/pages/ConnectPage.tsx",
+      "src/pages/ManagePage.tsx",
+    ];
+    for (const rel of uiFiles) {
+      const content = fs.readFileSync(path.join(webRoot, rel), "utf8");
+      assert.equal(
+        /[\u3040-\u30ff\u4e00-\u9fff]/.test(content),
+        false,
+        `expected ${rel} not to contain hardcoded CJK strings (move copy to web/src/i18n.ts)`
+      );
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
