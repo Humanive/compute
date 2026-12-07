@@ -2190,7 +2190,9 @@ export async function colabGrab(
           if (routeHttpStatus !== null) lastHttpStatus = routeHttpStatus;
           if (routeHttpStatus === 429) roundSaw429 = true;
           lastError = (routeErr || "Colab runtime allocation failed").slice(0, 240);
-          const authErr = isColabAuthError(routeHttpStatus, lastError);
+          // Only treat OAuth prompts as account-level auth errors on non-rotated routes;
+          // a geo-blocked proxy node (e.g., HK) can fail token refresh transiently.
+          const authErr = !route.proxyNode && isColabAuthError(routeHttpStatus, lastError);
           recordRouteResult(
             stateDir,
             routeStats,
