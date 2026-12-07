@@ -3179,9 +3179,9 @@ test("colabGrab rotates configured multi-region proxy nodes on 503 and always re
       fakeBin,
       `#!/usr/bin/env bash
 set -e
-if [ "$1" = "balance" ]; then
-  echo "Balance: 100.00 compute units"
-  echo "Eligible GPUs: A100, L4, T4"
+if [ "$1" = "usage" ]; then
+  echo "Current balance: 100.00 compute units"
+  echo "Active assignments: 0"
   exit 0
 fi
 if [ "$1" = "new" ]; then
