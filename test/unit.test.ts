@@ -3248,7 +3248,10 @@ exit 0
     });
     assert.equal(res2.ok, true);
     assert.equal(res2.route, "proxy:US-East-NY");
-    assert.equal((res2.attempts as unknown[] | undefined)?.length ?? 0, 0);
+    const attempts2 = (res2.attempts as Array<{ ok: boolean; route?: string }> | undefined) ?? [];
+    assert.equal(attempts2.length, 1);
+    assert.equal(attempts2[0]?.ok, true);
+    assert.equal(attempts2[0]?.route, "proxy:US-East-NY");
     assert.deepEqual(switches, ["US-East-NY", "US-West"]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
