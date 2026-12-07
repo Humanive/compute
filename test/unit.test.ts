@@ -3138,3 +3138,95 @@ test("Web Console avoids blank/empty flash after adding, deleting, or renaming r
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("colabGrab rotates configured multi-region proxy nodes on 503 and always restores original node", async () => {
+  const dir = mkTmpDir();
+  try {
+    // 1. Config parsing for colab_proxy_rotation
+    fs.writeFileSync(
+      path.join(dir, "providers.json"),
+      JSON.stringify({
+        colab_enabled: true,
+        colab_relay_hosts: [],
+        colab_proxy_rotation: {
+          api_url: "http://127.0.0.1:9090/",
+          group: "MainGroup",
+          nodes: ["US-West", "US-East-NY", "JP-Tokyo"],
+          settle_ms: 10,
+        },
+      }),
+      "utf8"
+    );
+    const cfg = loadComputeConfig(dir);
+    assert.deepEqual(cfg.colab_proxy_rotation, {
+      api_url: "http://127.0.0.1:9090",
+      group: "MainGroup",
+      nodes: ["US-West", "US-East-NY", "JP-Tokyo"],
+      settle_ms: 10,
+    });
+
+    // 2. Fake colab account & CLI that returns 503 on US-West (local), succeeds on US-East-NY
+    const acctDir = path.join(dir, "accounts", "colab", "ultra", ".config", "colab-cli");
+    fs.mkdirSync(acctDir, { recursive: true });
+    fs.writeFileSync(path.join(acctDir, "token.json"), JSON.stringify({ access_token: "tok" }), "utf8");
+
+    const stateFile = path.join(dir, "proxy-node.txt");
+    fs.writeFileSync(stateFile, "US-West", "utf8");
+    const switches: string[] = [];
+
+    const fakeBin = path.join(dir, "fake-colab.sh");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env bash
+set -e
+if [ "$1" = "balance" ]; then
+  echo "Balance: 100.00 compute units"
+  echo "Eligible GPUs: A100, L4, T4"
+  exit 0
+fi
+if [ "$1" = "new" ]; then
+  NODE=$(cat ${JSON.stringify(stateFile)})
+  if [ "$NODE" = "US-East-NY" ]; then
+    echo "Created session on $NODE"
+    exit 0
+  fi
+  echo "HTTP 503 Service Unavailable on $NODE" >&2
+  exit 1
+fi
+if [ "$1" = "exec" ]; then
+  echo "NVIDIA A100-SXM4-80GB, 81920"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    const res = await colabGrab(dir, {
+      card: "A100-80G",
+      colabBin: fakeBin,
+      retries: 0,
+      backoff: 0,
+      timeout: 15,
+      proxyRotation: cfg.colab_proxy_rotation,
+      proxyOps: {
+        getCurrentNode: async () => fs.readFileSync(stateFile, "utf8").trim(),
+        setNode: async (_cfg, node) => {
+          switches.push(node);
+          fs.writeFileSync(stateFile, node, "utf8");
+          return true;
+        },
+      },
+      sleepFn: async () => {},
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.route, "proxy:US-East-NY");
+    assert.equal(res.card, "A100-80G");
+    // Skipped US-West (same as orig), switched to US-East-NY, then ALWAYS restored US-West
+    assert.deepEqual(switches, ["US-East-NY", "US-West"]);
+    assert.equal(fs.readFileSync(stateFile, "utf8").trim(), "US-West");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

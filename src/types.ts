@@ -62,6 +62,14 @@ export interface SshHostConfig {
   user_map?: Record<string, SshUserMapEntry>;
 }
 
+export interface ColabProxyRotationConfig {
+  api_url: string;
+  group: string;
+  nodes: string[];
+  secret?: string;
+  settle_ms?: number;
+}
+
 export interface ComputeConfig {
   state_dir: string;
   config_path: string;
@@ -71,6 +79,7 @@ export interface ComputeConfig {
   colab_bin: string;
   kaggle_bin: string;
   colab_relay_hosts: string[];
+  colab_proxy_rotation?: ColabProxyRotationConfig | null;
 }
 
 export type ResolvedSshTarget =

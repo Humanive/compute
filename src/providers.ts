@@ -251,6 +251,13 @@ interface ProvidersFileShape {
   colab_bin?: string;
   kaggle_bin?: string;
   colab_relay_hosts?: string[];
+  colab_proxy_rotation?: {
+    api_url?: string;
+    group?: string;
+    nodes?: string[];
+    secret?: string;
+    settle_ms?: number;
+  } | null;
 }
 
 export function isLocalHost(host: string): boolean {
@@ -302,6 +309,27 @@ export function loadComputeConfig(stateDir: string): ComputeConfig {
     colab_relay_hosts: Array.isArray(fileCfg.colab_relay_hosts)
       ? fileCfg.colab_relay_hosts.map(String).filter(Boolean)
       : [],
+    colab_proxy_rotation:
+      fileCfg.colab_proxy_rotation &&
+      typeof fileCfg.colab_proxy_rotation === "object" &&
+      typeof fileCfg.colab_proxy_rotation.api_url === "string" &&
+      fileCfg.colab_proxy_rotation.api_url.trim() &&
+      typeof fileCfg.colab_proxy_rotation.group === "string" &&
+      fileCfg.colab_proxy_rotation.group.trim() &&
+      Array.isArray(fileCfg.colab_proxy_rotation.nodes) &&
+      fileCfg.colab_proxy_rotation.nodes.map(String).filter(Boolean).length > 0
+        ? {
+            api_url: fileCfg.colab_proxy_rotation.api_url.trim().replace(/\/+$/, ""),
+            group: fileCfg.colab_proxy_rotation.group.trim(),
+            nodes: fileCfg.colab_proxy_rotation.nodes.map(String).filter(Boolean),
+            ...(fileCfg.colab_proxy_rotation.secret
+              ? { secret: String(fileCfg.colab_proxy_rotation.secret) }
+              : {}),
+            ...(Number.isFinite(Number(fileCfg.colab_proxy_rotation.settle_ms))
+              ? { settle_ms: Math.max(0, Math.min(10_000, Math.round(Number(fileCfg.colab_proxy_rotation.settle_ms)))) }
+              : {}),
+          }
+        : null,
   };
 }
 
@@ -1480,6 +1508,7 @@ export async function acquireCompute(
         probe,
         colabBin: cfg.colab_bin,
         relayHosts: cfg.colab_relay_hosts,
+        proxyRotation: cfg.colab_proxy_rotation ?? null,
         fastFallback: Boolean(fast_fallback),
         retries,
         backoff: retry_backoff_sec,

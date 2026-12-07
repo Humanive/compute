@@ -25,6 +25,7 @@ import type {
   CmdResult,
   ColabAccountInfo,
   ColabAttemptRecord,
+  ColabProxyRotationConfig,
   ColabRouteInfo,
 } from "../types.js";
 
@@ -1491,15 +1492,22 @@ async function syncTokenToRelay(stateDir: string, account: string, host: string)
   const tok = fs.readFileSync(tpath, "utf8");
   const remoteDir = `$HOME/.config/compute/accounts/colab/${shellQuote(account)}/.config/colab-cli`;
   const remoteCmd = `umask 077; mkdir -p ${remoteDir}; cat > ${remoteDir}/token.json; chmod 600 ${remoteDir}/token.json`;
-  return new Promise((resolve) => {
-    const child = spawn("ssh", ["-o", "ConnectTimeout=10", "-o", "BatchMode=yes", host, remoteCmd], {
-      stdio: ["pipe", "ignore", "ignore"],
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const ok = await new Promise<boolean>((resolve) => {
+      const child = spawn(
+        "ssh",
+        ["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "BatchMode=yes", host, remoteCmd],
+        { stdio: ["pipe", "ignore", "ignore"] }
+      );
+      child.on("error", () => resolve(false));
+      child.on("close", (code) => resolve(code === 0));
+      child.stdin.on("error", () => {});
+      child.stdin.end(tok, "utf8");
     });
-    child.on("error", () => resolve(false));
-    child.on("close", (code) => resolve(code === 0));
-    child.stdin.on("error", () => {});
-    child.stdin.end(tok, "utf8");
-  });
+    if (ok) return true;
+    if (attempt === 0) await sleepAbortable(1500);
+  }
+  return false;
 }
 
 async function tryRelayGrabAndAdopt(
@@ -1601,6 +1609,55 @@ async function verifyHardwareNotDowngraded(
   return { ok: true, gpu: `${gpuName}${vramMib ? ` (${vramMib} MiB)` : ""}` };
 }
 
+export interface ColabProxyOps {
+  getCurrentNode: (cfg: ColabProxyRotationConfig) => Promise<string | null>;
+  setNode: (cfg: ColabProxyRotationConfig, node: string) => Promise<boolean>;
+}
+
+let proxyRotationQueue: Promise<unknown> = Promise.resolve();
+
+function withProxyRotationLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = proxyRotationQueue.then(fn, fn);
+  proxyRotationQueue = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
+
+const defaultColabProxyOps: ColabProxyOps = {
+  async getCurrentNode(cfg) {
+    try {
+      const headers: Record<string, string> = {};
+      if (cfg.secret) headers.Authorization = `Bearer ${cfg.secret}`;
+      const res = await fetch(`${cfg.api_url}/proxies/${encodeURIComponent(cfg.group)}`, {
+        headers,
+        signal: AbortSignal.timeout(4000),
+      });
+      if (!res.ok) return null;
+      const data = (await res.json()) as { now?: unknown };
+      return typeof data?.now === "string" && data.now ? data.now : null;
+    } catch {
+      return null;
+    }
+  },
+  async setNode(cfg, node) {
+    try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (cfg.secret) headers.Authorization = `Bearer ${cfg.secret}`;
+      const res = await fetch(`${cfg.api_url}/proxies/${encodeURIComponent(cfg.group)}`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({ name: node }),
+        signal: AbortSignal.timeout(4000),
+      });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  },
+};
+
 export async function colabGrab(
   stateDir: string,
   {
@@ -1610,6 +1667,8 @@ export async function colabGrab(
     probe = false,
     colabBin = "",
     relayHosts = [] as string[],
+    proxyRotation = null as ColabProxyRotationConfig | null,
+    proxyOps = defaultColabProxyOps,
     fastFallback = false,
     retries,
     backoff,
@@ -1631,6 +1690,8 @@ export async function colabGrab(
     probe?: boolean;
     colabBin?: string;
     relayHosts?: string[];
+    proxyRotation?: ColabProxyRotationConfig | null;
+    proxyOps?: ColabProxyOps;
     fastFallback?: boolean;
     retries?: number;
     backoff?: number;
@@ -1822,9 +1883,11 @@ export async function colabGrab(
           timeout: policy.timeout,
         });
         const args = ["new", "-s", sessName, ...cardToColabFlags(spec)];
-        const routes: Array<{ label: string; relayHost: string | null }> = [
-          { label: "local", relayHost: null },
-          ...relayHosts.map((host) => ({ label: `relay:${host}`, relayHost: host })),
+        const proxyNodes = proxyRotation?.nodes?.filter(Boolean) ?? [];
+        const routes: Array<{ label: string; relayHost: string | null; proxyNode: string | null }> = [
+          { label: "local", relayHost: null, proxyNode: null },
+          ...relayHosts.map((host) => ({ label: `relay:${host}`, relayHost: host, proxyNode: null })),
+          ...proxyNodes.map((node) => ({ label: `proxy:${node}`, relayHost: null, proxyNode: node })),
         ];
 
         let acquired = false;
@@ -1835,27 +1898,13 @@ export async function colabGrab(
           const route = routes[routeIdx];
           routeUsed = route.label;
           lastRoute = route.label;
-          attemptCount++;
-          roundAttempted = true;
-          const hasMoreInSweep =
-            routeIdx + 1 < routes.length || acctIdx + 1 < eligible.length || cardIdx + 1 < cardSpecs.length;
-
-          log(
-            `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Attempt ${attemptCount}: requesting ${spec.canonical} via account=${acct.name} route=${route.label}`
-          );
-          emitProgress("acquiring", {
-            card: spec.canonical,
-            account: acct.name,
-            route: route.label,
-            attempt: attemptCount,
-            retry: 0,
-          });
 
           let routeOk = false;
           let routeErr = "";
           let routeHttpStatus: number | null = null;
+          let skippedProxy = false;
 
-          if (!route.relayHost) {
+          const runLocalAttempt = async () => {
             const r = await execColabObserved(bin, args, env, {
               timeoutMs: ((policy.retries + 1) * (policy.timeout + policy.backoff + 10) + 15) * 1000,
               logPath: colabLogPath(stateDir, acct.name),
@@ -1880,16 +1929,78 @@ export async function colabGrab(
             routeOk = r.ok;
             routeErr = r.stderr || r.stdout;
             routeHttpStatus = r.httpStatus;
-          } else {
-            const rel = await tryRelayGrabAndAdopt(stateDir, acct.name, route.relayHost, spec, sessName, {
-              retries: policy.retries,
-              backoff: policy.backoff,
-              timeout: policy.timeout,
+          };
+
+          if (route.proxyNode && proxyRotation) {
+            const targetNode = route.proxyNode;
+            await withProxyRotationLock(async () => {
+              if (signal?.aborted) return;
+              const orig = await proxyOps.getCurrentNode(proxyRotation);
+              if (!orig || orig === targetNode) {
+                skippedProxy = true;
+                return;
+              }
+              attemptCount++;
+              roundAttempted = true;
+              log(
+                `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Attempt ${attemptCount}: requesting ${spec.canonical} via account=${acct.name} route=${route.label}`
+              );
+              emitProgress("acquiring", {
+                card: spec.canonical,
+                account: acct.name,
+                route: route.label,
+                attempt: attemptCount,
+                retry: 0,
+              });
+              const switched = await proxyOps.setNode(proxyRotation, targetNode);
+              if (!switched) {
+                routeOk = false;
+                routeErr = `Failed to switch proxy group '${proxyRotation.group}' to '${targetNode}'`;
+                return;
+              }
+              try {
+                const settleMs = proxyRotation.settle_ms ?? 1200;
+                if (settleMs > 0) await sleepFn(settleMs, signal);
+                if (!signal?.aborted) {
+                  await runLocalAttempt();
+                }
+              } finally {
+                await proxyOps.setNode(proxyRotation, orig);
+                log(
+                  `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Restored proxy '${proxyRotation.group}' -> '${orig}'`
+                );
+              }
             });
-            routeOk = rel.ok;
-            routeErr = rel.error || "relay grab failed";
-            routeHttpStatus = rel.httpStatus ?? null;
+            if (skippedProxy) continue;
+          } else {
+            attemptCount++;
+            roundAttempted = true;
+            log(
+              `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Attempt ${attemptCount}: requesting ${spec.canonical} via account=${acct.name} route=${route.label}`
+            );
+            emitProgress("acquiring", {
+              card: spec.canonical,
+              account: acct.name,
+              route: route.label,
+              attempt: attemptCount,
+              retry: 0,
+            });
+            if (!route.relayHost) {
+              await runLocalAttempt();
+            } else {
+              const rel = await tryRelayGrabAndAdopt(stateDir, acct.name, route.relayHost, spec, sessName, {
+                retries: policy.retries,
+                backoff: policy.backoff,
+                timeout: policy.timeout,
+              });
+              routeOk = rel.ok;
+              routeErr = rel.error || "relay grab failed";
+              routeHttpStatus = rel.httpStatus ?? null;
+            }
           }
+
+          const hasMoreInSweep =
+            routeIdx + 1 < routes.length || acctIdx + 1 < eligible.length || cardIdx + 1 < cardSpecs.length;
 
           if (signal?.aborted) {
             if (routeOk) {
