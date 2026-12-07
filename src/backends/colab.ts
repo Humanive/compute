@@ -1661,9 +1661,7 @@ function saveColabRouteStats(stateDir: string, store: ColabRouteStatsStore): voi
 
 export function isColabAuthError(httpStatus: number | null, errText = ""): boolean {
   if (httpStatus === 401 || httpStatus === 403) return true;
-  return /to authorize colab-cli|visit this url in any browser|invalid_grant|token.*expired|re-authenticate|unauthorized/i.test(
-    errText
-  );
+  return /invalid_grant|token.*expired|unauthorized/i.test(errText);
 }
 
 export function rankColabRoutes<T extends { label: string }>(
@@ -1773,8 +1771,25 @@ export interface ColabProxyOps {
 
 let proxyRotationQueue: Promise<unknown> = Promise.resolve();
 
+const PROXY_ROTATION_SENTINEL = path.join(os.tmpdir(), "mihomo-rotation.lock");
+
 function withProxyRotationLock<T>(fn: () => Promise<T>): Promise<T> {
-  const run = proxyRotationQueue.then(fn, fn);
+  const run = proxyRotationQueue.then(async () => {
+    try {
+      fs.writeFileSync(PROXY_ROTATION_SENTINEL, `${process.pid}\n${Date.now()}\n`, "utf8");
+    } catch {
+      // non-fatal
+    }
+    try {
+      return await fn();
+    } finally {
+      try {
+        fs.unlinkSync(PROXY_ROTATION_SENTINEL);
+      } catch {
+        // non-fatal
+      }
+    }
+  });
   proxyRotationQueue = run.then(
     () => undefined,
     () => undefined
