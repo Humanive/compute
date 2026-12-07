@@ -1609,6 +1609,163 @@ async function verifyHardwareNotDowngraded(
   return { ok: true, gpu: `${gpuName}${vramMib ? ` (${vramMib} MiB)` : ""}` };
 }
 
+const ROUTE_STATS_FILE = "colab-route-stats.json";
+const ROUTE_FAIL_COOLDOWN_MS = 30 * 60 * 1000;
+const ROUTE_OK_FRESH_MS = 6 * 60 * 60 * 1000;
+const ACCOUNT_AUTH_COOLDOWN_MS = 2 * 60 * 60 * 1000;
+
+export interface ColabRouteStat {
+  last_ok_at?: number;
+  last_fail_at?: number;
+  consecutive_fails?: number;
+  last_duration_ms?: number;
+  ok_count?: number;
+  fail_count?: number;
+}
+
+export interface ColabAccountStat {
+  last_ok_at?: number;
+  last_auth_err_at?: number;
+  consecutive_fails?: number;
+}
+
+export interface ColabRouteStatsStore {
+  routes: Record<string, ColabRouteStat>;
+  accounts: Record<string, ColabAccountStat>;
+}
+
+function loadColabRouteStats(stateDir: string): ColabRouteStatsStore {
+  const p = path.join(stateDir, ROUTE_STATS_FILE);
+  try {
+    if (fs.existsSync(p)) {
+      const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<ColabRouteStatsStore>;
+      return {
+        routes: parsed?.routes && typeof parsed.routes === "object" ? parsed.routes : {},
+        accounts: parsed?.accounts && typeof parsed.accounts === "object" ? parsed.accounts : {},
+      };
+    }
+  } catch {
+    // ignore corrupt stats file
+  }
+  return { routes: {}, accounts: {} };
+}
+
+function saveColabRouteStats(stateDir: string, store: ColabRouteStatsStore): void {
+  try {
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(stateDir, ROUTE_STATS_FILE), JSON.stringify(store, null, 2), { mode: 0o600 });
+  } catch {
+    // non-fatal
+  }
+}
+
+export function isColabAuthError(httpStatus: number | null, errText = ""): boolean {
+  if (httpStatus === 401 || httpStatus === 403) return true;
+  return /to authorize colab-cli|visit this url in any browser|invalid_grant|token.*expired|re-authenticate|unauthorized/i.test(
+    errText
+  );
+}
+
+export function rankColabRoutes<T extends { label: string }>(
+  cardCanonical: string,
+  routes: T[],
+  stats: ColabRouteStatsStore,
+  nowMs = Date.now()
+): T[] {
+  const scored = routes.map((route, idx) => {
+    const st = stats.routes[`${cardCanonical}::${route.label}`];
+    if (!st) {
+      return { route, idx, tier: 1, primary: idx, secondary: 0 };
+    }
+    const fails = st.consecutive_fails ?? 0;
+    const lastOk = st.last_ok_at ?? 0;
+    const lastFail = st.last_fail_at ?? 0;
+    const failRecent = lastFail > 0 && nowMs - lastFail < ROUTE_FAIL_COOLDOWN_MS;
+    const okFresh = lastOk > 0 && nowMs - lastOk < ROUTE_OK_FRESH_MS;
+
+    if (fails === 0 && okFresh && lastOk >= lastFail) {
+      // Tier 0: recently succeeded — prefer fastest/most-recent winner
+      const dur = st.last_duration_ms ?? 30_000;
+      return { route, idx, tier: 0, primary: dur, secondary: -lastOk };
+    }
+    if (fails > 0 && failRecent) {
+      // Tier 2: recently failed — demote by consecutive_fails, then oldest failure first
+      return { route, idx, tier: 2, primary: fails, secondary: lastFail };
+    }
+    // Tier 1: neutral / cooled-down
+    return { route, idx, tier: 1, primary: idx, secondary: 0 };
+  });
+
+  scored.sort((a, b) => a.tier - b.tier || a.primary - b.primary || a.secondary - b.secondary || a.idx - b.idx);
+  return scored.map((s) => s.route);
+}
+
+export function rankColabAccounts<T extends { name: string; balance_cu?: number | null }>(
+  accounts: T[],
+  stats: ColabRouteStatsStore,
+  nowMs = Date.now()
+): T[] {
+  const scored = accounts.map((acct, idx) => {
+    const st = stats.accounts[acct.name];
+    const lastAuthErr = st?.last_auth_err_at ?? 0;
+    const lastOk = st?.last_ok_at ?? 0;
+    const authBroken = lastAuthErr > 0 && lastAuthErr > lastOk && nowMs - lastAuthErr < ACCOUNT_AUTH_COOLDOWN_MS;
+    const provenOk = lastOk > 0 && lastOk >= lastAuthErr;
+    const tier = authBroken ? 2 : provenOk ? 0 : 1;
+    const bal = Number(acct.balance_cu ?? 0);
+    return { acct, idx, tier, lastOk, bal };
+  });
+
+  scored.sort((a, b) => a.tier - b.tier || b.lastOk - a.lastOk || b.bal - a.bal || a.idx - b.idx);
+  return scored.map((s) => s.acct);
+}
+
+function recordRouteResult(
+  stateDir: string,
+  store: ColabRouteStatsStore,
+  cardCanonical: string,
+  routeLabel: string,
+  accountName: string,
+  ok: boolean,
+  nowMs: number,
+  durationMs: number,
+  authErr = false
+): void {
+  const rKey = `${cardCanonical}::${routeLabel}`;
+  const rPrev = store.routes[rKey] || {};
+  const aPrev = store.accounts[accountName] || {};
+
+  if (ok) {
+    store.routes[rKey] = {
+      ...rPrev,
+      last_ok_at: nowMs,
+      consecutive_fails: 0,
+      last_duration_ms: durationMs,
+      ok_count: (rPrev.ok_count ?? 0) + 1,
+    };
+    store.accounts[accountName] = {
+      ...aPrev,
+      last_ok_at: nowMs,
+      consecutive_fails: 0,
+    };
+  } else {
+    if (!authErr) {
+      store.routes[rKey] = {
+        ...rPrev,
+        last_fail_at: nowMs,
+        consecutive_fails: (rPrev.consecutive_fails ?? 0) + 1,
+        fail_count: (rPrev.fail_count ?? 0) + 1,
+      };
+    }
+    store.accounts[accountName] = {
+      ...aPrev,
+      ...(authErr ? { last_auth_err_at: nowMs } : {}),
+      consecutive_fails: (aPrev.consecutive_fails ?? 0) + 1,
+    };
+  }
+  saveColabRouteStats(stateDir, store);
+}
+
 export interface ColabProxyOps {
   getCurrentNode: (cfg: ColabProxyRotationConfig) => Promise<string | null>;
   setNode: (cfg: ColabProxyRotationConfig, node: string) => Promise<boolean>;
@@ -1870,9 +2027,12 @@ export async function colabGrab(
         continue;
       }
 
-      for (let acctIdx = 0; acctIdx < eligible.length; acctIdx++) {
+      const routeStats = loadColabRouteStats(stateDir);
+      const rankedEligible = rankColabAccounts(eligible, routeStats, nowFn());
+
+      for (let acctIdx = 0; acctIdx < rankedEligible.length; acctIdx++) {
         if (signal?.aborted) return cancelledResult();
-        const acct = eligible[acctIdx];
+        const acct = rankedEligible[acctIdx];
         lastAccount = acct.name;
         const sessName =
           session ||
@@ -1884,11 +2044,12 @@ export async function colabGrab(
         });
         const args = ["new", "-s", sessName, ...cardToColabFlags(spec)];
         const proxyNodes = proxyRotation?.nodes?.filter(Boolean) ?? [];
-        const routes: Array<{ label: string; relayHost: string | null; proxyNode: string | null }> = [
+        const baseRoutes: Array<{ label: string; relayHost: string | null; proxyNode: string | null }> = [
           { label: "local", relayHost: null, proxyNode: null },
           ...relayHosts.map((host) => ({ label: `relay:${host}`, relayHost: host, proxyNode: null })),
           ...proxyNodes.map((node) => ({ label: `proxy:${node}`, relayHost: null, proxyNode: node })),
         ];
+        const routes = rankColabRoutes(spec.canonical, baseRoutes, routeStats, nowFn());
 
         let acquired = false;
         let routeUsed = "local";
@@ -1898,6 +2059,7 @@ export async function colabGrab(
           const route = routes[routeIdx];
           routeUsed = route.label;
           lastRoute = route.label;
+          const attemptStartMs = nowFn();
 
           let routeOk = false;
           let routeErr = "";
@@ -2000,7 +2162,7 @@ export async function colabGrab(
           }
 
           const hasMoreInSweep =
-            routeIdx + 1 < routes.length || acctIdx + 1 < eligible.length || cardIdx + 1 < cardSpecs.length;
+            routeIdx + 1 < routes.length || acctIdx + 1 < rankedEligible.length || cardIdx + 1 < cardSpecs.length;
 
           if (signal?.aborted) {
             if (routeOk) {
@@ -2010,6 +2172,17 @@ export async function colabGrab(
           }
 
           if (routeOk) {
+            recordRouteResult(
+              stateDir,
+              routeStats,
+              spec.canonical,
+              route.label,
+              acct.name,
+              true,
+              nowFn(),
+              Math.max(1, nowFn() - attemptStartMs),
+              false
+            );
             acquired = true;
             break;
           }
@@ -2017,6 +2190,18 @@ export async function colabGrab(
           if (routeHttpStatus !== null) lastHttpStatus = routeHttpStatus;
           if (routeHttpStatus === 429) roundSaw429 = true;
           lastError = (routeErr || "Colab runtime allocation failed").slice(0, 240);
+          const authErr = isColabAuthError(routeHttpStatus, lastError);
+          recordRouteResult(
+            stateDir,
+            routeStats,
+            spec.canonical,
+            route.label,
+            acct.name,
+            false,
+            nowFn(),
+            Math.max(1, nowFn() - attemptStartMs),
+            authErr
+          );
           if (isRetryableColabFailure(routeHttpStatus, lastError)) {
             roundHadRetryable = true;
           }
@@ -2039,6 +2224,12 @@ export async function colabGrab(
             last_http_status: lastHttpStatus,
             last_error: lastError,
           });
+          if (authErr) {
+            log(
+              `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Account '${acct.name}' needs re-authentication; skipping remaining routes for this account.`
+            );
+            break;
+          }
         }
 
         if (!acquired) {

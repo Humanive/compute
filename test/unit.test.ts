@@ -3226,6 +3226,30 @@ exit 0
     // Skipped US-West (same as orig), switched to US-East-NY, then ALWAYS restored US-West
     assert.deepEqual(switches, ["US-East-NY", "US-West"]);
     assert.equal(fs.readFileSync(stateFile, "utf8").trim(), "US-West");
+
+    // 3. Dynamic route learning: second grab should try proxy:US-East-NY FIRST (before local!)
+    switches.length = 0;
+    const res2 = await colabGrab(dir, {
+      card: "A100-80G",
+      colabBin: fakeBin,
+      retries: 0,
+      backoff: 0,
+      timeout: 15,
+      proxyRotation: cfg.colab_proxy_rotation,
+      proxyOps: {
+        getCurrentNode: async () => fs.readFileSync(stateFile, "utf8").trim(),
+        setNode: async (_cfg, node) => {
+          switches.push(node);
+          fs.writeFileSync(stateFile, node, "utf8");
+          return true;
+        },
+      },
+      sleepFn: async () => {},
+    });
+    assert.equal(res2.ok, true);
+    assert.equal(res2.route, "proxy:US-East-NY");
+    assert.equal((res2.attempts as unknown[] | undefined)?.length ?? 0, 0);
+    assert.deepEqual(switches, ["US-East-NY", "US-West"]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
