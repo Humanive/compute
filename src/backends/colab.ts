@@ -1564,10 +1564,12 @@ async function tryRelayGrabAndAdopt(
   host: string,
   card: ColabCardSpec,
   sessionName: string,
-  { retries = 2, backoff = 5, timeout = 45 } = {}
+  { retries = 2, backoff = 5, timeout = 45, signal }: { retries?: number; backoff?: number; timeout?: number; signal?: AbortSignal } = {}
 ): Promise<{ ok: boolean; error?: string; httpStatus?: number | null }> {
+  if (signal?.aborted) return { ok: false, error: "aborted", httpStatus: null };
   const synced = await syncTokenToRelay(stateDir, account, host);
   if (!synced) return { ok: false, error: `Failed to sync token to relay '${host}'`, httpStatus: null };
+  if (signal?.aborted) return { ok: false, error: "aborted", httpStatus: null };
 
   const flagsStr = cardToColabFlags(card).map(shellQuote).join(" ");
   const remoteHome = `$HOME/.config/compute/accounts/colab/${shellQuote(account)}`;
@@ -1582,7 +1584,7 @@ async function tryRelayGrabAndAdopt(
     const { stdout } = await execFileAsync(
       "ssh",
       ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "BatchMode=yes", host, remoteCmd],
-      { timeout: ((retries + 1) * (timeout + backoff + 15) + 15) * 1000, maxBuffer: 4 * 1024 * 1024 }
+      { timeout: ((retries + 1) * (timeout + backoff + 15) + 15) * 1000, maxBuffer: 4 * 1024 * 1024, signal }
     );
     // Extract trailing JSON object (sessions.json) from stdout
     const idx = stdout.lastIndexOf("{");
@@ -2092,217 +2094,272 @@ export async function colabGrab(
 
       const routeStats = loadColabRouteStats(stateDir);
       const rankedEligible = rankColabAccounts(eligible, routeStats, nowFn());
+      const proxyNodes = proxyRotation?.nodes?.filter(Boolean) ?? [];
+      const baseRoutes: Array<{ label: string; relayHost: string | null; proxyNode: string | null }> = [
+        { label: "local", relayHost: null, proxyNode: null },
+        ...relayHosts.map((host) => ({ label: `relay:${host}`, relayHost: host, proxyNode: null })),
+        ...proxyNodes.map((node) => ({ label: `proxy:${node}`, relayHost: null, proxyNode: node })),
+      ];
+      const routes = rankColabRoutes(spec.canonical, baseRoutes, routeStats, nowFn());
+      const disabledAccounts = new Set<string>();
 
-      for (let acctIdx = 0; acctIdx < rankedEligible.length; acctIdx++) {
+      for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
         if (signal?.aborted) return cancelledResult();
-        const acct = rankedEligible[acctIdx];
-        lastAccount = acct.name;
-        const sessName =
-          session ||
-          `cgw-${spec.canonical.toLowerCase().replace(/[^a-z0-9]/g, "")}-${nowFn().toString(36).slice(-4)}`;
-        const env = buildColabEnv(stateDir, acct.name, {
-          retries: policy.retries,
-          backoff: policy.backoff,
-          timeout: policy.timeout,
-        });
-        const args = ["new", "-s", sessName, ...cardToColabFlags(spec)];
-        const proxyNodes = proxyRotation?.nodes?.filter(Boolean) ?? [];
-        const baseRoutes: Array<{ label: string; relayHost: string | null; proxyNode: string | null }> = [
-          { label: "local", relayHost: null, proxyNode: null },
-          ...relayHosts.map((host) => ({ label: `relay:${host}`, relayHost: host, proxyNode: null })),
-          ...proxyNodes.map((node) => ({ label: `proxy:${node}`, relayHost: null, proxyNode: node })),
-        ];
-        const routes = rankColabRoutes(spec.canonical, baseRoutes, routeStats, nowFn());
+        const waveAccounts = rankedEligible.filter((a) => !disabledAccounts.has(a.name));
+        if (waveAccounts.length === 0) break;
 
-        let acquired = false;
-        let routeUsed = "local";
+        const route = routes[routeIdx];
+        lastRoute = route.label;
+        const hasMoreInSweep = routeIdx + 1 < routes.length || cardIdx + 1 < cardSpecs.length;
 
-        for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
-          if (signal?.aborted) return cancelledResult();
-          const route = routes[routeIdx];
-          routeUsed = route.label;
-          lastRoute = route.label;
-          const attemptStartMs = nowFn();
+        type WaveWinner = {
+          acct: (typeof waveAccounts)[number];
+          sessName: string;
+          env: NodeJS.ProcessEnv;
+          routeLabel: string;
+          durationMs: number;
+        };
 
-          let routeOk = false;
-          let routeErr = "";
-          let routeHttpStatus: number | null = null;
-          let skippedProxy = false;
+        let winner: WaveWinner | null = null;
+        let skippedProxy = false;
 
-          const runLocalAttempt = async () => {
-            const r = await execColabObserved(bin, args, env, {
-              timeoutMs: ((policy.retries + 1) * (policy.timeout + policy.backoff + 10) + 15) * 1000,
-              logPath: colabLogPath(stateDir, acct.name),
-              signal,
-              onObservation: (obs) => {
-                if (obs.httpStatus !== null) lastHttpStatus = obs.httpStatus;
-                if (obs.detail) lastError = obs.detail;
-                log(
-                  `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Observed${obs.httpStatus ? ` HTTP ${obs.httpStatus}` : ""}${obs.retry > 0 ? ` (retry ${obs.retry})` : ""} on ${acct.name}/${route.label}${obs.detail ? `: ${obs.detail}` : ""}`
-                );
-                emitProgress(obs.retry > 0 ? "retrying" : "acquiring", {
+        const runWave = async () => {
+          const waveCtrl = new AbortController();
+          const onOuterAbort = () => waveCtrl.abort();
+          if (signal) {
+            if (signal.aborted) {
+              waveCtrl.abort();
+              return;
+            }
+            signal.addEventListener("abort", onOuterAbort, { once: true });
+          }
+
+          const acctsLabel = waveAccounts.map((a) => a.name).join(",");
+          const waveBaseAttempt = attemptCount + 1;
+          attemptCount += waveAccounts.length;
+          roundAttempted = true;
+          lastAccount = waveAccounts.length === 1 ? waveAccounts[0].name : acctsLabel;
+
+          log(
+            `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Wave ${routeIdx + 1}/${routes.length} (${waveAccounts.length > 1 ? `parallel ${waveAccounts.length} accounts: ${acctsLabel}` : `account=${acctsLabel}`}) requesting ${spec.canonical} via route=${route.label}`
+          );
+          emitProgress("acquiring", {
+            card: spec.canonical,
+            account: lastAccount,
+            route: route.label,
+            attempt: waveBaseAttempt,
+            retry: 0,
+          });
+
+          try {
+            await Promise.all(
+              waveAccounts.map(async (acct, idx) => {
+                if (waveCtrl.signal.aborted) return;
+                const myAttempt = waveBaseAttempt + idx;
+                const attemptStartMs = nowFn();
+                const sessName =
+                  session ||
+                  `cgw-${spec.canonical.toLowerCase().replace(/[^a-z0-9]/g, "")}-${nowFn().toString(36).slice(-4)}${waveAccounts.length > 1 ? `-${idx}` : ""}`;
+                const env = buildColabEnv(stateDir, acct.name, {
+                  retries: policy.retries,
+                  backoff: policy.backoff,
+                  timeout: policy.timeout,
+                });
+                const args = ["new", "-s", sessName, ...cardToColabFlags(spec)];
+
+                let routeOk = false;
+                let routeErr = "";
+                let routeHttpStatus: number | null = null;
+
+                if (!route.relayHost) {
+                  const r = await execColabObserved(bin, args, env, {
+                    timeoutMs: ((policy.retries + 1) * (policy.timeout + policy.backoff + 10) + 15) * 1000,
+                    logPath: colabLogPath(stateDir, acct.name),
+                    signal: waveCtrl.signal,
+                    onObservation: (obs) => {
+                      if (waveCtrl.signal.aborted) return;
+                      if (obs.httpStatus !== null) lastHttpStatus = obs.httpStatus;
+                      if (obs.detail) lastError = obs.detail;
+                      log(
+                        `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Observed${obs.httpStatus ? ` HTTP ${obs.httpStatus}` : ""}${obs.retry > 0 ? ` (retry ${obs.retry})` : ""} on ${acct.name}/${route.label}${obs.detail ? `: ${obs.detail}` : ""}`
+                      );
+                      emitProgress(obs.retry > 0 ? "retrying" : "acquiring", {
+                        card: spec.canonical,
+                        account: acct.name,
+                        route: route.label,
+                        attempt: myAttempt,
+                        retry: obs.retry,
+                        last_http_status: lastHttpStatus,
+                        last_error: lastError,
+                      });
+                    },
+                  });
+                  routeOk = r.ok;
+                  routeErr = r.stderr || r.stdout;
+                  routeHttpStatus = r.httpStatus;
+                } else {
+                  const rel = await tryRelayGrabAndAdopt(stateDir, acct.name, route.relayHost, spec, sessName, {
+                    retries: policy.retries,
+                    backoff: policy.backoff,
+                    timeout: policy.timeout,
+                    signal: waveCtrl.signal,
+                  });
+                  routeOk = rel.ok;
+                  routeErr = rel.error || "relay grab failed";
+                  routeHttpStatus = rel.httpStatus ?? null;
+                }
+
+                if (routeOk) {
+                  if (!winner && !signal?.aborted) {
+                    winner = {
+                      acct,
+                      sessName,
+                      env,
+                      routeLabel: route.label,
+                      durationMs: Math.max(1, nowFn() - attemptStartMs),
+                    };
+                    waveCtrl.abort();
+                  } else {
+                    // Another account already won this wave (or user cancelled): release extra runtime immediately
+                    log(
+                      `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Releasing extra parallel runtime '${sessName}' on ${acct.name}`
+                    );
+                    await execColab(bin, ["stop", "-s", sessName], env, 25_000);
+                  }
+                  return;
+                }
+
+                // Ignore sibling aborts caused by another account winning this wave
+                if (winner || signal?.aborted) return;
+
+                if (routeHttpStatus !== null) lastHttpStatus = routeHttpStatus;
+                if (routeHttpStatus === 429) roundSaw429 = true;
+                const cleanErr = (routeErr || "Colab runtime allocation failed").slice(0, 240);
+                lastError = cleanErr;
+                const authErr = !route.proxyNode && isColabAuthError(routeHttpStatus, cleanErr);
+                if (authErr) {
+                  disabledAccounts.add(acct.name);
+                  log(
+                    `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Account '${acct.name}' has permanent auth error; skipping remaining routes for this account.`
+                  );
+                }
+                if (isRetryableColabFailure(routeHttpStatus, cleanErr)) {
+                  roundHadRetryable = true;
+                }
+                attempts.push({
                   card: spec.canonical,
                   account: acct.name,
                   route: route.label,
-                  attempt: attemptCount,
-                  retry: obs.retry,
-                  last_http_status: lastHttpStatus,
-                  last_error: lastError,
+                  ok: false,
+                  ...(routeHttpStatus !== null ? { http_status: routeHttpStatus } : {}),
+                  error: cleanErr,
                 });
-              },
-            });
-            routeOk = r.ok;
-            routeErr = r.stderr || r.stdout;
-            routeHttpStatus = r.httpStatus;
-          };
-
-          if (route.proxyNode && proxyRotation) {
-            const targetNode = route.proxyNode;
-            await withProxyRotationLock(async () => {
-              if (signal?.aborted) return;
-              const orig = await proxyOps.getCurrentNode(proxyRotation);
-              if (!orig || orig === targetNode) {
-                skippedProxy = true;
-                return;
-              }
-              attemptCount++;
-              roundAttempted = true;
-              log(
-                `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Attempt ${attemptCount}: requesting ${spec.canonical} via account=${acct.name} route=${route.label}`
-              );
-              emitProgress("acquiring", {
-                card: spec.canonical,
-                account: acct.name,
-                route: route.label,
-                attempt: attemptCount,
-                retry: 0,
-              });
-              const switched = await proxyOps.setNode(proxyRotation, targetNode);
-              if (!switched) {
-                routeOk = false;
-                routeErr = `Failed to switch proxy group '${proxyRotation.group}' to '${targetNode}'`;
-                return;
-              }
-              try {
-                const settleMs = proxyRotation.settle_ms ?? 1200;
-                if (settleMs > 0) await sleepFn(settleMs, signal);
-                if (!signal?.aborted) {
-                  await runLocalAttempt();
-                }
-              } finally {
-                await proxyOps.setNode(proxyRotation, orig);
                 log(
-                  `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Restored proxy '${proxyRotation.group}' -> '${orig}'`
+                  `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Failed (${spec.canonical}, ${acct.name}/${route.label}${routeHttpStatus ? `, HTTP ${routeHttpStatus}` : ""}): ${cleanErr}`
                 );
-              }
-            });
-            if (skippedProxy) continue;
-          } else {
-            attemptCount++;
-            roundAttempted = true;
-            log(
-              `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Attempt ${attemptCount}: requesting ${spec.canonical} via account=${acct.name} route=${route.label}`
+              })
             );
-            emitProgress("acquiring", {
-              card: spec.canonical,
-              account: acct.name,
-              route: route.label,
-              attempt: attemptCount,
-              retry: 0,
-            });
-            if (!route.relayHost) {
-              await runLocalAttempt();
-            } else {
-              const rel = await tryRelayGrabAndAdopt(stateDir, acct.name, route.relayHost, spec, sessName, {
-                retries: policy.retries,
-                backoff: policy.backoff,
-                timeout: policy.timeout,
+          } finally {
+            if (signal) signal.removeEventListener("abort", onOuterAbort);
+          }
+        };
+
+        if (route.proxyNode && proxyRotation) {
+          const targetNode = route.proxyNode;
+          await withProxyRotationLock(async () => {
+            if (signal?.aborted) return;
+            const orig = await proxyOps.getCurrentNode(proxyRotation);
+            if (!orig || orig === targetNode) {
+              skippedProxy = true;
+              return;
+            }
+            const switched = await proxyOps.setNode(proxyRotation, targetNode);
+            if (!switched) {
+              lastError = `Failed to switch proxy group '${proxyRotation.group}' to '${targetNode}'`;
+              attempts.push({
+                card: spec.canonical,
+                account: waveAccounts[0]?.name,
+                route: route.label,
+                ok: false,
+                error: lastError,
               });
-              routeOk = rel.ok;
-              routeErr = rel.error || "relay grab failed";
-              routeHttpStatus = rel.httpStatus ?? null;
+              return;
             }
-          }
-
-          const hasMoreInSweep =
-            routeIdx + 1 < routes.length || acctIdx + 1 < rankedEligible.length || cardIdx + 1 < cardSpecs.length;
-
-          if (signal?.aborted) {
-            if (routeOk) {
-              await execColab(bin, ["stop", "-s", sessName], env, 25_000);
+            try {
+              const settleMs = proxyRotation.settle_ms ?? 1200;
+              if (settleMs > 0) await sleepFn(settleMs, signal);
+              if (!signal?.aborted) {
+                await runWave();
+              }
+            } finally {
+              await proxyOps.setNode(proxyRotation, orig);
+              log(
+                `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Restored proxy '${proxyRotation.group}' -> '${orig}'`
+              );
             }
-            return cancelledResult();
-          }
+          });
+          if (skippedProxy) continue;
+        } else {
+          await runWave();
+        }
 
-          if (routeOk) {
+        if (signal?.aborted) {
+          if (winner) {
+            const w = winner as WaveWinner;
+            await execColab(bin, ["stop", "-s", w.sessName], w.env, 25_000);
+          }
+          return cancelledResult();
+        }
+
+        if (!winner) {
+          // Record route failure once for this wave (unless every account had permanent auth error)
+          const nonAuthFailure = waveAccounts.some((a) => !disabledAccounts.has(a.name));
+          if (nonAuthFailure) {
             recordRouteResult(
               stateDir,
               routeStats,
               spec.canonical,
               route.label,
-              acct.name,
-              true,
+              waveAccounts[0].name,
+              false,
               nowFn(),
-              Math.max(1, nowFn() - attemptStartMs),
+              0,
               false
             );
-            acquired = true;
-            break;
           }
-
-          if (routeHttpStatus !== null) lastHttpStatus = routeHttpStatus;
-          if (routeHttpStatus === 429) roundSaw429 = true;
-          lastError = (routeErr || "Colab runtime allocation failed").slice(0, 240);
-          // Only treat OAuth prompts as account-level auth errors on non-rotated routes;
-          // a geo-blocked proxy node (e.g., HK) can fail token refresh transiently.
-          const authErr = !route.proxyNode && isColabAuthError(routeHttpStatus, lastError);
-          recordRouteResult(
-            stateDir,
-            routeStats,
-            spec.canonical,
-            route.label,
-            acct.name,
-            false,
-            nowFn(),
-            Math.max(1, nowFn() - attemptStartMs),
-            authErr
-          );
-          if (isRetryableColabFailure(routeHttpStatus, lastError)) {
-            roundHadRetryable = true;
-          }
-          attempts.push({
-            card: spec.canonical,
-            account: acct.name,
-            route: route.label,
-            ok: false,
-            ...(routeHttpStatus !== null ? { http_status: routeHttpStatus } : {}),
-            error: lastError,
-          });
-          log(
-            `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Attempt ${attemptCount} failed (${spec.canonical}, ${acct.name}/${route.label}${routeHttpStatus ? `, HTTP ${routeHttpStatus}` : ""}): ${lastError}`
-          );
           emitProgress(hasMoreInSweep ? "fallback" : watchPolicy.enabled ? "waiting" : "failed", {
             card: spec.canonical,
-            account: acct.name,
+            account: lastAccount,
             route: route.label,
             attempt: attemptCount,
             last_http_status: lastHttpStatus,
             last_error: lastError,
           });
-          if (authErr) {
-            log(
-              `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Account '${acct.name}' needs re-authentication; skipping remaining routes for this account.`
-            );
-            break;
-          }
-        }
-
-        if (!acquired) {
           continue;
         }
 
+        const win = winner as WaveWinner;
+        const acct = win.acct;
+        const sessName = win.sessName;
+        const env = win.env;
+        const routeUsed = win.routeLabel;
+        lastAccount = acct.name;
+        lastRoute = routeUsed;
+
+        recordRouteResult(
+          stateDir,
+          routeStats,
+          spec.canonical,
+          routeUsed,
+          acct.name,
+          true,
+          nowFn(),
+          win.durationMs,
+          false
+        );
+
         // Guard against silent hardware downgrades
-        log(`[acquire] Allocated session '${sessName}' (${spec.canonical}) on ${acct.name}; verifying hardware...`);
+        log(`[acquire] Allocated session '${sessName}' (${spec.canonical}) on ${acct.name} via ${routeUsed}; verifying hardware...`);
         emitProgress("verifying_hardware", {
           card: spec.canonical,
           account: acct.name,
@@ -2327,9 +2384,7 @@ export async function colabGrab(
             error: lastError,
           });
           log(`[acquire] Released downgraded session '${sessName}': ${lastError}`);
-          const hasMoreAfterDowngrade =
-            acctIdx + 1 < eligible.length || cardIdx + 1 < cardSpecs.length;
-          emitProgress(hasMoreAfterDowngrade ? "fallback" : watchPolicy.enabled ? "waiting" : "failed", {
+          emitProgress(hasMoreInSweep ? "fallback" : watchPolicy.enabled ? "waiting" : "failed", {
             card: spec.canonical,
             account: acct.name,
             route: routeUsed,

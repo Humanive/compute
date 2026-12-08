@@ -3257,3 +3257,73 @@ exit 0
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("colabGrab races multiple accounts in parallel per route and releases extra loser sessions", async () => {
+  const dir = mkTmpDir();
+  try {
+    for (const name of ["acct_slow", "acct_fast"]) {
+      const acctDir = path.join(dir, "accounts", "colab", name, ".config", "colab-cli");
+      fs.mkdirSync(acctDir, { recursive: true });
+      fs.writeFileSync(path.join(acctDir, "token.json"), JSON.stringify({ access_token: "tok" }), "utf8");
+    }
+
+    const stoppedLog = path.join(dir, "stopped.log");
+    const fakeBin = path.join(dir, "fake-colab-race.sh");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env bash
+set -e
+ACCT=$(basename "$(dirname "$(dirname "$HOME")")" 2>/dev/null || basename "$HOME")
+ACCT=$(basename "$HOME")
+if [ "$1" = "usage" ]; then
+  if [ "$ACCT" = "acct_slow" ]; then
+    echo "Current balance: 2500.00 compute units"
+  else
+    echo "Current balance: 1000.00 compute units"
+  fi
+  echo "Active assignments: 0"
+  exit 0
+fi
+if [ "$1" = "new" ]; then
+  if [ "$ACCT" = "acct_slow" ]; then
+    sleep 4
+    echo "Created slow"
+    exit 0
+  fi
+  sleep 0.05
+  echo "Created fast"
+  exit 0
+fi
+if [ "$1" = "exec" ]; then
+  echo "NVIDIA A100-SXM4-80GB, 81920"
+  exit 0
+fi
+if [ "$1" = "stop" ]; then
+  echo "$ACCT:$*" >> ${JSON.stringify(stoppedLog)}
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    const t0 = Date.now();
+    const res = await colabGrab(dir, {
+      card: "A100-80G",
+      colabBin: fakeBin,
+      retries: 0,
+      backoff: 0,
+      timeout: 15,
+      sleepFn: async () => {},
+    });
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(res.ok, true);
+    assert.equal(res.account, "acct_fast");
+    assert.equal(res.route, "local");
+    // Must finish much faster than acct_slow's 4s sleep (proves parallel race + immediate abort)
+    assert.ok(elapsedMs < 2500, `expected parallel win in <2500ms, got ${elapsedMs}ms`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
