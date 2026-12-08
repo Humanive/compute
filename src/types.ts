@@ -65,7 +65,11 @@ export interface SshHostConfig {
 export interface ColabProxyRotationConfig {
   api_url: string;
   group: string;
-  nodes: string[];
+  nodes?: string[];
+  auto_discover?: boolean;
+  max_nodes?: number;
+  exclude_patterns?: string[];
+  probe_url?: string;
   secret?: string;
   settle_ms?: number;
 }

@@ -10,16 +10,21 @@ import { promisify } from "node:util";
 import { authenticateBearer, createKey, isProviderAllowed, listKeys, revokeKey } from "../src/auth.js";
 import { gatewayCache, SwrCache } from "../src/cache.js";
 import {
+  classifyProxyRegion,
   colabGrab,
   colabTokenPath,
   completeColabOAuth,
   computePoliteWatchDelaySec,
+  ensureFreshColabToken,
   extractHttpStatus,
+  isExcludedProxyNode,
   isRetryableColabFailure,
+  isTransientColabNetError,
   parseColabCard,
   resolveColabGrabCards,
   resolveColabRetryPolicy,
   resolveColabWatchPolicy,
+  selectDiverseProxyNodes,
   startColabOAuth,
 } from "../src/backends/colab.js";
 import {
@@ -628,7 +633,7 @@ test("extractHttpStatus, resolveColabGrabCards, and resolveColabRetryPolicy hand
     fastFallback: true,
     retries: 0,
     backoff: 1,
-    timeout: 20,
+    timeout: 40,
   });
   assert.deepEqual(
     resolveColabRetryPolicy({ fastFallback: true, retries: 1, backoff: 0, timeout: 2 }),
@@ -816,7 +821,7 @@ process.exit(1);
     for (const entry of envEntries) {
       assert.equal(entry.retries, "0");
       assert.equal(entry.backoff, "1");
-      assert.equal(entry.timeout, "20");
+      assert.equal(entry.timeout, "40");
     }
 
     // Verify secret redaction in persisted op file on disk
@@ -1186,7 +1191,7 @@ test("Colab polite watch policy enforces respectful intervals, jitter, 429 backo
     fastFallback: false,
     retries: 0,
     backoff: 1,
-    timeout: 30,
+    timeout: 45,
   });
 
   // Gentle linear backoff across scarce-pool 503 rounds + 0..25% jitter
@@ -3323,6 +3328,197 @@ exit 0
     assert.equal(res.route, "local");
     // Must finish much faster than acct_slow's 4s sleep (proves parallel race + immediate abort)
     assert.ok(elapsedMs < 2500, `expected parallel win in <2500ms, got ${elapsedMs}ms`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("ensureFreshColabToken skips fresh tokens, refreshes expired tokens, and deduplicates concurrent calls", async () => {
+  const dir = mkTmpDir();
+  try {
+    const tpath = colabTokenPath(dir, "ultra");
+    const now = Date.parse("2026-12-08T06:00:00.000Z");
+
+    // 1. Fresh token -> no network call
+    fs.writeFileSync(
+      tpath,
+      JSON.stringify({
+        token: "ya29.fresh",
+        refresh_token: "1//ref",
+        client_id: "cid",
+        client_secret: "csec",
+        expiry: new Date(now + 1800_000).toISOString(),
+      }),
+      { mode: 0o600 }
+    );
+    let calls = 0;
+    const r1 = await ensureFreshColabToken(dir, "ultra", {
+      nowFn: () => now,
+      exchangeFn: async () => {
+        calls++;
+        return { access_token: "ya29.new", expires_in: 3600 };
+      },
+    });
+    assert.deepEqual(r1, { ok: true, refreshed: false });
+    assert.equal(calls, 0);
+
+    // 2. Expired token -> concurrent callers share a single refresh & persist updated token/expiry
+    fs.writeFileSync(
+      tpath,
+      JSON.stringify({
+        token: "ya29.stale",
+        refresh_token: "1//ref",
+        client_id: "cid",
+        client_secret: "csec",
+        expiry: new Date(now - 60_000).toISOString(),
+      }),
+      { mode: 0o600 }
+    );
+    const [a, b] = await Promise.all([
+      ensureFreshColabToken(dir, "ultra", {
+        nowFn: () => now,
+        sleepFn: async () => {},
+        exchangeFn: async (_uri, payload) => {
+          calls++;
+          assert.equal(payload.grant_type, "refresh_token");
+          assert.equal(payload.refresh_token, "1//ref");
+          await new Promise((r) => setTimeout(r, 20));
+          return { access_token: "ya29.refreshed", expires_in: 3600 };
+        },
+      }),
+      ensureFreshColabToken(dir, "ultra", {
+        nowFn: () => now,
+        sleepFn: async () => {},
+        exchangeFn: async () => {
+          calls++;
+          return { access_token: "ya29.refreshed2", expires_in: 3600 };
+        },
+      }),
+    ]);
+    assert.equal(calls, 1);
+    assert.deepEqual(a, { ok: true, refreshed: true });
+    assert.deepEqual(b, { ok: true, refreshed: true });
+    const saved = JSON.parse(fs.readFileSync(tpath, "utf8")) as { token: string; expiry: string };
+    assert.equal(saved.token, "ya29.refreshed");
+    assert.equal(saved.expiry, new Date(now + 3600_000).toISOString());
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("proxy node discovery filters HK/meta, prefers TCP/VLESS, and picks region-diverse winners", async () => {
+  assert.equal(isExcludedProxyNode("剩余流量：97 GB"), true);
+  assert.equal(isExcludedProxyNode("🇭🇰香港HKBN2"), true);
+  assert.equal(isExcludedProxyNode("🇺🇸美国凤凰城1号-0.1倍率"), false);
+  assert.equal(isExcludedProxyNode("🇺🇸美国凤凰城1号-0.1倍率", ["凤凰城"]), true);
+
+  assert.equal(classifyProxyRegion("🇺🇸美国凤凰城1号-0.1倍率"), "US");
+  assert.equal(classifyProxyRegion("🇯🇵AWS日本1号"), "JP");
+  assert.equal(classifyProxyRegion("🇹🇼台湾"), "TW");
+
+  const picked = selectDiverseProxyNodes(
+    [
+      { name: "🇺🇸美国凤凰城专线4-0.1倍率", type: "Hysteria2", delayMs: 180 },
+      { name: "🇺🇸美国凤凰城1号-0.1倍率", type: "Vless", delayMs: 235 },
+      { name: "🇺🇸美国凤凰城2号-0.1倍率", type: "Vless", delayMs: 250 },
+      { name: "🇯🇵AWS日本1号", type: "Vless", delayMs: 296 },
+      { name: "🇯🇵AWS日本2号", type: "Vless", delayMs: 650 },
+      { name: "🇹🇼台湾", type: "Vless", delayMs: 360 },
+    ],
+    { maxNodes: 4 }
+  );
+  // Round-robin across US, JP, TW (preferring Vless over Hysteria2), then 2nd US Vless
+  assert.deepEqual(picked, [
+    "🇺🇸美国凤凰城1号-0.1倍率",
+    "🇯🇵AWS日本1号",
+    "🇹🇼台湾",
+    "🇺🇸美国凤凰城2号-0.1倍率",
+  ]);
+
+  // Config parsing supports auto_discover without static nodes
+  const dir = mkTmpDir();
+  try {
+    fs.writeFileSync(
+      path.join(dir, "providers.json"),
+      JSON.stringify({
+        colab_enabled: true,
+        colab_proxy_rotation: {
+          api_url: "http://127.0.0.1:9090/",
+          group: "MainGroup",
+          auto_discover: true,
+          max_nodes: 4,
+          settle_ms: 10,
+        },
+      }),
+      "utf8"
+    );
+    const cfg = loadComputeConfig(dir);
+    assert.deepEqual(cfg.colab_proxy_rotation, {
+      api_url: "http://127.0.0.1:9090",
+      group: "MainGroup",
+      auto_discover: true,
+      max_nodes: 4,
+      settle_ms: 10,
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("colabGrab retries once on transient SSLEOFError and succeeds on retry", async () => {
+  assert.equal(
+    isTransientColabNetError("SSLError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred in violation of protocol"),
+    true
+  );
+  const dir = mkTmpDir();
+  try {
+    const acctDir = path.join(dir, "accounts", "colab", "ultra", ".config", "colab-cli");
+    fs.mkdirSync(acctDir, { recursive: true });
+    fs.writeFileSync(path.join(acctDir, "token.json"), JSON.stringify({ access_token: "tok" }), "utf8");
+
+    const counterFile = path.join(dir, "new-count.txt");
+    fs.writeFileSync(counterFile, "0", "utf8");
+    const fakeBin = path.join(dir, "fake-colab-ssl.sh");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env bash
+set -e
+if [ "$1" = "usage" ]; then
+  echo "Current balance: 100.00 compute units"
+  echo "Active assignments: 0"
+  exit 0
+fi
+if [ "$1" = "new" ]; then
+  N=$(cat ${JSON.stringify(counterFile)})
+  N=$((N + 1))
+  echo "$N" > ${JSON.stringify(counterFile)}
+  if [ "$N" -eq 1 ]; then
+    echo "SSLError: [SSL: UNEXPECTED_EOF_WHILE_READING] EOF occurred" >&2
+    exit 1
+  fi
+  echo "Created session on retry"
+  exit 0
+fi
+if [ "$1" = "exec" ]; then
+  echo "NVIDIA L4, 23034"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    const res = await colabGrab(dir, {
+      card: "L4",
+      colabBin: fakeBin,
+      retries: 0,
+      backoff: 0,
+      timeout: 15,
+      sleepFn: async () => {},
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.card, "L4");
+    assert.equal(fs.readFileSync(counterFile, "utf8").trim(), "2");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

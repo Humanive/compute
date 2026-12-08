@@ -255,6 +255,10 @@ interface ProvidersFileShape {
     api_url?: string;
     group?: string;
     nodes?: string[];
+    auto_discover?: boolean;
+    max_nodes?: number;
+    exclude_patterns?: string[];
+    probe_url?: string;
     secret?: string;
     settle_ms?: number;
   } | null;
@@ -309,27 +313,42 @@ export function loadComputeConfig(stateDir: string): ComputeConfig {
     colab_relay_hosts: Array.isArray(fileCfg.colab_relay_hosts)
       ? fileCfg.colab_relay_hosts.map(String).filter(Boolean)
       : [],
-    colab_proxy_rotation:
-      fileCfg.colab_proxy_rotation &&
-      typeof fileCfg.colab_proxy_rotation === "object" &&
-      typeof fileCfg.colab_proxy_rotation.api_url === "string" &&
-      fileCfg.colab_proxy_rotation.api_url.trim() &&
-      typeof fileCfg.colab_proxy_rotation.group === "string" &&
-      fileCfg.colab_proxy_rotation.group.trim() &&
-      Array.isArray(fileCfg.colab_proxy_rotation.nodes) &&
-      fileCfg.colab_proxy_rotation.nodes.map(String).filter(Boolean).length > 0
-        ? {
-            api_url: fileCfg.colab_proxy_rotation.api_url.trim().replace(/\/+$/, ""),
-            group: fileCfg.colab_proxy_rotation.group.trim(),
-            nodes: fileCfg.colab_proxy_rotation.nodes.map(String).filter(Boolean),
-            ...(fileCfg.colab_proxy_rotation.secret
-              ? { secret: String(fileCfg.colab_proxy_rotation.secret) }
-              : {}),
-            ...(Number.isFinite(Number(fileCfg.colab_proxy_rotation.settle_ms))
-              ? { settle_ms: Math.max(0, Math.min(10_000, Math.round(Number(fileCfg.colab_proxy_rotation.settle_ms)))) }
-              : {}),
-          }
-        : null,
+    colab_proxy_rotation: (() => {
+      const raw = fileCfg.colab_proxy_rotation;
+      if (
+        !raw ||
+        typeof raw !== "object" ||
+        typeof raw.api_url !== "string" ||
+        !raw.api_url.trim() ||
+        typeof raw.group !== "string" ||
+        !raw.group.trim()
+      ) {
+        return null;
+      }
+      const nodes = Array.isArray(raw.nodes) ? raw.nodes.map(String).filter(Boolean) : [];
+      const autoDiscover = raw.auto_discover === true;
+      if (nodes.length === 0 && !autoDiscover) return null;
+      const excludePatterns = Array.isArray(raw.exclude_patterns)
+        ? raw.exclude_patterns.map(String).filter(Boolean)
+        : [];
+      return {
+        api_url: raw.api_url.trim().replace(/\/+$/, ""),
+        group: raw.group.trim(),
+        ...(nodes.length > 0 ? { nodes } : {}),
+        ...(autoDiscover ? { auto_discover: true } : {}),
+        ...(Number.isFinite(Number(raw.max_nodes))
+          ? { max_nodes: Math.max(1, Math.min(12, Math.round(Number(raw.max_nodes)))) }
+          : {}),
+        ...(excludePatterns.length > 0 ? { exclude_patterns: excludePatterns } : {}),
+        ...(typeof raw.probe_url === "string" && raw.probe_url.trim()
+          ? { probe_url: raw.probe_url.trim() }
+          : {}),
+        ...(raw.secret ? { secret: String(raw.secret) } : {}),
+        ...(Number.isFinite(Number(raw.settle_ms))
+          ? { settle_ms: Math.max(0, Math.min(10_000, Math.round(Number(raw.settle_ms)))) }
+          : {}),
+      };
+    })(),
   };
 }
 

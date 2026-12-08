@@ -135,7 +135,8 @@ export function resolveColabRetryPolicy({
 } = {}): ColabRetryPolicy {
   const defaultRetries = fastFallback || watch ? 0 : 2;
   const defaultBackoff = fastFallback || watch ? 1 : 5;
-  const defaultTimeout = fastFallback ? 20 : watch ? 30 : 45;
+  // Colab's POST /tun/m/assign routinely takes 32-36s before returning 503 or 200.
+  const defaultTimeout = fastFallback ? 40 : 45;
 
   const clampInt = (v: number | undefined, fallback: number, min: number, max: number): number => {
     if (v === undefined || v === null || !Number.isFinite(Number(v))) return fallback;
@@ -222,6 +223,12 @@ export function computePoliteWatchDelaySec({
   const capped = Math.min(safeCap, target);
   const jitter = Math.max(0, Math.min(1, Number.isFinite(jitterRatio) ? jitterRatio : 0));
   return Math.max(1, Math.round(capped * (1 + jitter * 0.25)));
+}
+
+export function isTransientColabNetError(text = ""): boolean {
+  return /SSLError|SSLEOFError|UNEXPECTED_EOF_WHILE_READING|ConnectionResetError|RemoteDisconnected|ProxyError|Connection aborted|ECONNRESET|ETIMEDOUT/i.test(
+    text
+  );
 }
 
 export function isRetryableColabFailure(httpStatus: number | null, error = ""): boolean {
@@ -735,29 +742,66 @@ async function defaultTokenExchange(
   const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy;
 
   // Node.js built-in fetch() ignores HTTP(S)_PROXY env vars by default; when a proxy is configured,
-  // use curl so OAuth token exchange reaches oauth2.googleapis.com reliably through the proxy.
+  // use curl (piping form body via stdin so secrets never appear in argv) so OAuth token exchange
+  // reaches oauth2.googleapis.com reliably through the proxy.
   if (proxyUrl) {
     try {
-      const { stdout } = await execFileAsync(
-        "curl",
-        [
-          "-sS",
-          "-m",
-          "25",
-          "--connect-timeout",
-          "10",
-          "-X",
-          "POST",
-          "-H",
-          "Content-Type: application/x-www-form-urlencoded",
-          "--data-raw",
-          formBody,
-          "-w",
-          "\n%{http_code}",
-          tokenUri,
-        ],
-        { timeout: 30_000, maxBuffer: 2 * 1024 * 1024 }
-      );
+      const { stdout } = await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+        const child = spawn(
+          "curl",
+          [
+            "-sS",
+            "-m",
+            "25",
+            "--connect-timeout",
+            "10",
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/x-www-form-urlencoded",
+            "--data-binary",
+            "@-",
+            "-w",
+            "\n%{http_code}",
+            tokenUri,
+          ],
+          { stdio: ["pipe", "pipe", "pipe"] }
+        );
+        let out = "";
+        let err = "";
+        let settled = false;
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { child.kill("SIGTERM"); } catch {}
+          reject(new Error("curl timed out after 30s"));
+        }, 30_000);
+        timer.unref();
+        child.stdout.on("data", (d: Buffer) => {
+          if (out.length < 2 * 1024 * 1024) out += d.toString("utf8");
+        });
+        child.stderr.on("data", (d: Buffer) => {
+          if (err.length < 256 * 1024) err += d.toString("utf8");
+        });
+        child.on("error", (e) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(e);
+        });
+        child.on("close", (code) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          if (code !== 0) {
+            reject(new Error(err.trim() || `curl exited with code ${code}`));
+            return;
+          }
+          resolve({ stdout: out, stderr: err });
+        });
+        child.stdin.on("error", () => {});
+        child.stdin.end(formBody, "utf8");
+      });
       const lastNl = stdout.lastIndexOf("\n");
       const text = lastNl >= 0 ? stdout.slice(0, lastNl) : stdout;
       const status = Number.parseInt(lastNl >= 0 ? stdout.slice(lastNl + 1).trim() : "0", 10);
@@ -788,6 +832,116 @@ async function defaultTokenExchange(
     throw new Error(`OAuth token exchange failed (HTTP ${res.status}): ${text.slice(0, 240)}`);
   }
   return JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number };
+}
+
+const inFlightTokenRefresh = new Map<string, Promise<{ ok: boolean; refreshed: boolean; error?: string }>>();
+
+/**
+ * Pre-refresh an account's OAuth2 access token in `token.json` when missing or within `minValidSec` of expiry.
+ *
+ * Why this matters: under `PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring`, `google-colab-cli`
+ * reads `token.json` but can never persist refreshed tokens back to the keyring. If `token.json`'s
+ * `expiry` is in the past, every `colab` invocation hits `oauth2.googleapis.com/token` with zero retries,
+ * and ANY transient proxy SSL/EOF error causes `colab_cli/auth.py` to fall back to the interactive
+ * browser prompt ("To authorize colab-cli, visit this URL..."). Keeping `token.json` fresh eliminates
+ * both the spurious OAuth prompts and ~1.5s of refresh latency per CLI call.
+ */
+export async function ensureFreshColabToken(
+  stateDir: string,
+  account: string,
+  {
+    minValidSec = 300,
+    exchangeFn = defaultTokenExchange,
+    nowFn = Date.now,
+    sleepFn = sleepAbortable,
+  }: {
+    minValidSec?: number;
+    exchangeFn?: TokenExchangeFn;
+    nowFn?: () => number;
+    sleepFn?: (ms: number) => Promise<void>;
+  } = {}
+): Promise<{ ok: boolean; refreshed: boolean; error?: string }> {
+  const key = `${stateDir}::${account}`;
+  const existing = inFlightTokenRefresh.get(key);
+  if (existing) return existing;
+
+  const work = (async (): Promise<{ ok: boolean; refreshed: boolean; error?: string }> => {
+    const tpath = colabTokenPath(stateDir, account);
+    if (!fs.existsSync(tpath)) return { ok: false, refreshed: false, error: "token.json not found" };
+
+    let doc: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(tpath, "utf8"));
+      if (!parsed || typeof parsed !== "object") return { ok: false, refreshed: false, error: "Invalid token.json" };
+      doc = parsed as Record<string, unknown>;
+    } catch {
+      return { ok: false, refreshed: false, error: "Unreadable token.json" };
+    }
+
+    const token = typeof doc.token === "string" ? doc.token : "";
+    const expiryRaw = typeof doc.expiry === "string" ? doc.expiry : "";
+    const expiryMs = expiryRaw ? Date.parse(expiryRaw) : Number.NaN;
+    if (token && Number.isFinite(expiryMs) && expiryMs - nowFn() > minValidSec * 1000) {
+      return { ok: true, refreshed: false };
+    }
+
+    const refreshToken = typeof doc.refresh_token === "string" ? doc.refresh_token : "";
+    const clientId = typeof doc.client_id === "string" ? doc.client_id : "";
+    const clientSecret = typeof doc.client_secret === "string" ? doc.client_secret : "";
+    const tokenUri =
+      typeof doc.token_uri === "string" && doc.token_uri.trim()
+        ? doc.token_uri.trim()
+        : "https://oauth2.googleapis.com/token";
+
+    // Synthetic/test tokens without refresh credentials: skip refresh cleanly.
+    if (!refreshToken || !clientId || !clientSecret) {
+      return { ok: true, refreshed: false };
+    }
+
+    let lastErr = "";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const resp = await exchangeFn(tokenUri, {
+          client_id: clientId,
+          client_secret: clientSecret,
+          refresh_token: refreshToken,
+          grant_type: "refresh_token",
+        });
+        if (!resp.access_token) {
+          lastErr = "OAuth refresh response missing access_token";
+          break;
+        }
+        const expiresIn = Math.max(60, Number(resp.expires_in || 3600));
+        const updated: Record<string, unknown> = {
+          ...doc,
+          token: resp.access_token,
+          expiry: new Date(nowFn() + expiresIn * 1000).toISOString(),
+          ...(resp.refresh_token ? { refresh_token: resp.refresh_token } : {}),
+        };
+        const tmp = `${tpath}.tmp.${process.pid}.${Math.random().toString(36).slice(2, 8)}`;
+        fs.writeFileSync(tmp, JSON.stringify(updated), { mode: 0o600 });
+        fs.renameSync(tmp, tpath);
+        return { ok: true, refreshed: true };
+      } catch (err) {
+        lastErr = err instanceof Error ? err.message : String(err);
+        if (/invalid_grant|HTTP 400|HTTP 401|HTTP 403/i.test(lastErr)) {
+          break;
+        }
+        if (attempt < 2) {
+          await sleepFn(1000 * (attempt + 1));
+        }
+      }
+    }
+
+    return { ok: false, refreshed: false, error: lastErr.slice(0, 240) };
+  })();
+
+  inFlightTokenRefresh.set(key, work);
+  try {
+    return await work;
+  } finally {
+    inFlightTokenRefresh.delete(key);
+  }
 }
 
 export async function completeColabOAuth(
@@ -976,6 +1130,7 @@ export async function getColabAccountStatus(
       const colabBin = findColabBin(colabBinOverride);
       const env = buildColabEnv(stateDir, account);
       const logPath = colabLogPath(stateDir, account);
+      await ensureFreshColabToken(stateDir, account);
 
       let lastErr = "";
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -1534,26 +1689,37 @@ function shellQuote(s: string): string {
   return `'${String(s).replace(/'/g, `'\\''`)}'`;
 }
 
-async function syncTokenToRelay(stateDir: string, account: string, host: string): Promise<boolean> {
-  const tpath = colabTokenPath(stateDir, account);
-  if (!fs.existsSync(tpath)) return false;
-  const tok = fs.readFileSync(tpath, "utf8");
-  const remoteDir = `$HOME/.config/compute/accounts/colab/${shellQuote(account)}/.config/colab-cli`;
-  const remoteCmd = `umask 077; mkdir -p ${remoteDir}; cat > ${remoteDir}/token.json; chmod 600 ${remoteDir}/token.json`;
+function relayControlPath(host: string): string {
+  const hash = crypto.createHash("sha1").update(host).digest("hex").slice(0, 12);
+  return path.join(os.tmpdir(), `compute-ssh-${hash}.sock`);
+}
+
+function buildRelaySshArgs(host: string, connectTimeout = 15): string[] {
+  return [
+    "-o", "ControlMaster=auto",
+    "-o", `ControlPath=${relayControlPath(host)}`,
+    "-o", "ControlPersist=120",
+    "-o", `ConnectTimeout=${connectTimeout}`,
+    "-o", "ServerAliveInterval=15",
+    "-o", "BatchMode=yes",
+  ];
+}
+
+async function warmRelayConnection(host: string, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) return false;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const ok = await new Promise<boolean>((resolve) => {
-      const child = spawn(
-        "ssh",
-        ["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=15", "-o", "BatchMode=yes", host, remoteCmd],
-        { stdio: ["pipe", "ignore", "ignore"] }
-      );
-      child.on("error", () => resolve(false));
-      child.on("close", (code) => resolve(code === 0));
-      child.stdin.on("error", () => {});
-      child.stdin.end(tok, "utf8");
-    });
-    if (ok) return true;
-    if (attempt === 0) await sleepAbortable(1500);
+    if (signal?.aborted) return false;
+    try {
+      await execFileAsync("ssh", [...buildRelaySshArgs(host, 15), host, "true"], {
+        timeout: 20_000,
+        signal,
+      });
+      return true;
+    } catch {
+      if (attempt === 0 && !signal?.aborted) {
+        await sleepAbortable(1200, signal);
+      }
+    }
   }
   return false;
 }
@@ -1567,29 +1733,128 @@ async function tryRelayGrabAndAdopt(
   { retries = 2, backoff = 5, timeout = 45, signal }: { retries?: number; backoff?: number; timeout?: number; signal?: AbortSignal } = {}
 ): Promise<{ ok: boolean; error?: string; httpStatus?: number | null }> {
   if (signal?.aborted) return { ok: false, error: "aborted", httpStatus: null };
-  const synced = await syncTokenToRelay(stateDir, account, host);
-  if (!synced) return { ok: false, error: `Failed to sync token to relay '${host}'`, httpStatus: null };
+  await ensureFreshColabToken(stateDir, account);
+  const tpath = colabTokenPath(stateDir, account);
+  if (!fs.existsSync(tpath)) {
+    return { ok: false, error: `token.json not found for '${account}'`, httpStatus: null };
+  }
+  const tok = fs.readFileSync(tpath, "utf8");
   if (signal?.aborted) return { ok: false, error: "aborted", httpStatus: null };
 
   const flagsStr = cardToColabFlags(card).map(shellQuote).join(" ");
   const remoteHome = `$HOME/.config/compute/accounts/colab/${shellQuote(account)}`;
+  const remoteDir = `${remoteHome}/.config/colab-cli`;
+  // Single SSH channel: pipe token.json via stdin, run colab new with </dev/null, then emit sessions.json.
   const remoteCmd = [
+    `umask 077`,
+    `mkdir -p ${remoteDir}`,
+    `cat > ${remoteDir}/token.json`,
+    `chmod 600 ${remoteDir}/token.json`,
     'export PATH="$HOME/.local/bin:$PATH"',
-    `mkdir -p ${remoteHome}/.config/colab-cli`,
-    `HOME=${remoteHome} PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring COLAB_CLI_ASSIGN_RETRIES=${retries} COLAB_CLI_RETRY_BACKOFF=${backoff} COLAB_CLI_REQUEST_TIMEOUT=${timeout} colab new -s ${shellQuote(sessionName)} ${flagsStr}`,
-    `cat ${remoteHome}/.config/colab-cli/sessions.json`,
+    `HOME=${remoteHome} PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring COLAB_CLI_ASSIGN_RETRIES=${retries} COLAB_CLI_RETRY_BACKOFF=${backoff} COLAB_CLI_REQUEST_TIMEOUT=${timeout} colab new -s ${shellQuote(sessionName)} ${flagsStr} </dev/null`,
+    `cat ${remoteDir}/sessions.json`,
   ].join(" && ");
 
+  const sshTimeoutMs = ((retries + 1) * (timeout + backoff + 15) + 20) * 1000;
+
+  const runOnce = (): Promise<{ ok: boolean; stdout: string; stderr: string; code: number }> =>
+    new Promise((resolve) => {
+      const child = spawn("ssh", [...buildRelaySshArgs(host, 15), host, remoteCmd], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+
+      const finish = (res: { ok: boolean; stdout: string; stderr: string; code: number }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        resolve(res);
+      };
+
+      const onAbort = () => {
+        try { child.kill("SIGTERM"); } catch {}
+        const kt = setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch {}
+        }, 1000);
+        kt.unref();
+        finish({ ok: false, stdout, stderr: "aborted", code: 130 });
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      const timer = setTimeout(() => {
+        try { child.kill("SIGTERM"); } catch {}
+        const kt = setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch {}
+        }, 1000);
+        kt.unref();
+        finish({
+          ok: false,
+          stdout,
+          stderr: stderr || `Relay SSH command timed out after ${Math.round(sshTimeoutMs / 1000)}s`,
+          code: 124,
+        });
+      }, sshTimeoutMs);
+      timer.unref();
+
+      child.stdout.on("data", (d: Buffer) => {
+        if (stdout.length < 4 * 1024 * 1024) stdout += d.toString("utf8");
+      });
+      child.stderr.on("data", (d: Buffer) => {
+        if (stderr.length < 4 * 1024 * 1024) stderr += d.toString("utf8");
+      });
+      child.on("error", (err) => {
+        finish({ ok: false, stdout, stderr: err.message || "ssh spawn failed", code: 1 });
+      });
+      child.on("close", (code) => {
+        finish({ ok: code === 0, stdout, stderr, code: typeof code === "number" ? code : 1 });
+      });
+      child.stdin.on("error", () => {});
+      child.stdin.end(tok, "utf8");
+    });
+
+  let lastRes: { ok: boolean; stdout: string; stderr: string; code: number } = {
+    ok: false,
+    stdout: "",
+    stderr: "relay grab failed",
+    code: 1,
+  };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    lastRes = await runOnce();
+    if (lastRes.ok || signal?.aborted) break;
+    const isTransientSsh =
+      /banner exchange|Connection timed out|Connection reset|Broken pipe|kex_exchange_identification|Mux|ControlSocket/i.test(
+        lastRes.stderr
+      ) || isTransientColabNetError(lastRes.stderr);
+    if (!isTransientSsh || attempt >= 1) break;
+    await sleepAbortable(1500, signal);
+  }
+
+  if (!lastRes.ok) {
+    const cleanErr = cleanColabOutput(lastRes.stderr);
+    const cleanOut = cleanColabOutput(lastRes.stdout);
+    const combined = `${cleanErr}\n${cleanOut}`;
+    return {
+      ok: false,
+      error: (cleanErr || cleanOut || "relay grab failed").slice(0, 240),
+      httpStatus: extractHttpStatus(combined),
+    };
+  }
+
   try {
-    const { stdout } = await execFileAsync(
-      "ssh",
-      ["-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", "-o", "BatchMode=yes", host, remoteCmd],
-      { timeout: ((retries + 1) * (timeout + backoff + 15) + 15) * 1000, maxBuffer: 4 * 1024 * 1024, signal }
-    );
     // Extract trailing JSON object (sessions.json) from stdout
-    const idx = stdout.lastIndexOf("{");
+    const idx = lastRes.stdout.lastIndexOf("{");
     if (idx < 0) return { ok: false, error: "Relay did not return sessions.json", httpStatus: null };
-    const remoteJson = JSON.parse(stdout.slice(idx)) as Record<string, unknown>;
+    const remoteJson = JSON.parse(lastRes.stdout.slice(idx)) as Record<string, unknown>;
     const remoteSessions =
       remoteJson.sessions && typeof remoteJson.sessions === "object"
         ? (remoteJson.sessions as Record<string, unknown>)
@@ -1613,12 +1878,11 @@ async function tryRelayGrabAndAdopt(
     fs.writeFileSync(localPath, JSON.stringify(localDoc, null, 2), { mode: 0o600 });
     return { ok: true, httpStatus: 200 };
   } catch (err) {
-    const e = err as ExecErr;
-    const combined = `${e.stderr || ""}\n${e.stdout || ""}\n${e.message || ""}`;
+    const e = err as Error;
     return {
       ok: false,
-      error: (e.stderr || e.message || "relay grab failed").slice(0, 240),
-      httpStatus: extractHttpStatus(combined),
+      error: (e.message || "Failed to parse relay sessions.json").slice(0, 240),
+      httpStatus: null,
     };
   }
 }
@@ -1817,6 +2081,198 @@ function recordRouteResult(
 export interface ColabProxyOps {
   getCurrentNode: (cfg: ColabProxyRotationConfig) => Promise<string | null>;
   setNode: (cfg: ColabProxyRotationConfig, node: string) => Promise<boolean>;
+  discoverNodes?: (cfg: ColabProxyRotationConfig, signal?: AbortSignal) => Promise<string[]>;
+}
+
+const PROXY_SKIP_TYPES = new Set([
+  "Selector",
+  "URLTest",
+  "Fallback",
+  "LoadBalance",
+  "Relay",
+  "Direct",
+  "Reject",
+  "RejectDrop",
+  "Pass",
+  "Compatible",
+  "Dns",
+]);
+
+const PROXY_PREFERRED_TYPES = new Set([
+  "Vless",
+  "Trojan",
+  "Shadowsocks",
+  "VMess",
+  "ShadowsocksR",
+  "HTTP",
+  "Socks5",
+]);
+
+const PROXY_META_RE = /剩余流量|套餐到期|距离下次重置|官网|网址|过期|到期|traffic|expire/i;
+const PROXY_BLOCKED_REGION_RE = /🇭🇰|香港|\bHK\b|HKBN|🇨🇳|中国|🇲🇴|澳门|\bMO\b|🇷🇺|俄罗斯|\bRU\b/i;
+
+export function isExcludedProxyNode(name: string, extraPatterns?: string[]): boolean {
+  if (!name || PROXY_META_RE.test(name) || PROXY_BLOCKED_REGION_RE.test(name)) {
+    return true;
+  }
+  if (extraPatterns && extraPatterns.length > 0) {
+    const lower = name.toLowerCase();
+    for (const pat of extraPatterns) {
+      if (pat && lower.includes(pat.toLowerCase())) return true;
+    }
+  }
+  return false;
+}
+
+export function classifyProxyRegion(name: string): string {
+  if (/🇺🇸|美国|\bUS\b|洛杉矶|纽约|凤凰城|圣何塞|西雅图|达拉斯|芝加哥/i.test(name)) return "US";
+  if (/🇯🇵|日本|\bJP\b|东京|大阪/i.test(name)) return "JP";
+  if (/🇹🇼|台湾|\bTW\b|台北/i.test(name)) return "TW";
+  if (/🇸🇬|新加坡|\bSG\b|狮城/i.test(name)) return "SG";
+  if (/🇰🇷|韩国|\bKR\b|首尔/i.test(name)) return "KR";
+  if (/🇬🇧|英国|\bUK\b|伦敦/i.test(name)) return "UK";
+  if (/🇩🇪|德国|\bDE\b|法兰克福/i.test(name)) return "DE";
+  if (/🇳🇱|荷兰|\bNL\b|阿姆斯特丹/i.test(name)) return "NL";
+  if (/🇫🇷|法国|\bFR\b|巴黎/i.test(name)) return "FR";
+  if (/🇨🇦|加拿大|\bCA\b|多伦多|温哥华/i.test(name)) return "CA";
+  if (/🇦🇺|澳大利亚|澳洲|\bAU\b|悉尼/i.test(name)) return "AU";
+  return "OTHER";
+}
+
+export interface ProbedProxyNode {
+  name: string;
+  type: string;
+  delayMs: number;
+}
+
+/**
+ * Pick up to `maxNodes` healthy proxy nodes maximizing distinct regions while preferring
+ * reliable TCP protocols (VLESS/Trojan/SS/VMess) and lower Colab-reachability latency.
+ */
+export function selectDiverseProxyNodes(
+  probed: ProbedProxyNode[],
+  { maxNodes = 4 }: { maxNodes?: number } = {}
+): string[] {
+  const limit = Math.max(1, Math.min(12, Math.round(maxNodes)));
+  const sorted = [...probed]
+    .filter((n) => Number.isFinite(n.delayMs) && n.delayMs > 0)
+    .sort((a, b) => {
+      const ta = PROXY_PREFERRED_TYPES.has(a.type) ? 0 : 1;
+      const tb = PROXY_PREFERRED_TYPES.has(b.type) ? 0 : 1;
+      return ta - tb || a.delayMs - b.delayMs || a.name.localeCompare(b.name);
+    });
+
+  // Group by region preserving per-region quality order
+  const byRegion = new Map<string, ProbedProxyNode[]>();
+  for (const item of sorted) {
+    const reg = classifyProxyRegion(item.name);
+    const list = byRegion.get(reg);
+    if (list) list.push(item);
+    else byRegion.set(reg, [item]);
+  }
+
+  // Round-robin across regions (fastest region first) so we probe US + JP + TW + ... before 2nd US
+  const regionQueues = [...byRegion.values()].sort((a, b) => {
+    const ta = PROXY_PREFERRED_TYPES.has(a[0].type) ? 0 : 1;
+    const tb = PROXY_PREFERRED_TYPES.has(b[0].type) ? 0 : 1;
+    return ta - tb || a[0].delayMs - b[0].delayMs;
+  });
+
+  const picked: string[] = [];
+  let depth = 0;
+  while (picked.length < limit) {
+    let addedInPass = false;
+    for (const queue of regionQueues) {
+      if (depth < queue.length) {
+        picked.push(queue[depth].name);
+        addedInPass = true;
+        if (picked.length >= limit) break;
+      }
+    }
+    if (!addedInPass) break;
+    depth++;
+  }
+  return picked;
+}
+
+const proxyDiscoveryCache = new Map<string, { nodes: string[]; expiresAt: number }>();
+const PROXY_DISCOVERY_TTL_MS = 5 * 60 * 1000;
+
+async function discoverMihomoProxyNodes(
+  cfg: ColabProxyRotationConfig,
+  signal?: AbortSignal
+): Promise<string[]> {
+  const cacheKey = `${cfg.api_url}::${cfg.group}::${cfg.max_nodes ?? 4}::${cfg.probe_url ?? ""}`;
+  const cached = proxyDiscoveryCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now() && cached.nodes.length > 0) {
+    return cached.nodes;
+  }
+
+  const headers: Record<string, string> = {};
+  if (cfg.secret) headers.Authorization = `Bearer ${cfg.secret}`;
+
+  let proxiesMap: Record<string, { type?: string; all?: string[] }> = {};
+  try {
+    const res = await fetch(`${cfg.api_url}/proxies`, {
+      headers,
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return [];
+    const body = (await res.json()) as { proxies?: Record<string, { type?: string; all?: string[] }> };
+    proxiesMap = body?.proxies && typeof body.proxies === "object" ? body.proxies : {};
+  } catch {
+    return [];
+  }
+
+  const groupObj = proxiesMap[cfg.group];
+  if (!groupObj || !Array.isArray(groupObj.all)) return [];
+
+  const candidates = groupObj.all.filter((name) => {
+    const info = proxiesMap[name];
+    if (!info || PROXY_SKIP_TYPES.has(String(info.type || ""))) return false;
+    return !isExcludedProxyNode(name, cfg.exclude_patterns);
+  });
+  if (candidates.length === 0) return [];
+
+  const probeUrl = cfg.probe_url || "https://colab.research.google.com/favicon.ico";
+  const probed: ProbedProxyNode[] = [];
+  const concurrency = 10;
+  let cursor = 0;
+
+  const worker = async () => {
+    while (cursor < candidates.length && !signal?.aborted) {
+      const name = candidates[cursor++];
+      const q = new URLSearchParams({ url: probeUrl, timeout: "3500" });
+      try {
+        const res = await fetch(
+          `${cfg.api_url}/proxies/${encodeURIComponent(name)}/delay?${q.toString()}`,
+          {
+            headers,
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500),
+          }
+        );
+        if (!res.ok) continue;
+        const data = (await res.json()) as { delay?: unknown };
+        const delayMs = Number(data?.delay);
+        if (Number.isFinite(delayMs) && delayMs > 0) {
+          probed.push({
+            name,
+            type: String(proxiesMap[name]?.type || ""),
+            delayMs,
+          });
+        }
+      } catch {
+        // node timed out or unreachable
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, () => worker()));
+  const selected = selectDiverseProxyNodes(probed, { maxNodes: cfg.max_nodes ?? 4 });
+  if (selected.length > 0) {
+    proxyDiscoveryCache.set(cacheKey, { nodes: selected, expiresAt: Date.now() + PROXY_DISCOVERY_TTL_MS });
+  }
+  return selected;
 }
 
 let proxyRotationQueue: Promise<unknown> = Promise.resolve();
@@ -1878,6 +2334,7 @@ const defaultColabProxyOps: ColabProxyOps = {
       return false;
     }
   },
+  discoverNodes: discoverMihomoProxyNodes,
 };
 
 export async function colabGrab(
@@ -2094,7 +2551,28 @@ export async function colabGrab(
 
       const routeStats = loadColabRouteStats(stateDir);
       const rankedEligible = rankColabAccounts(eligible, routeStats, nowFn());
-      const proxyNodes = proxyRotation?.nodes?.filter(Boolean) ?? [];
+
+      // Pre-refresh OAuth tokens on the healthy default route before starting parallel waves / proxy switches
+      // so `google-colab-cli` never hits oauth2.googleapis.com during a wave or falls back to interactive auth.
+      await Promise.all(rankedEligible.map((a) => ensureFreshColabToken(stateDir, a.name)));
+      if (signal?.aborted) return cancelledResult();
+
+      let proxyNodes = proxyRotation?.nodes?.filter(Boolean) ?? [];
+      if (proxyRotation && (proxyRotation.auto_discover || proxyNodes.length === 0) && proxyOps.discoverNodes) {
+        try {
+          const discovered = await proxyOps.discoverNodes(proxyRotation, signal);
+          if (discovered.length > 0) {
+            proxyNodes = discovered;
+            log(
+              `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Discovered ${discovered.length} healthy proxy node(s) in '${proxyRotation.group}': ${discovered.join(", ")}`
+            );
+          }
+        } catch {
+          // fall back to static nodes if configured
+        }
+      }
+      if (signal?.aborted) return cancelledResult();
+
       const baseRoutes: Array<{ label: string; relayHost: string | null; proxyNode: string | null }> = [
         { label: "local", relayHost: null, proxyNode: null },
         ...relayHosts.map((host) => ({ label: `relay:${host}`, relayHost: host, proxyNode: null })),
@@ -2172,7 +2650,7 @@ export async function colabGrab(
                 let routeHttpStatus: number | null = null;
 
                 if (!route.relayHost) {
-                  const r = await execColabObserved(bin, args, env, {
+                  let r = await execColabObserved(bin, args, env, {
                     timeoutMs: ((policy.retries + 1) * (policy.timeout + policy.backoff + 10) + 15) * 1000,
                     logPath: colabLogPath(stateDir, acct.name),
                     signal: waveCtrl.signal,
@@ -2194,6 +2672,25 @@ export async function colabGrab(
                       });
                     },
                   });
+                  // Retry once on transient TLS/proxy EOF errors (e.g. UNEXPECTED_EOF_WHILE_READING right after proxy switch)
+                  if (
+                    !r.ok &&
+                    r.httpStatus === null &&
+                    !waveCtrl.signal.aborted &&
+                    isTransientColabNetError(r.stderr || r.stdout)
+                  ) {
+                    log(
+                      `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Transient network/TLS error on ${acct.name}/${route.label}; retrying once...`
+                    );
+                    await sleepFn(1500, waveCtrl.signal);
+                    if (!waveCtrl.signal.aborted) {
+                      r = await execColabObserved(bin, args, env, {
+                        timeoutMs: ((policy.retries + 1) * (policy.timeout + policy.backoff + 10) + 15) * 1000,
+                        logPath: colabLogPath(stateDir, acct.name),
+                        signal: waveCtrl.signal,
+                      });
+                    }
+                  }
                   routeOk = r.ok;
                   routeErr = r.stderr || r.stdout;
                   routeHttpStatus = r.httpStatus;
@@ -2300,7 +2797,12 @@ export async function colabGrab(
           });
           if (skippedProxy) continue;
         } else {
-          await runWave();
+          if (route.relayHost && waveAccounts.length > 1) {
+            await warmRelayConnection(route.relayHost, signal);
+          }
+          if (!signal?.aborted) {
+            await runWave();
+          }
         }
 
         if (signal?.aborted) {
