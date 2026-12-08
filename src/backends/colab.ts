@@ -731,10 +731,57 @@ async function defaultTokenExchange(
   tokenUri: string,
   payload: Record<string, string>
 ): Promise<{ access_token?: string; refresh_token?: string; expires_in?: number }> {
+  const formBody = new URLSearchParams(payload).toString();
+  const proxyUrl = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.ALL_PROXY || process.env.all_proxy;
+
+  // Node.js built-in fetch() ignores HTTP(S)_PROXY env vars by default; when a proxy is configured,
+  // use curl so OAuth token exchange reaches oauth2.googleapis.com reliably through the proxy.
+  if (proxyUrl) {
+    try {
+      const { stdout } = await execFileAsync(
+        "curl",
+        [
+          "-sS",
+          "-m",
+          "25",
+          "--connect-timeout",
+          "10",
+          "-X",
+          "POST",
+          "-H",
+          "Content-Type: application/x-www-form-urlencoded",
+          "--data-raw",
+          formBody,
+          "-w",
+          "\n%{http_code}",
+          tokenUri,
+        ],
+        { timeout: 30_000, maxBuffer: 2 * 1024 * 1024 }
+      );
+      const lastNl = stdout.lastIndexOf("\n");
+      const text = lastNl >= 0 ? stdout.slice(0, lastNl) : stdout;
+      const status = Number.parseInt(lastNl >= 0 ? stdout.slice(lastNl + 1).trim() : "0", 10);
+      if (status < 200 || status >= 300) {
+        throw new Error(`OAuth token exchange failed (HTTP ${status || "ERR"}): ${text.slice(0, 240)}`);
+      }
+      return JSON.parse(text) as { access_token?: string; refresh_token?: string; expires_in?: number };
+    } catch (err) {
+      if (err instanceof Error && err.message.startsWith("OAuth token exchange failed")) {
+        throw err;
+      }
+      // If curl is missing, fall through to native fetch()
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== "ENOENT") {
+        throw new Error(`OAuth token exchange failed via proxy: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+  }
+
   const res = await fetch(tokenUri, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams(payload).toString(),
+    body: formBody,
+    signal: AbortSignal.timeout(25_000),
   });
   const text = await res.text();
   if (!res.ok) {
@@ -780,9 +827,6 @@ export async function completeColabOAuth(
     scopes: string[];
     expires_at: number;
   };
-  // Single-use: delete immediately
-  try { fs.unlinkSync(pendingFile); } catch {}
-
   if (pending.account !== account) {
     return {
       ok: false,
@@ -791,6 +835,7 @@ export async function completeColabOAuth(
     };
   }
   if (Date.now() > pending.expires_at) {
+    try { fs.unlinkSync(pendingFile); } catch {}
     return { ok: false, status: 400, error: "OAuth login session expired; start a new login" };
   }
 
@@ -804,6 +849,9 @@ export async function completeColabOAuth(
     grant_type: "authorization_code",
     code_verifier: pending.code_verifier,
   });
+
+  // Single-use: delete pending state only after successful token exchange
+  try { fs.unlinkSync(pendingFile); } catch {}
 
   if (!tokResp.access_token) {
     return { ok: false, status: 400, error: "OAuth response did not include access_token" };
