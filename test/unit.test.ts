@@ -3412,7 +3412,10 @@ test("proxy node discovery filters HK/meta, prefers TCP/VLESS, and picks region-
   assert.equal(isExcludedProxyNode("🇺🇸美国凤凰城1号-0.1倍率"), false);
   assert.equal(isExcludedProxyNode("🇺🇸美国凤凰城1号-0.1倍率", ["凤凰城"]), true);
 
-  assert.equal(classifyProxyRegion("🇺🇸美国凤凰城1号-0.1倍率"), "US");
+  assert.equal(classifyProxyRegion("🇺🇸美国凤凰城1号-0.1倍率"), "US-WEST");
+  assert.equal(classifyProxyRegion("🇺🇸美国纽约-0.01倍率"), "US-EAST");
+  assert.equal(classifyProxyRegion("🇺🇸美国ai-0.1倍率"), "US-EAST");
+  assert.equal(classifyProxyRegion("🇺🇸美国1号-0.1倍率"), "US");
   assert.equal(classifyProxyRegion("🇯🇵AWS日本1号"), "JP");
   assert.equal(classifyProxyRegion("🇹🇼台湾"), "TW");
 
@@ -3421,18 +3424,19 @@ test("proxy node discovery filters HK/meta, prefers TCP/VLESS, and picks region-
       { name: "🇺🇸美国凤凰城专线4-0.1倍率", type: "Hysteria2", delayMs: 180 },
       { name: "🇺🇸美国凤凰城1号-0.1倍率", type: "Vless", delayMs: 235 },
       { name: "🇺🇸美国凤凰城2号-0.1倍率", type: "Vless", delayMs: 250 },
+      { name: "🇺🇸美国纽约-0.01倍率", type: "Hysteria2", delayMs: 320 },
       { name: "🇯🇵AWS日本1号", type: "Vless", delayMs: 296 },
       { name: "🇯🇵AWS日本2号", type: "Vless", delayMs: 650 },
       { name: "🇹🇼台湾", type: "Vless", delayMs: 360 },
     ],
     { maxNodes: 4 }
   );
-  // Round-robin across US, JP, TW (preferring Vless over Hysteria2), then 2nd US Vless
+  // Round-robin across US-WEST, JP, TW (VLESS first), plus US-EAST (New York) instead of a 2nd Phoenix node
   assert.deepEqual(picked, [
     "🇺🇸美国凤凰城1号-0.1倍率",
     "🇯🇵AWS日本1号",
     "🇹🇼台湾",
-    "🇺🇸美国凤凰城2号-0.1倍率",
+    "🇺🇸美国纽约-0.01倍率",
   ]);
 
   // Config parsing supports auto_discover without static nodes

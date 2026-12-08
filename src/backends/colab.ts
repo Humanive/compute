@@ -2124,7 +2124,15 @@ export function isExcludedProxyNode(name: string, extraPatterns?: string[]): boo
 }
 
 export function classifyProxyRegion(name: string): string {
-  if (/🇺🇸|美国|\bUS\b|洛杉矶|纽约|凤凰城|圣何塞|西雅图|达拉斯|芝加哥/i.test(name)) return "US";
+  // Split US East vs US West so proxy auto-discovery covers distinct Google Colab GCP pools
+  // (US East exits e.g. New York can route to europe-west4 / us-east, while Phoenix/LA route to us-west/central).
+  if (/纽约|华盛顿|弗吉尼亚|亚特兰大|迈阿密|波士顿|芝加哥|达拉斯|美东|美国ai|us[-_\s]?east|\bnyc?\b|new\s*york|virginia|ashburn|atlanta|miami|chicago|dallas/i.test(name)) {
+    return "US-EAST";
+  }
+  if (/凤凰城|洛杉矶|圣何塞|硅谷|旧金山|西雅图|拉斯维加斯|美西|us[-_\s]?west|\blax?\b|\bsjc?\b|phoenix|los\s*angeles|san\s*jose|seattle|silicon/i.test(name)) {
+    return "US-WEST";
+  }
+  if (/🇺🇸|美国|\bUS\b/i.test(name)) return "US";
   if (/🇯🇵|日本|\bJP\b|东京|大阪/i.test(name)) return "JP";
   if (/🇹🇼|台湾|\bTW\b|台北/i.test(name)) return "TW";
   if (/🇸🇬|新加坡|\bSG\b|狮城/i.test(name)) return "SG";
