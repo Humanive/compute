@@ -3418,6 +3418,10 @@ test("proxy node discovery filters HK/meta, prefers TCP/VLESS, and picks region-
   assert.equal(classifyProxyRegion("🇺🇸美国1号-0.1倍率"), "US");
   assert.equal(classifyProxyRegion("🇯🇵AWS日本1号"), "JP");
   assert.equal(classifyProxyRegion("🇹🇼台湾"), "TW");
+  assert.equal(classifyProxyRegion("[alt] 🇩🇪 德国 AnyTLS 01"), "DE");
+  assert.equal(classifyProxyRegion("[alt] 🇸🇬 新加坡 AnyTLS 03"), "SG");
+  assert.equal(classifyProxyRegion("[alt] 🇮🇳 印度 Reality 01"), "IN");
+  assert.equal(classifyProxyRegion("[alt] 🇳🇬 尼日利亚 Reality 01"), "NG");
 
   const picked = selectDiverseProxyNodes(
     [
@@ -3428,14 +3432,16 @@ test("proxy node discovery filters HK/meta, prefers TCP/VLESS, and picks region-
       { name: "🇯🇵AWS日本1号", type: "Vless", delayMs: 296 },
       { name: "🇯🇵AWS日本2号", type: "Vless", delayMs: 650 },
       { name: "🇹🇼台湾", type: "Vless", delayMs: 360 },
+      { name: "[alt] 🇩🇪 德国 AnyTLS 01", type: "AnyTLS", delayMs: 516 },
     ],
-    { maxNodes: 4 }
+    { maxNodes: 5 }
   );
-  // Round-robin across US-WEST, JP, TW (VLESS first), plus US-EAST (New York) instead of a 2nd Phoenix node
+  // Round-robin across US-WEST, JP, TW, DE (VLESS/AnyTLS TCP first), plus US-EAST (New York) instead of a 2nd Phoenix node
   assert.deepEqual(picked, [
     "🇺🇸美国凤凰城1号-0.1倍率",
     "🇯🇵AWS日本1号",
     "🇹🇼台湾",
+    "[alt] 🇩🇪 德国 AnyTLS 01",
     "🇺🇸美国纽约-0.01倍率",
   ]);
 

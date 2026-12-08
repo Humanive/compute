@@ -2099,6 +2099,7 @@ const PROXY_SKIP_TYPES = new Set([
 
 const PROXY_PREFERRED_TYPES = new Set([
   "Vless",
+  "AnyTLS",
   "Trojan",
   "Shadowsocks",
   "VMess",
@@ -2143,6 +2144,8 @@ export function classifyProxyRegion(name: string): string {
   if (/🇫🇷|法国|\bFR\b|巴黎/i.test(name)) return "FR";
   if (/🇨🇦|加拿大|\bCA\b|多伦多|温哥华/i.test(name)) return "CA";
   if (/🇦🇺|澳大利亚|澳洲|\bAU\b|悉尼/i.test(name)) return "AU";
+  if (/🇮🇳|印度|\bIN\b|孟买|mumbai/i.test(name)) return "IN";
+  if (/🇳🇬|尼日利亚|\bNG\b|拉各斯|lagos/i.test(name)) return "NG";
   return "OTHER";
 }
 
