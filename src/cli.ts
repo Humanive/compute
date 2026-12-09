@@ -40,6 +40,7 @@ Daily Compute:
   compute pull | download <ssh:id|colab> <remote_path> [local_path] [-t target] [-o local_path]
   compute release <session | op_id> [--provider colab|op]
   compute cancel <op_id>
+  compute history [--limit N] [--json]
   compute feedback <title...> [--body "..."] [--type bug|feature|gap|feedback] [--image <path>[,path2]] [--context "..."]
 
 Kaggle Scripts & Datasets:
@@ -806,6 +807,90 @@ function formatHostsTable(data: {
         `ssh:${h.id} -> ${h.host} | isolation=${h.isolation || "?"}${h.owner ? ` | owner=${h.owner}` : ""}${h.description ? ` | ${h.description}` : ""}`
     )
     .join("\n");
+}
+
+function formatColabHistory(data: {
+  log_path?: string;
+  total?: number;
+  summary?: {
+    hits?: number;
+    misses?: number;
+    hit_rate?: number;
+    by_card?: Record<string, { hits: number; misses: number; avg_hit_sec: number | null }>;
+    by_region?: Record<string, { hits: number; misses: number }>;
+  };
+  leaderboard?: Array<{
+    card: string;
+    route: string;
+    region: string;
+    score: number;
+    ok_count: number;
+    fail_count: number;
+    last_ok_at: string | null;
+    last_duration_ms: number | null;
+  }>;
+  recent?: Array<{
+    timestamp: string;
+    ok: boolean;
+    card: string;
+    gpu?: string | null;
+    account?: string | null;
+    route?: string | null;
+    region?: string | null;
+    probe?: boolean;
+    duration_ms?: number;
+    last_http_status?: number | null;
+    error?: string | null;
+  }>;
+}): string {
+  const lines: string[] = [];
+  const total = data.total ?? 0;
+  const hits = data.summary?.hits ?? 0;
+  const misses = data.summary?.misses ?? 0;
+  const pct = total > 0 ? `${Math.round(((data.summary?.hit_rate ?? 0) * 1000)) / 10}%` : "0%";
+  lines.push(`Colab Grab History: ${total} total | ${hits} hits | ${misses} misses (${pct})`);
+  if (data.log_path) lines.push(`Log file: ${data.log_path}`);
+
+  const byCard = Object.entries(data.summary?.by_card || {});
+  if (byCard.length > 0) {
+    lines.push("\nBy Card:");
+    for (const [card, st] of byCard) {
+      const cTot = st.hits + st.misses;
+      const cPct = cTot > 0 ? Math.round((st.hits / cTot) * 100) : 0;
+      const avg = st.avg_hit_sec !== null ? ` | avg hit ${st.avg_hit_sec}s` : "";
+      lines.push(`  ${card.padEnd(10)} ${st.hits}/${cTot} (${cPct}%)${avg}`);
+    }
+  }
+
+  const lb = (data.leaderboard || []).slice(0, 10);
+  if (lb.length > 0) {
+    lines.push("\nTop Routes (score-ranked):");
+    for (const r of lb) {
+      const dur = r.last_duration_ms ? ` ${(r.last_duration_ms / 1000).toFixed(1)}s` : "";
+      lines.push(
+        `  [${String(r.score).padStart(2)}] ${r.card.padEnd(9)} ${r.region.padEnd(7)} ${r.route} (ok=${r.ok_count} fail=${r.fail_count}${dur})`
+      );
+    }
+  }
+
+  const recent = (data.recent || []).slice(0, 15);
+  if (recent.length > 0) {
+    lines.push(`\nRecent (${recent.length}):`);
+    for (const e of recent) {
+      const ts = (e.timestamp || "").replace("T", " ").slice(0, 19);
+      const tag = e.ok ? "HIT " : "MISS";
+      const sec = e.duration_ms ? `${(e.duration_ms / 1000).toFixed(1)}s` : "-";
+      const probeTag = e.probe ? " [probe]" : "";
+      const detail = e.ok
+        ? `${e.account || "-"} @ ${e.route || "-"} (${e.region || "-"})`
+        : `${e.route || "-"} HTTP ${e.last_http_status ?? "-"}${e.error ? ` — ${e.error.slice(0, 60)}` : ""}`;
+      lines.push(`  ${ts}Z | ${tag} | ${(e.card || "?").padEnd(9)} | ${sec.padStart(6)} | ${detail}${probeTag}`);
+    }
+  } else {
+    lines.push("\n(no grab history recorded yet)");
+  }
+
+  return lines.join("\n");
 }
 
 async function runAccountLogin(
@@ -1602,6 +1687,16 @@ async function main(): Promise<void> {
     case "cancel": {
       if (!pos[0]) throw new Error("Usage: compute cancel <op_id>");
       out = await req("POST", `/v1/ops/${encodeURIComponent(pos[0])}/cancel`);
+      break;
+    }
+    case "history": {
+      const qs = new URLSearchParams();
+      if (strFlag(flags, "limit")) qs.set("limit", String(strFlag(flags, "limit")));
+      const data = await req<Parameters<typeof formatColabHistory>[0]>(
+        "GET",
+        `/v1/colab/history${qs.toString() ? `?${qs.toString()}` : ""}`
+      );
+      out = flags.json ? data : formatColabHistory(data);
       break;
     }
     case "feedback": {

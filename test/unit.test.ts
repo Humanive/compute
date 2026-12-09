@@ -17,6 +17,7 @@ import {
   computePoliteWatchDelaySec,
   ensureFreshColabToken,
   extractHttpStatus,
+  getColabGrabHistory,
   isExcludedProxyNode,
   isRetryableColabFailure,
   isTransientColabNetError,
@@ -3533,6 +3534,111 @@ exit 0
     assert.equal(res.card, "L4");
     assert.equal(fs.readFileSync(counterFile, "utf8").trim(), "2");
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("colabGrab appends structured JSONL history and GET /v1/colab/history aggregates stats", async () => {
+  const dir = mkTmpDir();
+  const server = createComputeServer({ stateDir: dir });
+  try {
+    const acctDir = path.join(dir, "accounts", "colab", "ultra", ".config", "colab-cli");
+    fs.mkdirSync(acctDir, { recursive: true });
+    fs.writeFileSync(path.join(acctDir, "token.json"), JSON.stringify({ access_token: "tok" }), "utf8");
+
+    const modeFile = path.join(dir, "mode.txt");
+    fs.writeFileSync(modeFile, "hit", "utf8");
+    const fakeBin = path.join(dir, "fake-colab-hist.sh");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env bash
+set -e
+if [ "$1" = "usage" ]; then
+  echo "Current balance: 100.00 compute units"
+  echo "Active assignments: 0"
+  exit 0
+fi
+if [ "$1" = "new" ]; then
+  MODE=$(cat ${JSON.stringify(modeFile)})
+  if [ "$MODE" = "hit" ]; then
+    echo "Created session"
+    exit 0
+  fi
+  echo "HTTP 503 Service Unavailable" >&2
+  exit 1
+fi
+if [ "$1" = "exec" ]; then
+  echo "NVIDIA A100-SXM4-80GB, 81920"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    const hit = await colabGrab(dir, {
+      card: "A100-80G",
+      probe: true,
+      colabBin: fakeBin,
+      retries: 0,
+      backoff: 0,
+      timeout: 15,
+      sleepFn: async () => {},
+    });
+    assert.equal(hit.ok, true);
+
+    fs.writeFileSync(modeFile, "miss", "utf8");
+    const miss = await colabGrab(dir, {
+      card: "H100",
+      colabBin: fakeBin,
+      retries: 0,
+      backoff: 0,
+      timeout: 15,
+      sleepFn: async () => {},
+    });
+    assert.equal(miss.ok, false);
+
+    const hist = getColabGrabHistory(dir, { limit: 10 });
+    assert.equal(hist.ok, true);
+    assert.equal(hist.total, 2);
+    assert.equal(hist.summary.hits, 1);
+    assert.equal(hist.summary.misses, 1);
+    assert.equal(hist.summary.hit_rate, 0.5);
+    assert.equal(hist.summary.by_card["A100-80G"]?.hits, 1);
+    assert.equal(hist.summary.by_card["H100"]?.misses, 1);
+    assert.equal(hist.recent.length, 2);
+    assert.equal(hist.recent[0]?.ok, false);
+    assert.equal(hist.recent[0]?.card, "H100");
+    assert.equal(hist.recent[1]?.ok, true);
+    assert.equal(hist.recent[1]?.card, "A100-80G");
+    assert.equal(hist.recent[1]?.probe, true);
+    assert.ok(hist.leaderboard.length >= 1);
+
+    const adminKey = createKey(dir, { user: "owner", role: "admin", allowed_providers: ["*"] });
+    const sshOnlyKey = createKey(dir, { user: "bob", role: "user", allowed_providers: ["ssh:box"] });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    const unauth = await fetch(`${baseUrl}/v1/colab/history`);
+    assert.equal(unauth.status, 401);
+
+    const forbidden = await fetch(`${baseUrl}/v1/colab/history`, {
+      headers: { Authorization: `Bearer ${sshOnlyKey.token}` },
+    });
+    assert.equal(forbidden.status, 403);
+
+    const okResp = await fetch(`${baseUrl}/v1/colab/history?limit=1`, {
+      headers: { Authorization: `Bearer ${adminKey.token}` },
+    });
+    assert.equal(okResp.status, 200);
+    const body = (await okResp.json()) as { total: number; recent: Array<{ card: string }> };
+    assert.equal(body.total, 2);
+    assert.equal(body.recent.length, 1);
+    assert.equal(body.recent[0]?.card, "H100");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

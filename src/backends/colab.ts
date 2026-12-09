@@ -1923,6 +1923,7 @@ async function verifyHardwareNotDowngraded(
 }
 
 const ROUTE_STATS_FILE = "colab-route-stats.json";
+const GRAB_HISTORY_FILE = "colab-grab-history.jsonl";
 const ROUTE_FAIL_COOLDOWN_MS = 30 * 60 * 1000;
 const ROUTE_OK_FRESH_MS = 6 * 60 * 60 * 1000;
 const ACCOUNT_AUTH_COOLDOWN_MS = 2 * 60 * 60 * 1000;
@@ -1970,6 +1971,176 @@ function saveColabRouteStats(stateDir: string, store: ColabRouteStatsStore): voi
   } catch {
     // non-fatal
   }
+}
+
+export interface ColabGrabHistoryEntry {
+  timestamp: string;
+  ok: boolean;
+  requested_card: string;
+  card: string;
+  gpu?: string | null;
+  account?: string | null;
+  route?: string | null;
+  region?: string | null;
+  probe: boolean;
+  watch: boolean;
+  watch_rounds: number;
+  attempts_total: number;
+  duration_ms: number;
+  last_http_status?: number | null;
+  error?: string | null;
+}
+
+function routeToRegion(route: string | null | undefined): string {
+  if (!route) return "UNKNOWN";
+  if (route === "local") return "LOCAL";
+  if (route.startsWith("relay:")) return route.toUpperCase();
+  const nodeName = route.startsWith("proxy:") ? route.slice("proxy:".length) : route;
+  return classifyProxyRegion(nodeName);
+}
+
+function appendColabGrabHistory(stateDir: string, entry: ColabGrabHistoryEntry): void {
+  try {
+    fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+    const p = path.join(stateDir, GRAB_HISTORY_FILE);
+    fs.appendFileSync(p, JSON.stringify(entry) + "\n", { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // non-fatal
+  }
+}
+
+export function getColabGrabHistory(
+  stateDir: string,
+  { limit = 50 }: { limit?: number } = {}
+): {
+  ok: true;
+  log_path: string;
+  total: number;
+  summary: {
+    hits: number;
+    misses: number;
+    hit_rate: number;
+    by_card: Record<string, { hits: number; misses: number; avg_hit_sec: number | null }>;
+    by_route: Record<string, { hits: number; misses: number; region: string }>;
+    by_region: Record<string, { hits: number; misses: number }>;
+    by_hour_utc: Record<string, { hits: number; misses: number }>;
+  };
+  leaderboard: Array<{
+    key: string;
+    card: string;
+    route: string;
+    region: string;
+    score: number;
+    ok_count: number;
+    fail_count: number;
+    last_ok_at: string | null;
+    last_duration_ms: number | null;
+  }>;
+  recent: ColabGrabHistoryEntry[];
+} {
+  const p = path.join(stateDir, GRAB_HISTORY_FILE);
+  const all: ColabGrabHistoryEntry[] = [];
+  if (fs.existsSync(p)) {
+    const lines = fs.readFileSync(p, "utf8").split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        all.push(JSON.parse(trimmed) as ColabGrabHistoryEntry);
+      } catch {
+        // skip malformed line
+      }
+    }
+  }
+
+  let hits = 0;
+  let misses = 0;
+  const cardAgg: Record<string, { hits: number; misses: number; hitMsSum: number }> = {};
+  const byRoute: Record<string, { hits: number; misses: number; region: string }> = {};
+  const byRegion: Record<string, { hits: number; misses: number }> = {};
+  const byHourUtc: Record<string, { hits: number; misses: number }> = {};
+
+  for (const e of all) {
+    if (e.ok) hits++;
+    else misses++;
+
+    const cKey = e.card || e.requested_card || "UNKNOWN";
+    const ca = (cardAgg[cKey] ||= { hits: 0, misses: 0, hitMsSum: 0 });
+    if (e.ok) {
+      ca.hits++;
+      ca.hitMsSum += Math.max(0, Number(e.duration_ms || 0));
+    } else {
+      ca.misses++;
+    }
+
+    if (e.route) {
+      const reg = e.region || routeToRegion(e.route);
+      const ra = (byRoute[e.route] ||= { hits: 0, misses: 0, region: reg });
+      if (e.ok) ra.hits++;
+      else ra.misses++;
+
+      const ga = (byRegion[reg] ||= { hits: 0, misses: 0 });
+      if (e.ok) ga.hits++;
+      else ga.misses++;
+    }
+
+    const hour = String(e.timestamp || "").slice(11, 13);
+    if (hour && /^\d{2}$/.test(hour)) {
+      const ha = (byHourUtc[hour] ||= { hits: 0, misses: 0 });
+      if (e.ok) ha.hits++;
+      else ha.misses++;
+    }
+  }
+
+  const byCard: Record<string, { hits: number; misses: number; avg_hit_sec: number | null }> = {};
+  for (const [k, v] of Object.entries(cardAgg)) {
+    byCard[k] = {
+      hits: v.hits,
+      misses: v.misses,
+      avg_hit_sec: v.hits > 0 ? Math.round((v.hitMsSum / v.hits / 1000) * 10) / 10 : null,
+    };
+  }
+
+  const stats = loadColabRouteStats(stateDir);
+  const nowMs = Date.now();
+  const leaderboard = Object.entries(stats.routes)
+    .map(([key, st]) => {
+      const sep = key.indexOf("::");
+      const card = sep >= 0 ? key.slice(0, sep) : "";
+      const route = sep >= 0 ? key.slice(sep + 2) : key;
+      const nodeName = route.startsWith("proxy:") ? route.slice("proxy:".length) : route;
+      return {
+        key,
+        card,
+        route,
+        region: routeToRegion(route),
+        score: route.startsWith("proxy:") ? scoreProxyNode(nodeName, stats, nowMs) : (st.ok_count ?? 0) * 3 - (st.consecutive_fails ?? 0),
+        ok_count: st.ok_count ?? 0,
+        fail_count: st.fail_count ?? 0,
+        last_ok_at: st.last_ok_at ? new Date(st.last_ok_at).toISOString() : null,
+        last_duration_ms: st.last_duration_ms ?? null,
+      };
+    })
+    .sort((a, b) => b.score - a.score || b.ok_count - a.ok_count)
+    .slice(0, 20);
+
+  const safeLimit = Math.max(1, Math.min(500, Math.round(limit)));
+  return {
+    ok: true,
+    log_path: p,
+    total: all.length,
+    summary: {
+      hits,
+      misses,
+      hit_rate: all.length > 0 ? Math.round((hits / all.length) * 1000) / 1000 : 0,
+      by_card: byCard,
+      by_route: byRoute,
+      by_region: byRegion,
+      by_hour_utc: byHourUtc,
+    },
+    leaderboard,
+    recent: all.slice(-safeLimit).reverse(),
+  };
 }
 
 export function isColabAuthError(httpStatus: number | null, errText = ""): boolean {
@@ -3015,6 +3186,24 @@ export async function colabGrab(
           wait_sec: null,
         });
 
+        appendColabGrabHistory(stateDir, {
+          timestamp: new Date(nowFn()).toISOString(),
+          ok: true,
+          requested_card: cardSpecs[0]?.canonical || spec.canonical,
+          card: spec.canonical,
+          gpu: hw.gpu || spec.canonical,
+          account: acct.name,
+          route: routeUsed,
+          region: routeToRegion(routeUsed),
+          probe,
+          watch: watchPolicy.enabled,
+          watch_rounds: watchRound,
+          attempts_total: attemptCount,
+          duration_ms: Math.max(1, nowFn() - startedMs),
+          last_http_status: 200,
+          error: null,
+        });
+
         return {
           ok: true,
           provider: "colab",
@@ -3143,6 +3332,23 @@ export async function colabGrab(
     last_error: lastError || finalError,
     next_retry_at: null,
     wait_sec: null,
+  });
+  appendColabGrabHistory(stateDir, {
+    timestamp: new Date(nowFn()).toISOString(),
+    ok: false,
+    requested_card: cardSpecs[0]?.canonical || card,
+    card: lastCard || cardSpecs[0]?.canonical || card,
+    gpu: null,
+    account: lastAccount,
+    route: lastRoute,
+    region: routeToRegion(lastRoute),
+    probe,
+    watch: watchPolicy.enabled,
+    watch_rounds: watchRound,
+    attempts_total: attemptCount,
+    duration_ms: Math.max(1, nowFn() - startedMs),
+    last_http_status: lastHttpStatus,
+    error: (lastError || finalError).slice(0, 180),
   });
   return {
     ok: false,

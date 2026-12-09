@@ -7,7 +7,15 @@ import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
-import { authenticateBearer, createKey, listKeys, revokeKey, rotateKey, updateKey } from "./auth.js";
+import {
+  authenticateBearer,
+  createKey,
+  isProviderAllowed,
+  listKeys,
+  revokeKey,
+  rotateKey,
+  updateKey,
+} from "./auth.js";
 import {
   acquireCompute,
   addSshProvider,
@@ -41,7 +49,7 @@ import {
   submitKaggleCompute,
   uploadCompute,
 } from "./providers.js";
-import { warmColabProxyDiscovery } from "./backends/colab.js";
+import { getColabGrabHistory, warmColabProxyDiscovery } from "./backends/colab.js";
 import { discoverResources, matchResources } from "./resources.js";
 import type {
   AccountImportInput,
@@ -1035,6 +1043,19 @@ export function createComputeServer({
 
       if (req.method === "GET" && pathname === "/v1/compute") {
         const result = await dispatchAction(stateDir, "compute_list", {}, principal);
+        sendJson(res, 200, result, startedAt, req);
+        return;
+      }
+
+      if (req.method === "GET" && pathname === "/v1/colab/history") {
+        if (!isProviderAllowed(principal, "colab")) {
+          sendJson(res, 403, { ok: false, error: "Provider 'colab' is not allowed for this key" }, startedAt);
+          return;
+        }
+        const limitRaw = url.searchParams.get("limit");
+        const parsedLimit = limitRaw !== null && limitRaw !== "" ? Number(limitRaw) : 50;
+        const limit = Number.isFinite(parsedLimit) ? parsedLimit : 50;
+        const result = getColabGrabHistory(stateDir, { limit });
         sendJson(res, 200, result, startedAt, req);
         return;
       }
