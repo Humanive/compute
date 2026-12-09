@@ -3642,3 +3642,79 @@ exit 0
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("colabGrab runs distinct routes in parallel across independent proxy slots", async () => {
+  const dir = mkTmpDir();
+  try {
+    for (const acct of ["ultra1", "ultra2"]) {
+      const acctDir = path.join(dir, "accounts", "colab", acct, ".config", "colab-cli");
+      fs.mkdirSync(acctDir, { recursive: true });
+      fs.writeFileSync(path.join(acctDir, "token.json"), JSON.stringify({ access_token: "tok" }), "utf8");
+    }
+
+    const proxyLog = path.join(dir, "proxies-seen.log");
+    const fakeBin = path.join(dir, "fake-colab-slots.sh");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env bash
+set -e
+if [ "$1" = "usage" ]; then
+  echo "Current balance: 100.00 compute units"
+  echo "Active assignments: 0"
+  exit 0
+fi
+if [ "$1" = "new" ]; then
+  echo "$HTTPS_PROXY" >> ${JSON.stringify(proxyLog)}
+  if [ "$HTTPS_PROXY" = "http://127.0.0.1:7892" ]; then
+    echo "Created session on slot 2"
+    exit 0
+  fi
+  sleep 0.2
+  echo "HTTP 503 Service Unavailable" >&2
+  exit 1
+fi
+if [ "$1" = "exec" ]; then
+  echo "NVIDIA A100-SXM4-80GB, 81920"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    const switched: Array<{ group: string; node: string }> = [];
+    const res = await colabGrab(dir, {
+      card: "A100-80G",
+      probe: true,
+      colabBin: fakeBin,
+      proxyRotation: {
+        api_url: "http://127.0.0.1:9090",
+        group: "MainGroup",
+        nodes: ["node-jp", "node-us"],
+        slots: [
+          { group: "colab-slot-1", proxy_url: "http://127.0.0.1:7891" },
+          { group: "colab-slot-2", proxy_url: "http://127.0.0.1:7892" },
+        ],
+        settle_ms: 0,
+      },
+      proxyOps: {
+        getCurrentNode: async () => "orig",
+        setNode: async (cfg, node) => {
+          switched.push({ group: cfg.group, node });
+          return true;
+        },
+      },
+      sleepFn: async () => {},
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.card, "A100-80G");
+    // Wave 1 runs [local, proxy:node-jp] in parallel -> lane 1 uses colab-slot-2 (7892) and wins immediately
+    assert.equal(res.route, "proxy:node-jp");
+    assert.ok(switched.some((s) => s.group === "colab-slot-2" && s.node === "node-jp"));
+    const seen = fs.readFileSync(proxyLog, "utf8").trim().split(/\r?\n/);
+    assert.ok(seen.includes("http://127.0.0.1:7892"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

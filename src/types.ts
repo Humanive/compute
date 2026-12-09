@@ -62,10 +62,16 @@ export interface SshHostConfig {
   user_map?: Record<string, SshUserMapEntry>;
 }
 
+export interface ColabProxySlot {
+  group: string;
+  proxy_url: string;
+}
+
 export interface ColabProxyRotationConfig {
   api_url: string;
   group: string;
   nodes?: string[];
+  slots?: ColabProxySlot[];
   auto_discover?: boolean;
   max_nodes?: number;
   exclude_patterns?: string[];

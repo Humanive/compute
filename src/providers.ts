@@ -255,6 +255,7 @@ interface ProvidersFileShape {
     api_url?: string;
     group?: string;
     nodes?: string[];
+    slots?: Array<{ group?: string; proxy_url?: string }>;
     auto_discover?: boolean;
     max_nodes?: number;
     exclude_patterns?: string[];
@@ -331,13 +332,22 @@ export function loadComputeConfig(stateDir: string): ComputeConfig {
       const excludePatterns = Array.isArray(raw.exclude_patterns)
         ? raw.exclude_patterns.map(String).filter(Boolean)
         : [];
+      const slots = Array.isArray(raw.slots)
+        ? raw.slots
+            .filter(
+              (s): s is { group: string; proxy_url: string } =>
+                Boolean(s && typeof s.group === "string" && s.group.trim() && typeof s.proxy_url === "string" && s.proxy_url.trim())
+            )
+            .map((s) => ({ group: s.group.trim(), proxy_url: s.proxy_url.trim() }))
+        : [];
       return {
         api_url: raw.api_url.trim().replace(/\/+$/, ""),
         group: raw.group.trim(),
         ...(nodes.length > 0 ? { nodes } : {}),
+        ...(slots.length > 0 ? { slots } : {}),
         ...(autoDiscover ? { auto_discover: true } : {}),
         ...(Number.isFinite(Number(raw.max_nodes))
-          ? { max_nodes: Math.max(1, Math.min(12, Math.round(Number(raw.max_nodes)))) }
+          ? { max_nodes: Math.max(1, Math.min(24, Math.round(Number(raw.max_nodes)))) }
           : {}),
         ...(excludePatterns.length > 0 ? { exclude_patterns: excludePatterns } : {}),
         ...(typeof raw.probe_url === "string" && raw.probe_url.trim()

@@ -364,15 +364,31 @@ export function findColabBin(override = ""): string {
 function buildColabEnv(
   stateDir: string,
   account: string,
-  { retries = 2, backoff = 5, timeout = 45 } = {}
+  {
+    retries = 2,
+    backoff = 5,
+    timeout = 45,
+    proxyUrl,
+  }: { retries?: number; backoff?: number; timeout?: number; proxyUrl?: string } = {}
 ): NodeJS.ProcessEnv {
   const home = realHome();
   const localBin = path.join(home, ".local", "bin");
   const curPath = process.env.PATH || "/usr/local/bin:/usr/bin:/bin";
   const mergedPath = curPath.split(":").includes(localBin) ? curPath : `${localBin}:${curPath}`;
   const acctHome = colabAccountHome(stateDir, account);
+  const proxyOverride = proxyUrl
+    ? {
+        HTTP_PROXY: proxyUrl,
+        HTTPS_PROXY: proxyUrl,
+        ALL_PROXY: proxyUrl,
+        http_proxy: proxyUrl,
+        https_proxy: proxyUrl,
+        all_proxy: proxyUrl,
+      }
+    : {};
   return {
     ...process.env,
+    ...proxyOverride,
     HOME: acctHome,
     PATH: mergedPath,
     // CRITICAL: fail.Keyring falls back to token.json without deleting it (NEVER null.Keyring!)
@@ -2840,15 +2856,28 @@ export async function colabGrab(
       ];
       const routes = rankColabRoutes(spec.canonical, baseRoutes, routeStats, nowFn());
       const disabledAccounts = new Set<string>();
+      const proxySlots = proxyRotation?.slots && proxyRotation.slots.length >= 2 ? proxyRotation.slots : null;
+      const useParallelSlots = Boolean(proxySlots && rankedEligible.length >= 2);
+      const totalWaves = useParallelSlots
+        ? Math.ceil(routes.length / Math.min(rankedEligible.length, proxySlots!.length))
+        : routes.length;
+      let waveNum = 0;
 
-      for (let routeIdx = 0; routeIdx < routes.length; routeIdx++) {
+      for (let routeIdx = 0; routeIdx < routes.length; ) {
         if (signal?.aborted) return cancelledResult();
         const waveAccounts = rankedEligible.filter((a) => !disabledAccounts.has(a.name));
         if (waveAccounts.length === 0) break;
 
-        const route = routes[routeIdx];
+        waveNum++;
+        const batchStep = useParallelSlots
+          ? Math.max(1, Math.min(waveAccounts.length, proxySlots!.length, routes.length - routeIdx))
+          : 1;
+        const batchRoutes = routes.slice(routeIdx, routeIdx + batchStep);
+        routeIdx += batchStep;
+
+        const route = batchRoutes[0];
         lastRoute = route.label;
-        const hasMoreInSweep = routeIdx + 1 < routes.length || cardIdx + 1 < cardSpecs.length;
+        const hasMoreInSweep = routeIdx < routes.length || cardIdx + 1 < cardSpecs.length;
 
         type WaveWinner = {
           acct: (typeof waveAccounts)[number];
@@ -2860,8 +2889,16 @@ export async function colabGrab(
 
         let winner: WaveWinner | null = null;
         let skippedProxy = false;
+        const failedRouteLabels = new Set<string>();
 
-        const runWave = async () => {
+        const runLanes = async (
+          lanes: Array<{
+            acct: (typeof waveAccounts)[number];
+            laneRoute: (typeof routes)[number];
+            proxyUrl?: string;
+          }>,
+          banner: string
+        ) => {
           const waveCtrl = new AbortController();
           const onOuterAbort = () => waveCtrl.abort();
           if (signal) {
@@ -2872,36 +2909,34 @@ export async function colabGrab(
             signal.addEventListener("abort", onOuterAbort, { once: true });
           }
 
-          const acctsLabel = waveAccounts.map((a) => a.name).join(",");
           const waveBaseAttempt = attemptCount + 1;
-          attemptCount += waveAccounts.length;
+          attemptCount += lanes.length;
           roundAttempted = true;
-          lastAccount = waveAccounts.length === 1 ? waveAccounts[0].name : acctsLabel;
+          lastAccount = lanes.length === 1 ? lanes[0].acct.name : lanes.map((l) => l.acct.name).join(",");
 
-          log(
-            `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Wave ${routeIdx + 1}/${routes.length} (${waveAccounts.length > 1 ? `parallel ${waveAccounts.length} accounts: ${acctsLabel}` : `account=${acctsLabel}`}) requesting ${spec.canonical} via route=${route.label}`
-          );
+          log(banner);
           emitProgress("acquiring", {
             card: spec.canonical,
             account: lastAccount,
-            route: route.label,
+            route: lanes.length === 1 ? lanes[0].laneRoute.label : lanes.map((l) => l.laneRoute.label).join(" | "),
             attempt: waveBaseAttempt,
             retry: 0,
           });
 
           try {
             await Promise.all(
-              waveAccounts.map(async (acct, idx) => {
+              lanes.map(async ({ acct, laneRoute, proxyUrl }, idx) => {
                 if (waveCtrl.signal.aborted) return;
                 const myAttempt = waveBaseAttempt + idx;
                 const attemptStartMs = nowFn();
                 const sessName =
                   session ||
-                  `cgw-${spec.canonical.toLowerCase().replace(/[^a-z0-9]/g, "")}-${nowFn().toString(36).slice(-4)}${waveAccounts.length > 1 ? `-${idx}` : ""}`;
+                  `cgw-${spec.canonical.toLowerCase().replace(/[^a-z0-9]/g, "")}-${nowFn().toString(36).slice(-4)}${lanes.length > 1 ? `-${idx}` : ""}`;
                 const env = buildColabEnv(stateDir, acct.name, {
                   retries: policy.retries,
                   backoff: policy.backoff,
                   timeout: policy.timeout,
+                  ...(proxyUrl ? { proxyUrl } : {}),
                 });
                 const args = ["new", "-s", sessName, ...cardToColabFlags(spec)];
 
@@ -2909,7 +2944,7 @@ export async function colabGrab(
                 let routeErr = "";
                 let routeHttpStatus: number | null = null;
 
-                if (!route.relayHost) {
+                if (!laneRoute.relayHost) {
                   let r = await execColabObserved(bin, args, env, {
                     timeoutMs: ((policy.retries + 1) * (policy.timeout + policy.backoff + 10) + 15) * 1000,
                     logPath: colabLogPath(stateDir, acct.name),
@@ -2919,12 +2954,12 @@ export async function colabGrab(
                       if (obs.httpStatus !== null) lastHttpStatus = obs.httpStatus;
                       if (obs.detail) lastError = obs.detail;
                       log(
-                        `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Observed${obs.httpStatus ? ` HTTP ${obs.httpStatus}` : ""}${obs.retry > 0 ? ` (retry ${obs.retry})` : ""} on ${acct.name}/${route.label}${obs.detail ? `: ${obs.detail}` : ""}`
+                        `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Observed${obs.httpStatus ? ` HTTP ${obs.httpStatus}` : ""}${obs.retry > 0 ? ` (retry ${obs.retry})` : ""} on ${acct.name}/${laneRoute.label}${obs.detail ? `: ${obs.detail}` : ""}`
                       );
                       emitProgress(obs.retry > 0 ? "retrying" : "acquiring", {
                         card: spec.canonical,
                         account: acct.name,
-                        route: route.label,
+                        route: laneRoute.label,
                         attempt: myAttempt,
                         retry: obs.retry,
                         last_http_status: lastHttpStatus,
@@ -2932,7 +2967,6 @@ export async function colabGrab(
                       });
                     },
                   });
-                  // Retry once on transient TLS/proxy EOF errors (e.g. UNEXPECTED_EOF_WHILE_READING right after proxy switch)
                   if (
                     !r.ok &&
                     r.httpStatus === null &&
@@ -2940,7 +2974,7 @@ export async function colabGrab(
                     isTransientColabNetError(r.stderr || r.stdout)
                   ) {
                     log(
-                      `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Transient network/TLS error on ${acct.name}/${route.label}; retrying once...`
+                      `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Transient network/TLS error on ${acct.name}/${laneRoute.label}; retrying once...`
                     );
                     await sleepFn(1500, waveCtrl.signal);
                     if (!waveCtrl.signal.aborted) {
@@ -2955,7 +2989,7 @@ export async function colabGrab(
                   routeErr = r.stderr || r.stdout;
                   routeHttpStatus = r.httpStatus;
                 } else {
-                  const rel = await tryRelayGrabAndAdopt(stateDir, acct.name, route.relayHost, spec, sessName, {
+                  const rel = await tryRelayGrabAndAdopt(stateDir, acct.name, laneRoute.relayHost, spec, sessName, {
                     retries: policy.retries,
                     backoff: policy.backoff,
                     timeout: policy.timeout,
@@ -2972,12 +3006,11 @@ export async function colabGrab(
                       acct,
                       sessName,
                       env,
-                      routeLabel: route.label,
+                      routeLabel: laneRoute.label,
                       durationMs: Math.max(1, nowFn() - attemptStartMs),
                     };
                     waveCtrl.abort();
                   } else {
-                    // Another account already won this wave (or user cancelled): release extra runtime immediately
                     log(
                       `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Releasing extra parallel runtime '${sessName}' on ${acct.name}`
                     );
@@ -2986,19 +3019,20 @@ export async function colabGrab(
                   return;
                 }
 
-                // Ignore sibling aborts caused by another account winning this wave
                 if (winner || signal?.aborted) return;
 
                 if (routeHttpStatus !== null) lastHttpStatus = routeHttpStatus;
                 if (routeHttpStatus === 429) roundSaw429 = true;
                 const cleanErr = (routeErr || "Colab runtime allocation failed").slice(0, 240);
                 lastError = cleanErr;
-                const authErr = !route.proxyNode && isColabAuthError(routeHttpStatus, cleanErr);
+                const authErr = !laneRoute.proxyNode && isColabAuthError(routeHttpStatus, cleanErr);
                 if (authErr) {
                   disabledAccounts.add(acct.name);
                   log(
                     `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Account '${acct.name}' has permanent auth error; skipping remaining routes for this account.`
                   );
+                } else {
+                  failedRouteLabels.add(laneRoute.label);
                 }
                 if (isRetryableColabFailure(routeHttpStatus, cleanErr)) {
                   roundHadRetryable = true;
@@ -3006,13 +3040,13 @@ export async function colabGrab(
                 attempts.push({
                   card: spec.canonical,
                   account: acct.name,
-                  route: route.label,
+                  route: laneRoute.label,
                   ok: false,
                   ...(routeHttpStatus !== null ? { http_status: routeHttpStatus } : {}),
                   error: cleanErr,
                 });
                 log(
-                  `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Failed (${spec.canonical}, ${acct.name}/${route.label}${routeHttpStatus ? `, HTTP ${routeHttpStatus}` : ""}): ${cleanErr}`
+                  `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Failed (${spec.canonical}, ${acct.name}/${laneRoute.label}${routeHttpStatus ? `, HTTP ${routeHttpStatus}` : ""}): ${cleanErr}`
                 );
               })
             );
@@ -3021,47 +3055,95 @@ export async function colabGrab(
           }
         };
 
-        if (route.proxyNode && proxyRotation) {
-          const targetNode = route.proxyNode;
-          await withProxyRotationLock(async () => {
-            if (signal?.aborted) return;
-            const orig = await proxyOps.getCurrentNode(proxyRotation);
-            if (!orig || orig === targetNode) {
-              skippedProxy = true;
-              return;
-            }
-            const switched = await proxyOps.setNode(proxyRotation, targetNode);
-            if (!switched) {
-              lastError = `Failed to switch proxy group '${proxyRotation.group}' to '${targetNode}'`;
-              attempts.push({
-                card: spec.canonical,
-                account: waveAccounts[0]?.name,
-                route: route.label,
-                ok: false,
-                error: lastError,
-              });
-              return;
-            }
-            try {
-              const settleMs = proxyRotation.settle_ms ?? 1200;
-              if (settleMs > 0) await sleepFn(settleMs, signal);
-              if (!signal?.aborted) {
-                await runWave();
+        if (useParallelSlots && proxyRotation && proxySlots) {
+          // Multi-slot parallel mode: each account independently uses its own mihomo slot & distinct route/IP
+          const preparedLanes: Array<{
+            acct: (typeof waveAccounts)[number];
+            laneRoute: (typeof routes)[number];
+            proxyUrl?: string;
+          }> = [];
+          let switchedAny = false;
+          await Promise.all(
+            batchRoutes.map(async (laneRoute, i) => {
+              const acct = waveAccounts[i % waveAccounts.length];
+              if (laneRoute.proxyNode) {
+                const slot = proxySlots[i % proxySlots.length];
+                const switched = await proxyOps.setNode({ ...proxyRotation, group: slot.group }, laneRoute.proxyNode);
+                if (switched) {
+                  switchedAny = true;
+                  preparedLanes.push({ acct, laneRoute, proxyUrl: slot.proxy_url });
+                } else {
+                  failedRouteLabels.add(laneRoute.label);
+                  log(
+                    `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Failed to switch slot '${slot.group}' to '${laneRoute.proxyNode}'; skipping`
+                  );
+                }
+              } else {
+                if (laneRoute.relayHost) {
+                  await warmRelayConnection(laneRoute.relayHost, signal);
+                }
+                preparedLanes.push({ acct, laneRoute });
               }
-            } finally {
-              await proxyOps.setNode(proxyRotation, orig);
-              log(
-                `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Restored proxy '${proxyRotation.group}' -> '${orig}'`
-              );
-            }
-          });
-          if (skippedProxy) continue;
-        } else {
-          if (route.relayHost && waveAccounts.length > 1) {
-            await warmRelayConnection(route.relayHost, signal);
+            })
+          );
+          if (preparedLanes.length === 0) continue;
+          if (switchedAny && !signal?.aborted) {
+            const settleMs = Math.min(proxyRotation.settle_ms ?? 800, 1200);
+            if (settleMs > 0) await sleepFn(settleMs, signal);
           }
           if (!signal?.aborted) {
-            await runWave();
+            const summary = preparedLanes.map((l) => `${l.acct.name}->${l.laneRoute.label}`).join(", ");
+            await runLanes(
+              preparedLanes,
+              `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Wave ${waveNum}/${totalWaves} (parallel ${preparedLanes.length} distinct routes): ${summary}`
+            );
+          }
+        } else {
+          const acctsLabel = waveAccounts.map((a) => a.name).join(",");
+          const singleBanner = `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Wave ${waveNum}/${totalWaves} (${waveAccounts.length > 1 ? `parallel ${waveAccounts.length} accounts: ${acctsLabel}` : `account=${acctsLabel}`}) requesting ${spec.canonical} via route=${route.label}`;
+          const singleLanes = waveAccounts.map((acct) => ({ acct, laneRoute: route }));
+          if (route.proxyNode && proxyRotation) {
+            const targetNode = route.proxyNode;
+            await withProxyRotationLock(async () => {
+              if (signal?.aborted) return;
+              const orig = await proxyOps.getCurrentNode(proxyRotation);
+              if (!orig || orig === targetNode) {
+                skippedProxy = true;
+                return;
+              }
+              const switched = await proxyOps.setNode(proxyRotation, targetNode);
+              if (!switched) {
+                lastError = `Failed to switch proxy group '${proxyRotation.group}' to '${targetNode}'`;
+                attempts.push({
+                  card: spec.canonical,
+                  account: waveAccounts[0]?.name,
+                  route: route.label,
+                  ok: false,
+                  error: lastError,
+                });
+                return;
+              }
+              try {
+                const settleMs = proxyRotation.settle_ms ?? 1200;
+                if (settleMs > 0) await sleepFn(settleMs, signal);
+                if (!signal?.aborted) {
+                  await runLanes(singleLanes, singleBanner);
+                }
+              } finally {
+                await proxyOps.setNode(proxyRotation, orig);
+                log(
+                  `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Restored proxy '${proxyRotation.group}' -> '${orig}'`
+                );
+              }
+            });
+            if (skippedProxy) continue;
+          } else {
+            if (route.relayHost && waveAccounts.length > 1) {
+              await warmRelayConnection(route.relayHost, signal);
+            }
+            if (!signal?.aborted) {
+              await runLanes(singleLanes, singleBanner);
+            }
           }
         }
 
@@ -3074,14 +3156,12 @@ export async function colabGrab(
         }
 
         if (!winner) {
-          // Record route failure once for this wave (unless every account had permanent auth error)
-          const nonAuthFailure = waveAccounts.some((a) => !disabledAccounts.has(a.name));
-          if (nonAuthFailure) {
+          for (const failedLabel of failedRouteLabels) {
             recordRouteResult(
               stateDir,
               routeStats,
               spec.canonical,
-              route.label,
+              failedLabel,
               waveAccounts[0].name,
               false,
               nowFn(),
@@ -3092,7 +3172,7 @@ export async function colabGrab(
           emitProgress(hasMoreInSweep ? "fallback" : watchPolicy.enabled ? "waiting" : "failed", {
             card: spec.canonical,
             account: lastAccount,
-            route: route.label,
+            route: batchRoutes[batchRoutes.length - 1]?.label ?? route.label,
             attempt: attemptCount,
             last_http_status: lastHttpStatus,
             last_error: lastError,
