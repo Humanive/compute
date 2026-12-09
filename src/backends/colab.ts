@@ -2159,8 +2159,6 @@ export interface ProbedProxyNode {
   delayMs: number;
 }
 
-/**
- * Pick up to `maxNodes` healthy proxy nodes maximizing distinct regions while preferring
 export function scoreProxyNode(
   nodeName: string,
   stats?: ColabRouteStatsStore | null,
