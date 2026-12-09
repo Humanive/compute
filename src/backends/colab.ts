@@ -2264,13 +2264,13 @@ async function discoverMihomoProxyNodes(
     const worker = async () => {
       while (cursor < candidates.length && !signal?.aborted) {
         const name = candidates[cursor++];
-        const q = new URLSearchParams({ url: probeUrl, timeout: "2200" });
+        const q = new URLSearchParams({ url: probeUrl, timeout: "3500" });
         try {
           const res = await fetch(
             `${cfg.api_url}/proxies/${encodeURIComponent(name)}/delay?${q.toString()}`,
             {
               headers,
-              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000),
+              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500),
             }
           );
           if (!res.ok) continue;
