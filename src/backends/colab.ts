@@ -3195,7 +3195,6 @@ export async function colabGrab(
       ];
       const routes = rankColabRoutes(spec.canonical, baseRoutes, routeStats, nowFn());
       const disabledAccounts = new Set<string>();
-      const accountsWithUncertain503 = new Set<string>();
       const proxySlots = proxyRotation?.slots && proxyRotation.slots.length >= 2 ? proxyRotation.slots : null;
       const useParallelSlots = Boolean(proxySlots && rankedEligible.length >= 2);
       const totalWaves = useParallelSlots
@@ -3231,6 +3230,7 @@ export async function colabGrab(
         let skippedProxy = false;
         const failedRouteLabels = new Set<string>();
         const abortedLoserAccounts = new Set<string>();
+        const waveUncertain503Accounts = new Set<string>();
 
         const runLanes = async (
           lanes: Array<{
@@ -3372,7 +3372,7 @@ export async function colabGrab(
 
                 if (routeHttpStatus !== null) lastHttpStatus = routeHttpStatus;
                 if (routeHttpStatus === 503 || /timed out|timeout/i.test(routeErr)) {
-                  accountsWithUncertain503.add(acct.name);
+                  waveUncertain503Accounts.add(acct.name);
                 }
                 if (routeHttpStatus === 429) roundSaw429 = true;
                 const cleanErr = (routeErr || "Colab runtime allocation failed").slice(0, 240);
@@ -3505,6 +3505,31 @@ export async function colabGrab(
             await execColab(bin, ["stop", "-s", w.sessName], w.env, 25_000);
           }
           return cancelledResult();
+        }
+
+        // Per-wave post-503 reconciliation: if this wave hit HTTP 503 / timeout without a winner,
+        // immediately check `colab sessions` on those accounts (~1s) so a GPU allocated behind
+        // Google's 30s frontend 503 is rescued right away without wasting subsequent waves.
+        if (!winner && waveUncertain503Accounts.size > 0 && !signal?.aborted) {
+          const adopted = await tryAdopt503OrphanSession(
+            stateDir,
+            bin,
+            [...waveUncertain503Accounts],
+            spec,
+            session,
+            nowFn,
+            log
+          );
+          if (adopted) {
+            const adoptedAcct = waveAccounts.find((a) => a.name === adopted.account) || waveAccounts[0];
+            winner = {
+              acct: adoptedAcct,
+              sessName: adopted.session,
+              env: adopted.env,
+              routeLabel: "reconcile:503-orphan",
+              durationMs: Math.max(1, nowFn() - startedMs),
+            };
+          }
         }
 
         if (!winner) {
@@ -3667,92 +3692,6 @@ export async function colabGrab(
           ...(watchPolicy.enabled ? { watch: true, watch_rounds: watchRound } : {}),
           attempts,
         };
-      }
-
-      // Post-503 reconciliation: Google's frontend often returns HTTP 503 at ~30s while the backend
-      // still finishes allocating the requested GPU. Check `colab sessions` for untracked `[?]`
-      // runtimes matching `spec` and rescue them before falling back or failing.
-      if (accountsWithUncertain503.size > 0 && !signal?.aborted) {
-        const adopted = await tryAdopt503OrphanSession(
-          stateDir,
-          bin,
-          [...accountsWithUncertain503],
-          spec,
-          session,
-          nowFn,
-          log
-        );
-        if (adopted) {
-          const routeUsed = "reconcile:503-orphan";
-          emitProgress("verifying_hardware", {
-            card: spec.canonical,
-            account: adopted.account,
-            route: routeUsed,
-            attempt: attemptCount,
-            last_http_status: 200,
-          });
-          const hw = await verifyHardwareNotDowngraded(stateDir, adopted.account, adopted.session, spec, bin);
-          if (signal?.aborted) {
-            await execColab(bin, ["stop", "-s", adopted.session], adopted.env, 25_000);
-            return cancelledResult();
-          }
-          if (hw.ok) {
-            if (probe) {
-              log(`[acquire] Probe succeeded on rescued session (${hw.gpu || spec.canonical}); stopping '${adopted.session}'...`);
-              await execColab(bin, ["stop", "-s", adopted.session], adopted.env, 25_000);
-            }
-            attempts.push({
-              card: spec.canonical,
-              account: adopted.account,
-              route: routeUsed,
-              ok: true,
-              http_status: 200,
-            });
-            emitProgress("completed", {
-              card: spec.canonical,
-              account: adopted.account,
-              route: routeUsed,
-              attempt: attemptCount,
-              last_http_status: 200,
-              last_error: null,
-              next_retry_at: null,
-              wait_sec: null,
-            });
-            appendColabGrabHistory(stateDir, {
-              timestamp: new Date(nowFn()).toISOString(),
-              ok: true,
-              requested_card: cardSpecs[0]?.canonical || spec.canonical,
-              card: spec.canonical,
-              gpu: hw.gpu || spec.canonical,
-              account: adopted.account,
-              route: routeUsed,
-              region: "RECONCILE",
-              probe,
-              watch: watchPolicy.enabled,
-              watch_rounds: watchRound,
-              attempts_total: attemptCount,
-              duration_ms: Math.max(1, nowFn() - startedMs),
-              last_http_status: 200,
-              error: null,
-            });
-            return {
-              ok: true,
-              provider: "colab",
-              account: adopted.account,
-              session: adopted.session,
-              card: spec.canonical,
-              requested_card: cardSpecs[0]?.canonical || spec.canonical,
-              fallback_used: spec.canonical !== (cardSpecs[0]?.canonical || spec.canonical),
-              gpu: hw.gpu,
-              route: routeUsed,
-              stopped: probe,
-              ...(watchPolicy.enabled ? { watch: true, watch_rounds: watchRound } : {}),
-              attempts,
-            };
-          }
-          await execColab(bin, ["stop", "-s", adopted.session], adopted.env, 25_000);
-          log(`[acquire] Released rescued orphan '${adopted.session}' after hardware check failed: ${hw.error || "downgraded"}`);
-        }
       }
     }
 
