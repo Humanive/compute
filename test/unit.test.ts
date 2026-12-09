@@ -23,6 +23,7 @@ import {
   isRetryableColabFailure,
   isTransientColabNetError,
   parseColabCard,
+  parseRelaySessionsJson,
   resolveColabGrabCards,
   resolveColabRetryPolicy,
   resolveColabWatchPolicy,
@@ -3740,4 +3741,19 @@ exit 0
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("parseRelaySessionsJson parses nested sessions.json cleanly after colab new banner", () => {
+  const sample = [
+    "[colab] Creating session 'cgw-a100-1'...",
+    "__CGW_SESSIONS_JSON__",
+    JSON.stringify({ sessions: { "cgw-a100-1": { endpoint: "gpu-a100-s-usc1c0-abc", gpu: "A100" } } }, null, 2),
+  ].join("\n");
+  const parsed = parseRelaySessionsJson(sample) as { sessions?: Record<string, { endpoint?: string }> } | null;
+  assert.equal(parsed?.sessions?.["cgw-a100-1"]?.endpoint, "gpu-a100-s-usc1c0-abc");
+
+  // Also works without sentinel on nested JSON
+  const noMarker = `[colab] ok\n${JSON.stringify({ sessions: { s1: { endpoint: "ep-1" } } }, null, 2)}\n`;
+  const parsed2 = parseRelaySessionsJson(noMarker) as { sessions?: Record<string, { endpoint?: string }> } | null;
+  assert.equal(parsed2?.sessions?.s1?.endpoint, "ep-1");
 });

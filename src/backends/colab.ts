@@ -1746,6 +1746,29 @@ async function warmRelayConnection(host: string, signal?: AbortSignal): Promise<
   return false;
 }
 
+export function parseRelaySessionsJson(stdout: string): Record<string, unknown> | null {
+  const marker = "__CGW_SESSIONS_JSON__";
+  const mIdx = stdout.lastIndexOf(marker);
+  if (mIdx >= 0) {
+    const raw = stdout.slice(mIdx + marker.length).trim();
+    if (!raw) return null;
+    return JSON.parse(raw) as Record<string, unknown>;
+  }
+  // Fallback: find the earliest '{' whose slice parses as a valid JSON object
+  for (let i = 0; i < stdout.length; i++) {
+    if (stdout[i] !== "{") continue;
+    try {
+      const parsed = JSON.parse(stdout.slice(i).trim());
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // keep scanning
+    }
+  }
+  return null;
+}
+
 async function tryRelayGrabAndAdopt(
   stateDir: string,
   account: string,
@@ -1774,6 +1797,7 @@ async function tryRelayGrabAndAdopt(
     `chmod 600 ${remoteDir}/token.json`,
     'export PATH="$HOME/.local/bin:$PATH"',
     `HOME=${remoteHome} PYTHON_KEYRING_BACKEND=keyring.backends.fail.Keyring COLAB_CLI_ASSIGN_RETRIES=${retries} COLAB_CLI_RETRY_BACKOFF=${backoff} COLAB_CLI_REQUEST_TIMEOUT=${timeout} colab new -s ${shellQuote(sessionName)} ${flagsStr} </dev/null`,
+    `printf '\\n__CGW_SESSIONS_JSON__\\n'`,
     `cat ${remoteDir}/sessions.json`,
   ].join(" && ");
 
@@ -1873,10 +1897,9 @@ async function tryRelayGrabAndAdopt(
   }
 
   try {
-    // Extract trailing JSON object (sessions.json) from stdout
-    const idx = lastRes.stdout.lastIndexOf("{");
-    if (idx < 0) return { ok: false, error: "Relay did not return sessions.json", httpStatus: null };
-    const remoteJson = JSON.parse(lastRes.stdout.slice(idx)) as Record<string, unknown>;
+    // Extract trailing nested JSON object (sessions.json) after sentinel
+    const remoteJson = parseRelaySessionsJson(lastRes.stdout);
+    if (!remoteJson) return { ok: false, error: "Relay did not return sessions.json", httpStatus: null };
     const remoteSessions =
       remoteJson.sessions && typeof remoteJson.sessions === "object"
         ? (remoteJson.sessions as Record<string, unknown>)
