@@ -1270,6 +1270,176 @@ function readSessionsFile(filePath: string): Record<string, RawColabSession> {
   return {};
 }
 
+export interface ParsedColabRemoteSession {
+  endpoint: string;
+  hardware: string | null;
+  orphan: boolean;
+  label: string | null;
+}
+
+/**
+ * Parse `colab sessions` output lines such as:
+ *   `[?] gpu-a100-s-usc1c0-2u337ngz601ep | Hardware: A100`
+ *   `[my-sess] gpu-t4-s-usw1a0-abc123 | Hardware: T4`
+ */
+export function parseColabRemoteSessions(output: string): ParsedColabRemoteSession[] {
+  const results: ParsedColabRemoteSession[] = [];
+  for (const rawLine of String(output || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const m = line.match(/^\[([^\]]+)\]\s+([a-z0-9][a-z0-9._-]+)(?:\s*\|\s*Hardware:\s*([^|\r\n]+))?/i);
+    if (!m) continue;
+    const tag = m[1].trim();
+    const endpoint = m[2].trim();
+    const hardware = m[3] ? m[3].trim() : null;
+    const orphan = tag === "?";
+    results.push({
+      endpoint,
+      hardware,
+      orphan,
+      label: orphan ? null : tag,
+    });
+  }
+  return results;
+}
+
+async function cleanupOrphanColabSessions(
+  stateDir: string,
+  bin: string,
+  accounts: string[],
+  log: (msg: string) => void
+): Promise<number> {
+  if (accounts.length === 0) return 0;
+  let cleaned = 0;
+  await Promise.all(
+    accounts.map(async (acctName) => {
+      try {
+        const env = buildColabEnv(stateDir, acctName);
+        const res = await execColab(bin, ["sessions"], env, 12_000);
+        if (!res.ok) return;
+        const remote = parseColabRemoteSessions(res.stdout || "");
+        const localSessions = readSessionsFile(colabSessionsPath(stateDir, acctName));
+        const knownEndpoints = new Set(
+          Object.values(localSessions)
+            .map((s) => (s && typeof s.endpoint === "string" ? s.endpoint : ""))
+            .filter(Boolean)
+        );
+        for (const sess of remote) {
+          if (!sess.orphan || knownEndpoints.has(sess.endpoint)) continue;
+          const stopRes = await execColab(bin, ["stop", "-s", sess.endpoint], env, 15_000);
+          if (stopRes.ok) {
+            cleaned++;
+            log(
+              `[acquire] Cleaned up orphan remote runtime '${sess.endpoint}' (${sess.hardware || "unknown"}) on ${acctName}`
+            );
+          }
+        }
+      } catch {
+        // non-fatal background safeguard
+      }
+    })
+  );
+  return cleaned;
+}
+
+function orphanHardwareMatchesCard(hardware: string | null, spec: ColabCardSpec): boolean {
+  if (!hardware) return true;
+  const hwUpper = hardware.toUpperCase();
+  const variantUpper = spec.variant.toUpperCase();
+  return hwUpper.includes(variantUpper) || variantUpper.includes(hwUpper);
+}
+
+function adoptEndpointIntoLocalSessions(
+  stateDir: string,
+  account: string,
+  sessionName: string,
+  endpoint: string,
+  spec: ColabCardSpec
+): void {
+  const localPath = colabSessionsPath(stateDir, account);
+  fs.mkdirSync(path.dirname(localPath), { recursive: true, mode: 0o700 });
+  let localObj: Record<string, unknown> = {};
+  if (fs.existsSync(localPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(localPath, "utf8")) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object") localObj = parsed;
+    } catch {}
+  }
+  const sessionsMap: Record<string, unknown> =
+    localObj.sessions && typeof localObj.sessions === "object"
+      ? (localObj.sessions as Record<string, unknown>)
+      : {};
+  sessionsMap[sessionName] = {
+    name: sessionName,
+    token: "",
+    url: "",
+    endpoint,
+    token_expires_at: null,
+    variant: spec.accelType === "tpu" ? "TPU" : spec.accelType === "cpu" ? "DEFAULT" : "GPU",
+    accelerator: spec.variant,
+    machine_shape: spec.highMem ? "HM" : "STANDARD",
+  };
+  localObj.sessions = sessionsMap;
+  const tmp = `${localPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(localObj, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, localPath);
+}
+
+async function tryAdopt503OrphanSession(
+  stateDir: string,
+  bin: string,
+  accounts: string[],
+  spec: ColabCardSpec,
+  preferredSession: string,
+  nowFn: () => number,
+  log: (msg: string) => void
+): Promise<{ account: string; session: string; endpoint: string; env: NodeJS.ProcessEnv } | null> {
+  if (accounts.length === 0) return null;
+  const found: Array<{ account: string; endpoint: string; hardware: string | null; env: NodeJS.ProcessEnv }> = [];
+  await Promise.all(
+    accounts.map(async (acctName) => {
+      try {
+        const env = buildColabEnv(stateDir, acctName);
+        const res = await execColab(bin, ["sessions"], env, 12_000);
+        if (!res.ok) return;
+        const remote = parseColabRemoteSessions(res.stdout || "");
+        const localSessions = readSessionsFile(colabSessionsPath(stateDir, acctName));
+        const knownEndpoints = new Set(
+          Object.values(localSessions)
+            .map((s) => (s && typeof s.endpoint === "string" ? s.endpoint : ""))
+            .filter(Boolean)
+        );
+        for (const sess of remote) {
+          if (!sess.orphan || knownEndpoints.has(sess.endpoint)) continue;
+          if (!orphanHardwareMatchesCard(sess.hardware, spec)) continue;
+          found.push({ account: acctName, endpoint: sess.endpoint, hardware: sess.hardware, env });
+        }
+      } catch {
+        // non-fatal
+      }
+    })
+  );
+  if (found.length === 0) return null;
+
+  const chosen = found[0];
+  const sessName =
+    preferredSession ||
+    `cgw-${spec.canonical.toLowerCase().replace(/[^a-z0-9]/g, "")}-${nowFn().toString(36).slice(-4)}-r`;
+  adoptEndpointIntoLocalSessions(stateDir, chosen.account, sessName, chosen.endpoint, spec);
+  log(
+    `[acquire] Rescued post-503 orphan runtime '${chosen.endpoint}' (${chosen.hardware || spec.canonical}) on ${chosen.account} as '${sessName}'`
+  );
+
+  // Release any extra matching orphans so they don't silently burn CU
+  for (const extra of found.slice(1)) {
+    await execColab(bin, ["stop", "-s", extra.endpoint], extra.env, 15_000).catch(() => {});
+    log(
+      `[acquire] Released extra post-503 orphan runtime '${extra.endpoint}' (${extra.hardware || "unknown"}) on ${extra.account}`
+    );
+  }
+  return { account: chosen.account, session: sessName, endpoint: chosen.endpoint, env: chosen.env };
+}
+
 export function colabPs(stateDir: string): Array<Record<string, unknown>> {
   const out: Array<Record<string, unknown>> = [];
   for (const acct of listColabAccounts(stateDir)) {
@@ -2013,7 +2183,10 @@ function loadColabRouteStats(stateDir: string): ColabRouteStatsStore {
 function saveColabRouteStats(stateDir: string, store: ColabRouteStatsStore): void {
   try {
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(path.join(stateDir, ROUTE_STATS_FILE), JSON.stringify(store, null, 2), { mode: 0o600 });
+    const target = path.join(stateDir, ROUTE_STATS_FILE);
+    const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(store, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, target);
   } catch {
     // non-fatal
   }
@@ -2045,11 +2218,26 @@ function routeToRegion(route: string | null | undefined): string {
   return classifyProxyRegion(nodeName);
 }
 
+interface CachedGrabHistory {
+  mtimeMs: number;
+  size: number;
+  all: ColabGrabHistoryEntry[];
+  hits: number;
+  misses: number;
+  byCard: Record<string, { hits: number; misses: number; avg_hit_sec: number | null }>;
+  byRoute: Record<string, { hits: number; misses: number; region: string }>;
+  byRegion: Record<string, { hits: number; misses: number }>;
+  byHourUtc: Record<string, { hits: number; misses: number }>;
+}
+
+const grabHistoryCache = new Map<string, CachedGrabHistory>();
+
 function appendColabGrabHistory(stateDir: string, entry: ColabGrabHistoryEntry): void {
   try {
     fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
     const p = path.join(stateDir, GRAB_HISTORY_FILE);
     fs.appendFileSync(p, JSON.stringify(entry) + "\n", { encoding: "utf8", mode: 0o600 });
+    grabHistoryCache.delete(p);
   } catch {
     // non-fatal
   }
@@ -2085,66 +2273,105 @@ export function getColabGrabHistory(
   recent: ColabGrabHistoryEntry[];
 } {
   const p = path.join(stateDir, GRAB_HISTORY_FILE);
-  const all: ColabGrabHistoryEntry[] = [];
-  if (fs.existsSync(p)) {
-    const lines = fs.readFileSync(p, "utf8").split(/\r?\n/);
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        all.push(JSON.parse(trimmed) as ColabGrabHistoryEntry);
-      } catch {
-        // skip malformed line
+  let cached: CachedGrabHistory | undefined;
+  let stat: fs.Stats | null = null;
+  try {
+    stat = fs.statSync(p);
+    const prev = grabHistoryCache.get(p);
+    if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) {
+      cached = prev;
+    }
+  } catch {
+    stat = null;
+    grabHistoryCache.delete(p);
+  }
+
+  let all: ColabGrabHistoryEntry[];
+  let hits: number;
+  let misses: number;
+  let byCard: Record<string, { hits: number; misses: number; avg_hit_sec: number | null }>;
+  let byRoute: Record<string, { hits: number; misses: number; region: string }>;
+  let byRegion: Record<string, { hits: number; misses: number }>;
+  let byHourUtc: Record<string, { hits: number; misses: number }>;
+
+  if (cached) {
+    ({ all, hits, misses, byCard, byRoute, byRegion, byHourUtc } = cached);
+  } else {
+    all = [];
+    if (stat) {
+      const lines = fs.readFileSync(p, "utf8").split(/\r?\n/);
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        try {
+          all.push(JSON.parse(trimmed) as ColabGrabHistoryEntry);
+        } catch {
+          // skip malformed line
+        }
       }
     }
-  }
 
-  let hits = 0;
-  let misses = 0;
-  const cardAgg: Record<string, { hits: number; misses: number; hitMsSum: number }> = {};
-  const byRoute: Record<string, { hits: number; misses: number; region: string }> = {};
-  const byRegion: Record<string, { hits: number; misses: number }> = {};
-  const byHourUtc: Record<string, { hits: number; misses: number }> = {};
+    hits = 0;
+    misses = 0;
+    const cardAgg: Record<string, { hits: number; misses: number; hitMsSum: number }> = {};
+    byRoute = {};
+    byRegion = {};
+    byHourUtc = {};
 
-  for (const e of all) {
-    if (e.ok) hits++;
-    else misses++;
+    for (const e of all) {
+      if (e.ok) hits++;
+      else misses++;
 
-    const cKey = e.card || e.requested_card || "UNKNOWN";
-    const ca = (cardAgg[cKey] ||= { hits: 0, misses: 0, hitMsSum: 0 });
-    if (e.ok) {
-      ca.hits++;
-      ca.hitMsSum += Math.max(0, Number(e.duration_ms || 0));
-    } else {
-      ca.misses++;
+      const cKey = e.card || e.requested_card || "UNKNOWN";
+      const ca = (cardAgg[cKey] ||= { hits: 0, misses: 0, hitMsSum: 0 });
+      if (e.ok) {
+        ca.hits++;
+        ca.hitMsSum += Math.max(0, Number(e.duration_ms || 0));
+      } else {
+        ca.misses++;
+      }
+
+      if (e.route) {
+        const reg = e.region || routeToRegion(e.route);
+        const ra = (byRoute[e.route] ||= { hits: 0, misses: 0, region: reg });
+        if (e.ok) ra.hits++;
+        else ra.misses++;
+
+        const ga = (byRegion[reg] ||= { hits: 0, misses: 0 });
+        if (e.ok) ga.hits++;
+        else ga.misses++;
+      }
+
+      const hour = String(e.timestamp || "").slice(11, 13);
+      if (hour && /^\d{2}$/.test(hour)) {
+        const ha = (byHourUtc[hour] ||= { hits: 0, misses: 0 });
+        if (e.ok) ha.hits++;
+        else ha.misses++;
+      }
     }
 
-    if (e.route) {
-      const reg = e.region || routeToRegion(e.route);
-      const ra = (byRoute[e.route] ||= { hits: 0, misses: 0, region: reg });
-      if (e.ok) ra.hits++;
-      else ra.misses++;
-
-      const ga = (byRegion[reg] ||= { hits: 0, misses: 0 });
-      if (e.ok) ga.hits++;
-      else ga.misses++;
+    byCard = {};
+    for (const [k, v] of Object.entries(cardAgg)) {
+      byCard[k] = {
+        hits: v.hits,
+        misses: v.misses,
+        avg_hit_sec: v.hits > 0 ? Math.round((v.hitMsSum / v.hits / 1000) * 10) / 10 : null,
+      };
     }
 
-    const hour = String(e.timestamp || "").slice(11, 13);
-    if (hour && /^\d{2}$/.test(hour)) {
-      const ha = (byHourUtc[hour] ||= { hits: 0, misses: 0 });
-      if (e.ok) ha.hits++;
-      else ha.misses++;
+    if (stat) {
+      grabHistoryCache.set(p, {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        all,
+        hits,
+        misses,
+        byCard,
+        byRoute,
+        byRegion,
+        byHourUtc,
+      });
     }
-  }
-
-  const byCard: Record<string, { hits: number; misses: number; avg_hit_sec: number | null }> = {};
-  for (const [k, v] of Object.entries(cardAgg)) {
-    byCard[k] = {
-      hits: v.hits,
-      misses: v.misses,
-      avg_hit_sec: v.hits > 0 ? Math.round((v.hitMsSum / v.hits / 1000) * 10) / 10 : null,
-    };
   }
 
   const stats = loadColabRouteStats(stateDir);
@@ -2257,7 +2484,8 @@ function recordRouteResult(
   ok: boolean,
   nowMs: number,
   durationMs: number,
-  authErr = false
+  authErr = false,
+  persist = true
 ): void {
   const rKey = `${cardCanonical}::${routeLabel}`;
   const rPrev = store.routes[rKey] || {};
@@ -2291,7 +2519,7 @@ function recordRouteResult(
       consecutive_fails: (aPrev.consecutive_fails ?? 0) + 1,
     };
   }
-  saveColabRouteStats(stateDir, store);
+  if (persist) saveColabRouteStats(stateDir, store);
 }
 
 export interface ColabProxyOps {
@@ -2500,25 +2728,59 @@ export function selectDiverseProxyNodes(
   return picked;
 }
 
-const proxyProbedCache = new Map<string, { probed: ProbedProxyNode[]; expiresAt: number }>();
+const proxyProbedCache = new Map<string, { probed: ProbedProxyNode[]; fetchedAt: number }>();
 const proxyDiscoveryInFlight = new Map<string, Promise<ProbedProxyNode[]>>();
-const PROXY_DISCOVERY_TTL_MS = 5 * 60 * 1000;
+const lastProxyRegionsByGroup = new Map<string, Set<string>>();
+const PROXY_DISCOVERY_FRESH_MS = 2.5 * 60 * 1000;
+const PROXY_DISCOVERY_STALE_MS = 15 * 60 * 1000;
+
+export function summarizeProxyRegions(nodes: string[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const name of nodes) {
+    const reg = classifyProxyRegion(name);
+    counts[reg] = (counts[reg] ?? 0) + 1;
+  }
+  return counts;
+}
+
+export function detectDroppedProxyRegions(previousRegions: Iterable<string>, currentNodes: string[]): string[] {
+  const current = new Set(currentNodes.map((n) => classifyProxyRegion(n)));
+  const dropped: string[] = [];
+  for (const reg of previousRegions) {
+    if (reg && reg !== "OTHER" && !current.has(reg)) {
+      dropped.push(reg);
+    }
+  }
+  return dropped.sort();
+}
 
 export function warmColabProxyDiscovery(cfg: ColabProxyRotationConfig | null | undefined): Promise<string[]> {
   if (!cfg || (!cfg.auto_discover && (cfg.nodes?.length ?? 0) > 0)) {
     return Promise.resolve([]);
   }
-  return discoverMihomoProxyNodes(cfg).catch(() => []);
+  return discoverMihomoProxyNodes(cfg, undefined, null, { forceRefresh: true }).catch(() => []);
 }
 
 async function probeMihomoProxyNodes(
   cfg: ColabProxyRotationConfig,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  { forceRefresh = false }: { forceRefresh?: boolean } = {}
 ): Promise<ProbedProxyNode[]> {
   const cacheKey = `${cfg.api_url}::${cfg.group}::${cfg.probe_url ?? ""}`;
   const cached = proxyProbedCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now() && cached.probed.length > 0) {
-    return cached.probed;
+  const now = Date.now();
+  if (!forceRefresh && cached && cached.probed.length > 0) {
+    const age = now - cached.fetchedAt;
+    if (age <= PROXY_DISCOVERY_FRESH_MS) {
+      return cached.probed;
+    }
+    if (age <= PROXY_DISCOVERY_STALE_MS) {
+      // Stale-While-Revalidate: serve cached nodes immediately (0ms) and refresh in background
+      if (!proxyDiscoveryInFlight.has(cacheKey)) {
+        probeMihomoProxyNodes(cfg, undefined, { forceRefresh: true }).catch(() => {});
+      }
+      return cached.probed;
+    }
   }
 
   const inflight = proxyDiscoveryInFlight.get(cacheKey);
@@ -2586,7 +2848,7 @@ async function probeMihomoProxyNodes(
 
     await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, () => worker()));
     if (probed.length > 0) {
-      proxyProbedCache.set(cacheKey, { probed, expiresAt: Date.now() + PROXY_DISCOVERY_TTL_MS });
+      proxyProbedCache.set(cacheKey, { probed, fetchedAt: Date.now() });
     }
     return probed;
   })();
@@ -2602,9 +2864,10 @@ async function probeMihomoProxyNodes(
 async function discoverMihomoProxyNodes(
   cfg: ColabProxyRotationConfig,
   signal?: AbortSignal,
-  stats?: ColabRouteStatsStore | null
+  stats?: ColabRouteStatsStore | null,
+  { forceRefresh = false }: { forceRefresh?: boolean } = {}
 ): Promise<string[]> {
-  const probed = await probeMihomoProxyNodes(cfg, signal);
+  const probed = await probeMihomoProxyNodes(cfg, signal, { forceRefresh });
   return selectDiverseProxyNodes(probed, { maxNodes: cfg.max_nodes ?? 4, stats });
 }
 
@@ -2904,9 +3167,23 @@ export async function colabGrab(
       if (discoveredNodes.length > 0 && proxyRotation) {
         proxyNodes = discoveredNodes;
         if (cardIdx === 0) {
+          const regionCounts = summarizeProxyRegions(discoveredNodes);
+          const regionSummary = Object.entries(regionCounts)
+            .map(([reg, cnt]) => `${reg}:${cnt}`)
+            .join(", ");
           log(
-            `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Discovered ${discoveredNodes.length} healthy proxy node(s) in '${proxyRotation.group}': ${discoveredNodes.join(", ")}`
+            `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Discovered ${discoveredNodes.length} healthy proxy node(s) in '${proxyRotation.group}' (${regionSummary}): ${discoveredNodes.join(", ")}`
           );
+          const prevRegions = lastProxyRegionsByGroup.get(proxyRotation.group);
+          if (prevRegions && prevRegions.size > 0) {
+            const dropped = detectDroppedProxyRegions(prevRegions, discoveredNodes);
+            if (dropped.length > 0) {
+              log(
+                `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] [warn] Proxy regions disappeared from '${proxyRotation.group}': ${dropped.join(", ")} (subscription may have removed nodes)`
+              );
+            }
+          }
+          lastProxyRegionsByGroup.set(proxyRotation.group, new Set(Object.keys(regionCounts)));
         }
       }
       if (signal?.aborted) return cancelledResult();
@@ -2918,6 +3195,7 @@ export async function colabGrab(
       ];
       const routes = rankColabRoutes(spec.canonical, baseRoutes, routeStats, nowFn());
       const disabledAccounts = new Set<string>();
+      const accountsWithUncertain503 = new Set<string>();
       const proxySlots = proxyRotation?.slots && proxyRotation.slots.length >= 2 ? proxyRotation.slots : null;
       const useParallelSlots = Boolean(proxySlots && rankedEligible.length >= 2);
       const totalWaves = useParallelSlots
@@ -2952,6 +3230,7 @@ export async function colabGrab(
         let winner: WaveWinner | null = null;
         let skippedProxy = false;
         const failedRouteLabels = new Set<string>();
+        const abortedLoserAccounts = new Set<string>();
 
         const runLanes = async (
           lanes: Array<{
@@ -3084,9 +3363,17 @@ export async function colabGrab(
                   return;
                 }
 
-                if (winner || signal?.aborted) return;
+                if (winner || signal?.aborted) {
+                  if (winner && acct.name !== winner.acct.name) {
+                    abortedLoserAccounts.add(acct.name);
+                  }
+                  return;
+                }
 
                 if (routeHttpStatus !== null) lastHttpStatus = routeHttpStatus;
+                if (routeHttpStatus === 503 || /timed out|timeout/i.test(routeErr)) {
+                  accountsWithUncertain503.add(acct.name);
+                }
                 if (routeHttpStatus === 429) roundSaw429 = true;
                 const cleanErr = (routeErr || "Colab runtime allocation failed").slice(0, 240);
                 lastError = cleanErr;
@@ -3221,18 +3508,22 @@ export async function colabGrab(
         }
 
         if (!winner) {
-          for (const failedLabel of failedRouteLabels) {
-            recordRouteResult(
-              stateDir,
-              routeStats,
-              spec.canonical,
-              failedLabel,
-              waveAccounts[0].name,
-              false,
-              nowFn(),
-              0,
-              false
-            );
+          if (failedRouteLabels.size > 0) {
+            for (const failedLabel of failedRouteLabels) {
+              recordRouteResult(
+                stateDir,
+                routeStats,
+                spec.canonical,
+                failedLabel,
+                waveAccounts[0].name,
+                false,
+                nowFn(),
+                0,
+                false,
+                false
+              );
+            }
+            saveColabRouteStats(stateDir, routeStats);
           }
           emitProgress(hasMoreInSweep ? "fallback" : watchPolicy.enabled ? "waiting" : "failed", {
             card: spec.canonical,
@@ -3252,6 +3543,16 @@ export async function colabGrab(
         const routeUsed = win.routeLabel;
         lastAccount = acct.name;
         lastRoute = routeUsed;
+
+        // Fire-and-forget safeguard: if other accounts were aborted mid-POST during a parallel wave,
+        // check for any newly allocated untracked `[?]` orphan runtimes and stop them so they don't burn CU.
+        if (abortedLoserAccounts.size > 0) {
+          const losers = [...abortedLoserAccounts];
+          const orphanCheckTimer = setTimeout(() => {
+            cleanupOrphanColabSessions(stateDir, bin, losers, log).catch(() => {});
+          }, 3000);
+          orphanCheckTimer.unref();
+        }
 
         recordRouteResult(
           stateDir,
@@ -3366,6 +3667,92 @@ export async function colabGrab(
           ...(watchPolicy.enabled ? { watch: true, watch_rounds: watchRound } : {}),
           attempts,
         };
+      }
+
+      // Post-503 reconciliation: Google's frontend often returns HTTP 503 at ~30s while the backend
+      // still finishes allocating the requested GPU. Check `colab sessions` for untracked `[?]`
+      // runtimes matching `spec` and rescue them before falling back or failing.
+      if (accountsWithUncertain503.size > 0 && !signal?.aborted) {
+        const adopted = await tryAdopt503OrphanSession(
+          stateDir,
+          bin,
+          [...accountsWithUncertain503],
+          spec,
+          session,
+          nowFn,
+          log
+        );
+        if (adopted) {
+          const routeUsed = "reconcile:503-orphan";
+          emitProgress("verifying_hardware", {
+            card: spec.canonical,
+            account: adopted.account,
+            route: routeUsed,
+            attempt: attemptCount,
+            last_http_status: 200,
+          });
+          const hw = await verifyHardwareNotDowngraded(stateDir, adopted.account, adopted.session, spec, bin);
+          if (signal?.aborted) {
+            await execColab(bin, ["stop", "-s", adopted.session], adopted.env, 25_000);
+            return cancelledResult();
+          }
+          if (hw.ok) {
+            if (probe) {
+              log(`[acquire] Probe succeeded on rescued session (${hw.gpu || spec.canonical}); stopping '${adopted.session}'...`);
+              await execColab(bin, ["stop", "-s", adopted.session], adopted.env, 25_000);
+            }
+            attempts.push({
+              card: spec.canonical,
+              account: adopted.account,
+              route: routeUsed,
+              ok: true,
+              http_status: 200,
+            });
+            emitProgress("completed", {
+              card: spec.canonical,
+              account: adopted.account,
+              route: routeUsed,
+              attempt: attemptCount,
+              last_http_status: 200,
+              last_error: null,
+              next_retry_at: null,
+              wait_sec: null,
+            });
+            appendColabGrabHistory(stateDir, {
+              timestamp: new Date(nowFn()).toISOString(),
+              ok: true,
+              requested_card: cardSpecs[0]?.canonical || spec.canonical,
+              card: spec.canonical,
+              gpu: hw.gpu || spec.canonical,
+              account: adopted.account,
+              route: routeUsed,
+              region: "RECONCILE",
+              probe,
+              watch: watchPolicy.enabled,
+              watch_rounds: watchRound,
+              attempts_total: attemptCount,
+              duration_ms: Math.max(1, nowFn() - startedMs),
+              last_http_status: 200,
+              error: null,
+            });
+            return {
+              ok: true,
+              provider: "colab",
+              account: adopted.account,
+              session: adopted.session,
+              card: spec.canonical,
+              requested_card: cardSpecs[0]?.canonical || spec.canonical,
+              fallback_used: spec.canonical !== (cardSpecs[0]?.canonical || spec.canonical),
+              gpu: hw.gpu,
+              route: routeUsed,
+              stopped: probe,
+              ...(watchPolicy.enabled ? { watch: true, watch_rounds: watchRound } : {}),
+              attempts,
+            };
+          }
+          await execColab(bin, ["stop", "-s", adopted.session], adopted.env, 25_000);
+          log(`[acquire] Released rescued orphan '${adopted.session}' after hardware check failed: ${hw.error || "downgraded"}`);
+        }
       }
     }
 

@@ -16,6 +16,7 @@ import {
   colabTokenPath,
   completeColabOAuth,
   computePoliteWatchDelaySec,
+  detectDroppedProxyRegions,
   ensureFreshColabToken,
   extractHttpStatus,
   getColabGrabHistory,
@@ -23,12 +24,14 @@ import {
   isRetryableColabFailure,
   isTransientColabNetError,
   parseColabCard,
+  parseColabRemoteSessions,
   parseRelaySessionsJson,
   resolveColabGrabCards,
   resolveColabRetryPolicy,
   resolveColabWatchPolicy,
   selectDiverseProxyNodes,
   startColabOAuth,
+  summarizeProxyRegions,
 } from "../src/backends/colab.js";
 import {
   fetchKaggleQuota,
@@ -58,6 +61,7 @@ import {
   listActiveCompute,
   loadComputeConfig,
   loginKaggleAccount,
+  pruneExpiredAsyncOps,
   pullComputeOutput,
   recordOwnership,
   redactSecrets,
@@ -3756,4 +3760,138 @@ test("parseRelaySessionsJson parses nested sessions.json cleanly after colab new
   const noMarker = `[colab] ok\n${JSON.stringify({ sessions: { s1: { endpoint: "ep-1" } } }, null, 2)}\n`;
   const parsed2 = parseRelaySessionsJson(noMarker) as { sessions?: Record<string, { endpoint?: string }> } | null;
   assert.equal(parsed2?.sessions?.s1?.endpoint, "ep-1");
+});
+
+test("parseColabRemoteSessions identifies untracked [?] orphan runtimes vs tracked sessions", () => {
+  const output = [
+    "Active sessions:",
+    "  [?] gpu-a100-s-usc1c0-2u337ngz601ep | Hardware: A100",
+    "  [cgw-t4-1] gpu-t4-s-usw1a0-abc123 | Hardware: T4",
+  ].join("\n");
+  const parsed = parseColabRemoteSessions(output);
+  assert.equal(parsed.length, 2);
+  assert.deepEqual(parsed[0], {
+    endpoint: "gpu-a100-s-usc1c0-2u337ngz601ep",
+    hardware: "A100",
+    orphan: true,
+    label: null,
+  });
+  assert.deepEqual(parsed[1], {
+    endpoint: "gpu-t4-s-usw1a0-abc123",
+    hardware: "T4",
+    orphan: false,
+    label: "cgw-t4-1",
+  });
+});
+
+test("summarizeProxyRegions and detectDroppedProxyRegions flag disappeared proxy regions", () => {
+  const before = ["🇩🇪 德国 AnyTLS 01", "🇸🇬 新加坡 01", "🇯🇵 日本 01", "🇺🇸 美国洛杉矶 01"];
+  const after = ["🇯🇵 日本 01", "🇺🇸 美国洛杉矶 01", "🇹🇼 台湾 01"];
+  const counts = summarizeProxyRegions(after);
+  assert.equal(counts.JP, 1);
+  assert.equal(counts["US-WEST"], 1);
+  assert.equal(counts.TW, 1);
+
+  const dropped = detectDroppedProxyRegions(Object.keys(summarizeProxyRegions(before)), after);
+  assert.deepEqual(dropped, ["DE", "SG"]);
+});
+
+test("pruneExpiredAsyncOps removes old finished ops beyond keepRecent while keeping running and recent ops", () => {
+  const dir = mkTmpDir();
+  try {
+    const ops = path.join(dir, "ops");
+    fs.mkdirSync(ops, { recursive: true });
+    const nowMs = Date.now();
+    const oldDate = new Date(nowMs - 10 * 24 * 60 * 60 * 1000);
+    const freshDate = new Date(nowMs - 60 * 1000);
+
+    const writeOp = (id: string, status: string, mtime: Date) => {
+      const jf = path.join(ops, `${id}.json`);
+      const lf = path.join(ops, `${id}.log`);
+      fs.writeFileSync(jf, JSON.stringify({ op_id: id, status }), "utf8");
+      fs.writeFileSync(lf, "log\n", "utf8");
+      fs.utimesSync(jf, mtime, mtime);
+      fs.utimesSync(lf, mtime, mtime);
+    };
+
+    writeOp("op-running-old", "running", oldDate);
+    writeOp("op-done-old-1", "completed", oldDate);
+    writeOp("op-done-old-2", "failed", oldDate);
+    writeOp("op-done-fresh-1", "completed", freshDate);
+    writeOp("op-done-fresh-2", "completed", freshDate);
+
+    const removed = pruneExpiredAsyncOps(dir, {
+      maxAgeMs: 7 * 24 * 60 * 60 * 1000,
+      keepRecent: 2,
+      nowMs,
+    });
+    assert.equal(removed, 2);
+    assert.equal(fs.existsSync(path.join(ops, "op-running-old.json")), true);
+    assert.equal(fs.existsSync(path.join(ops, "op-done-fresh-1.json")), true);
+    assert.equal(fs.existsSync(path.join(ops, "op-done-fresh-2.json")), true);
+    assert.equal(fs.existsSync(path.join(ops, "op-done-old-1.json")), false);
+    assert.equal(fs.existsSync(path.join(ops, "op-done-old-1.log")), false);
+    assert.equal(fs.existsSync(path.join(ops, "op-done-old-2.json")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("colabGrab rescues and adopts a post-503 [?] orphan A100 runtime via colab sessions", async () => {
+  const dir = mkTmpDir();
+  try {
+    const acctDir = path.join(dir, "accounts", "colab", "ultra", ".config", "colab-cli");
+    fs.mkdirSync(acctDir, { recursive: true });
+    fs.writeFileSync(path.join(acctDir, "token.json"), JSON.stringify({ access_token: "tok" }), "utf8");
+
+    const fakeBin = path.join(dir, "fake-colab-503-orphan.sh");
+    fs.writeFileSync(
+      fakeBin,
+      `#!/usr/bin/env bash
+set -e
+if [ "$1" = "usage" ]; then
+  echo "Current balance: 100.00 compute units"
+  echo "Active assignments: 0"
+  exit 0
+fi
+if [ "$1" = "new" ]; then
+  echo "HTTP 503 Service Unavailable" >&2
+  exit 1
+fi
+if [ "$1" = "sessions" ]; then
+  echo "  [?] gpu-a100-s-usc1c0-rescued123 | Hardware: A100"
+  exit 0
+fi
+if [ "$1" = "exec" ]; then
+  echo "NVIDIA A100-SXM4-80GB, 81920"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    const res = await colabGrab(dir, {
+      card: "A100-80G",
+      probe: false,
+      colabBin: fakeBin,
+      retries: 0,
+      sleepFn: async () => {},
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.card, "A100-80G");
+    assert.equal(res.account, "ultra");
+    assert.equal(res.route, "reconcile:503-orphan");
+    const sessFile = path.join(acctDir, "sessions.json");
+    assert.equal(fs.existsSync(sessFile), true);
+    const saved = JSON.parse(fs.readFileSync(sessFile, "utf8")) as {
+      sessions?: Record<string, { endpoint?: string; accelerator?: string }>;
+    };
+    const adopted = saved.sessions?.[String(res.session)];
+    assert.equal(adopted?.endpoint, "gpu-a100-s-usc1c0-rescued123");
+    assert.equal(adopted?.accelerator, "A100");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

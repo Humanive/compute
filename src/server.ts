@@ -749,7 +749,7 @@ function sendJson(
   const payload = redactSecrets(JSON.stringify(obj, null, 2));
   const raw = Buffer.from(payload, "utf8");
   const useGzip = Boolean(req && raw.length >= 1024 && acceptsGzip(req));
-  const body = useGzip ? zlib.gzipSync(raw, { level: 5 }) : raw;
+  const body = useGzip ? zlib.gzipSync(raw, { level: 3 }) : raw;
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": String(body.length),

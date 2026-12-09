@@ -812,6 +812,46 @@ function writeOpFileAtomic(opFile: string, state: AsyncOpState): void {
   fs.renameSync(tmp, opFile);
 }
 
+export function pruneExpiredAsyncOps(
+  stateDir: string,
+  { maxAgeMs = 7 * 24 * 60 * 60 * 1000, keepRecent = 200, nowMs = Date.now() } = {}
+): number {
+  const dir = opsDir(stateDir);
+  const finished: Array<{ opFile: string; logFile: string; mtimeMs: number }> = [];
+  for (const name of fs.readdirSync(dir)) {
+    if (!name.endsWith(".json")) continue;
+    const opFile = path.join(dir, name);
+    try {
+      const st = fs.statSync(opFile);
+      const parsed = JSON.parse(fs.readFileSync(opFile, "utf8")) as AsyncOpState;
+      if (!parsed || parsed.status === "running") continue;
+      const opId = name.slice(0, -".json".length);
+      finished.push({
+        opFile,
+        logFile: path.join(dir, `${opId}.log`),
+        mtimeMs: st.mtimeMs,
+      });
+    } catch {
+      // skip unreadable op file
+    }
+  }
+  if (finished.length <= keepRecent) return 0;
+  finished.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let removed = 0;
+  for (let i = keepRecent; i < finished.length; i++) {
+    const entry = finished[i];
+    if (nowMs - entry.mtimeMs < maxAgeMs) continue;
+    try {
+      fs.unlinkSync(entry.opFile);
+      removed++;
+    } catch {}
+    try {
+      if (fs.existsSync(entry.logFile)) fs.unlinkSync(entry.logFile);
+    } catch {}
+  }
+  return removed;
+}
+
 export function reconcileStaleAsyncOps(stateDir: string): number {
   const dir = opsDir(stateDir);
   let fixed = 0;
@@ -844,6 +884,7 @@ export function reconcileStaleAsyncOps(stateDir: string): number {
       // skip unreadable op file
     }
   }
+  pruneExpiredAsyncOps(stateDir);
   return fixed;
 }
 
