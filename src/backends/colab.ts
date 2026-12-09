@@ -2421,6 +2421,8 @@ export function isColabAuthError(httpStatus: number | null, errText = ""): boole
   return /invalid_grant|token.*expired|unauthorized/i.test(errText);
 }
 
+const CHRONIC_FAIL_THRESHOLD = 8;
+
 export function rankColabRoutes<T extends { label: string }>(
   cardCanonical: string,
   routes: T[],
@@ -2433,6 +2435,7 @@ export function rankColabRoutes<T extends { label: string }>(
       return { route, idx, tier: 1, primary: idx, secondary: 0 };
     }
     const fails = st.consecutive_fails ?? 0;
+    const okCount = st.ok_count ?? 0;
     const lastOk = st.last_ok_at ?? 0;
     const lastFail = st.last_fail_at ?? 0;
     const failRecent = lastFail > 0 && nowMs - lastFail < ROUTE_FAIL_COOLDOWN_MS;
@@ -2443,6 +2446,10 @@ export function rankColabRoutes<T extends { label: string }>(
       const dur = st.last_duration_ms ?? 30_000;
       return { route, idx, tier: 0, primary: dur, secondary: -lastOk };
     }
+    if (okCount === 0 && fails >= CHRONIC_FAIL_THRESHOLD) {
+      // Tier 3: chronic 0-win blackhole (e.g. 0/16 local/relay/saturated node) — sink to very back
+      return { route, idx, tier: 3, primary: fails, secondary: lastFail };
+    }
     if (fails > 0 && failRecent) {
       // Tier 2: recently failed — demote by consecutive_fails, then oldest failure first
       return { route, idx, tier: 2, primary: fails, secondary: lastFail };
@@ -2452,7 +2459,38 @@ export function rankColabRoutes<T extends { label: string }>(
   });
 
   scored.sort((a, b) => a.tier - b.tier || a.primary - b.primary || a.secondary - b.secondary || a.idx - b.idx);
-  return scored.map((s) => s.route);
+
+  // Interleave by region within each tier (0..2) so early waves cover distinct geographic pools
+  // (e.g. US, JP, DE, NG, SG, TW, IN) before repeating any region.
+  const out: T[] = [];
+  for (const tier of [0, 1, 2, 3]) {
+    const group = scored.filter((s) => s.tier === tier);
+    if (group.length <= 1 || tier === 3) {
+      for (const s of group) out.push(s.route);
+      continue;
+    }
+    const byRegion = new Map<string, T[]>();
+    for (const s of group) {
+      const reg = routeToRegion(s.route.label);
+      const list = byRegion.get(reg);
+      if (list) list.push(s.route);
+      else byRegion.set(reg, [s.route]);
+    }
+    const queues = [...byRegion.values()];
+    let depth = 0;
+    while (true) {
+      let added = false;
+      for (const q of queues) {
+        if (depth < q.length) {
+          out.push(q[depth]);
+          added = true;
+        }
+      }
+      if (!added) break;
+      depth++;
+    }
+  }
+  return out;
 }
 
 export function rankColabAccounts<T extends { name: string; balance_cu?: number | null }>(
@@ -2761,10 +2799,12 @@ export function warmColabProxyDiscovery(cfg: ColabProxyRotationConfig | null | u
   return discoverMihomoProxyNodes(cfg, undefined, null, { forceRefresh: true }).catch(() => []);
 }
 
+const SCARCE_PROXY_REGIONS = new Set(["DE", "EU", "TW", "NG", "IN", "SG"]);
+
 async function probeMihomoProxyNodes(
   cfg: ColabProxyRotationConfig,
   signal?: AbortSignal,
-  { forceRefresh = false }: { forceRefresh?: boolean } = {}
+  { forceRefresh = false, stats = null }: { forceRefresh?: boolean; stats?: ColabRouteStatsStore | null } = {}
 ): Promise<ProbedProxyNode[]> {
   const cacheKey = `${cfg.api_url}::${cfg.group}::${cfg.probe_url ?? ""}`;
   const cached = proxyProbedCache.get(cacheKey);
@@ -2777,7 +2817,7 @@ async function probeMihomoProxyNodes(
     if (age <= PROXY_DISCOVERY_STALE_MS) {
       // Stale-While-Revalidate: serve cached nodes immediately (0ms) and refresh in background
       if (!proxyDiscoveryInFlight.has(cacheKey)) {
-        probeMihomoProxyNodes(cfg, undefined, { forceRefresh: true }).catch(() => {});
+        probeMihomoProxyNodes(cfg, undefined, { forceRefresh: true, stats }).catch(() => {});
       }
       return cached.probed;
     }
@@ -2818,30 +2858,43 @@ async function probeMihomoProxyNodes(
     const concurrency = 24;
     let cursor = 0;
 
+    const probeOnce = async (name: string): Promise<number | null> => {
+      const q = new URLSearchParams({ url: probeUrl, timeout: "4500" });
+      try {
+        const res = await fetch(
+          `${cfg.api_url}/proxies/${encodeURIComponent(name)}/delay?${q.toString()}`,
+          {
+            headers,
+            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5500)]) : AbortSignal.timeout(5500),
+          }
+        );
+        if (!res.ok) return null;
+        const data = (await res.json()) as { delay?: unknown };
+        const delayMs = Number(data?.delay);
+        return Number.isFinite(delayMs) && delayMs > 0 ? delayMs : null;
+      } catch {
+        return null;
+      }
+    };
+
     const worker = async () => {
       while (cursor < candidates.length && !signal?.aborted) {
         const name = candidates[cursor++];
-        const q = new URLSearchParams({ url: probeUrl, timeout: "4500" });
-        try {
-          const res = await fetch(
-            `${cfg.api_url}/proxies/${encodeURIComponent(name)}/delay?${q.toString()}`,
-            {
-              headers,
-              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5500)]) : AbortSignal.timeout(5500),
-            }
-          );
-          if (!res.ok) continue;
-          const data = (await res.json()) as { delay?: unknown };
-          const delayMs = Number(data?.delay);
-          if (Number.isFinite(delayMs) && delayMs > 0) {
-            probed.push({
-              name,
-              type: String(proxiesMap[name]?.type || ""),
-              delayMs,
-            });
-          }
-        } catch {
-          // node timed out or unreachable
+        let delayMs = await probeOnce(name);
+        if (
+          delayMs === null &&
+          !signal?.aborted &&
+          (SCARCE_PROXY_REGIONS.has(classifyProxyRegion(name)) || scoreProxyNode(name, stats) > 0)
+        ) {
+          // Retry once for scarce regions (DE/EU/TW/NG/IN/SG) or historical winners so a 1s hiccup doesn't drop an entire region
+          delayMs = await probeOnce(name);
+        }
+        if (delayMs !== null) {
+          probed.push({
+            name,
+            type: String(proxiesMap[name]?.type || ""),
+            delayMs,
+          });
         }
       }
     };
@@ -2867,7 +2920,7 @@ async function discoverMihomoProxyNodes(
   stats?: ColabRouteStatsStore | null,
   { forceRefresh = false }: { forceRefresh?: boolean } = {}
 ): Promise<string[]> {
-  const probed = await probeMihomoProxyNodes(cfg, signal, { forceRefresh });
+  const probed = await probeMihomoProxyNodes(cfg, signal, { forceRefresh, stats });
   return selectDiverseProxyNodes(probed, { maxNodes: cfg.max_nodes ?? 4, stats });
 }
 
@@ -3193,13 +3246,23 @@ export async function colabGrab(
         ...relayHosts.map((host) => ({ label: `relay:${host}`, relayHost: host, proxyNode: null })),
         ...proxyNodes.map((node) => ({ label: `proxy:${node}`, relayHost: null, proxyNode: node })),
       ];
-      const routes = rankColabRoutes(spec.canonical, baseRoutes, routeStats, nowFn());
+      const rankedRoutes = rankColabRoutes(spec.canonical, baseRoutes, routeStats, nowFn());
       const disabledAccounts = new Set<string>();
       const proxySlots = proxyRotation?.slots && proxyRotation.slots.length >= 2 ? proxyRotation.slots : null;
       const useParallelSlots = Boolean(proxySlots && rankedEligible.length >= 2);
-      const totalWaves = useParallelSlots
-        ? Math.ceil(routes.length / Math.min(rankedEligible.length, proxySlots!.length))
-        : routes.length;
+      const parallelWidth = useParallelSlots ? Math.min(rankedEligible.length, proxySlots!.length) : 1;
+      const hasFallbackCard = cardIdx + 1 < cardSpecs.length;
+      const maxFallbackRoutes = parallelWidth * 2;
+      const routes =
+        useParallelSlots && hasFallbackCard && rankedRoutes.length > maxFallbackRoutes
+          ? rankedRoutes.slice(0, maxFallbackRoutes)
+          : rankedRoutes;
+      if (routes.length < rankedRoutes.length) {
+        log(
+          `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Capping ${spec.canonical} sweep to 2 waves (${routes.length}/${rankedRoutes.length} top region-diverse routes) before fallback to ${cardSpecs[cardIdx + 1].canonical}`
+        );
+      }
+      const totalWaves = useParallelSlots ? Math.ceil(routes.length / parallelWidth) : routes.length;
       let waveNum = 0;
 
       for (let routeIdx = 0; routeIdx < routes.length; ) {

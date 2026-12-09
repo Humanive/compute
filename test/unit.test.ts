@@ -26,6 +26,7 @@ import {
   parseColabCard,
   parseColabRemoteSessions,
   parseRelaySessionsJson,
+  rankColabRoutes,
   resolveColabGrabCards,
   resolveColabRetryPolicy,
   resolveColabWatchPolicy,
@@ -3894,4 +3895,37 @@ exit 0
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("rankColabRoutes interleaves distinct regions first and sinks chronic 0-win blackholes to Tier 3", () => {
+  const now = Date.now();
+  const oldFail = now - 2 * 60 * 60 * 1000; // past 30m cooldown
+  const routes = [
+    { label: "local" },
+    { label: "relay:us-relay" },
+    { label: "proxy:🇺🇸美国3号-0.1倍率" },
+    { label: "proxy:🇺🇸美国4号-0.1倍率" },
+    { label: "proxy:🇯🇵日本1号-0.1倍率" },
+    { label: "proxy:🇩🇪德国 Reality 01" },
+    { label: "proxy:🇳🇬尼日利亚 Reality 01" },
+  ];
+  const stats = {
+    routes: {
+      "A100-80G::local": { ok_count: 0, fail_count: 16, consecutive_fails: 16, last_fail_at: oldFail },
+      "A100-80G::relay:us-relay": { ok_count: 0, fail_count: 12, consecutive_fails: 12, last_fail_at: oldFail },
+    },
+    accounts: {},
+  };
+
+  const ranked = rankColabRoutes("A100-80G", routes, stats, now).map((r) => r.label);
+  // First 4 (Wave 1) must be 4 distinct regions (US, JP, DE, NG), not two US nodes or blackholes
+  assert.deepEqual(ranked.slice(0, 4), [
+    "proxy:🇺🇸美国3号-0.1倍率",
+    "proxy:🇯🇵日本1号-0.1倍率",
+    "proxy:🇩🇪德国 Reality 01",
+    "proxy:🇳🇬尼日利亚 Reality 01",
+  ]);
+  // Repeated US node comes before Tier 3 chronic 0-win blackholes
+  assert.equal(ranked[4], "proxy:🇺🇸美国4号-0.1倍率");
+  assert.deepEqual(ranked.slice(5), ["relay:us-relay", "local"]);
 });
