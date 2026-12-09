@@ -2379,19 +2379,38 @@ export function scoreProxyNode(
   return score;
 }
 
+export function classifyProxyCluster(name: string): string {
+  const cleaned = String(name || "")
+    .replace(/-\d+(?:\.\d+)?倍率/g, "")
+    .replace(/专线\d*/g, "")
+    .replace(/\d+\s*号/g, "")
+    .replace(/\b0*\d+\b/g, "")
+    .replace(/[\s\-_]+/g, " ")
+    .trim()
+    .toLowerCase();
+  return cleaned || String(name || "").trim().toLowerCase();
+}
+
 /**
- * Select a region-diverse set of up to `maxNodes` proxy nodes:
+ * Select a region- and cluster-diverse set of up to `maxNodes` proxy nodes:
  * - Untried nodes start at score 0; winners earn positive score (+3 per hit + recency bonus);
  *   recently failing nodes drop negative (-1 per consecutive fail within 30m) so untried nodes
  *   automatically get rotated in ahead of failing ones.
+ * - Deduplicates same-datacenter/same-C-block clusters (e.g. 9 Phoenix clones or 5 identical-IP JP nodes)
+ *   so each sweep tests genuinely distinct ASNs/exit IPs first.
  * - Within each region, rank by (dynamicScore DESC, preferred TCP/AnyTLS, lowest latency),
  *   then round-robin across regions (highest-scoring region first).
  */
 export function selectDiverseProxyNodes(
   probed: ProbedProxyNode[],
-  { maxNodes = 4, stats = null, nowMs = Date.now() }: { maxNodes?: number; stats?: ColabRouteStatsStore | null; nowMs?: number } = {}
+  {
+    maxNodes = 4,
+    stats = null,
+    nowMs = Date.now(),
+    dedupeClusters = true,
+  }: { maxNodes?: number; stats?: ColabRouteStatsStore | null; nowMs?: number; dedupeClusters?: boolean } = {}
 ): string[] {
-  const limit = Math.max(1, Math.min(16, Math.round(maxNodes)));
+  const limit = Math.max(1, Math.min(24, Math.round(maxNodes)));
   const scoreMap = new Map<string, number>();
   for (const n of probed) {
     scoreMap.set(n.name, scoreProxyNode(n.name, stats, nowMs));
@@ -2407,9 +2426,24 @@ export function selectDiverseProxyNodes(
       return ta - tb || a.delayMs - b.delayMs || a.name.localeCompare(b.name);
     });
 
+  // Deduplicate same-cluster nodes (keep highest-ranked representative per datacenter/prefix)
+  const seenClusters = new Set<string>();
+  const primary: ProbedProxyNode[] = [];
+  for (const item of sorted) {
+    if (!dedupeClusters) {
+      primary.push(item);
+      continue;
+    }
+    const cluster = classifyProxyCluster(item.name);
+    if (!seenClusters.has(cluster)) {
+      seenClusters.add(cluster);
+      primary.push(item);
+    }
+  }
+
   // Group by region preserving per-region score & quality order
   const byRegion = new Map<string, ProbedProxyNode[]>();
-  for (const item of sorted) {
+  for (const item of primary) {
     const reg = classifyProxyRegion(item.name);
     const list = byRegion.get(reg);
     if (list) list.push(item);
@@ -2502,13 +2536,13 @@ async function probeMihomoProxyNodes(
     const worker = async () => {
       while (cursor < candidates.length && !signal?.aborted) {
         const name = candidates[cursor++];
-        const q = new URLSearchParams({ url: probeUrl, timeout: "3500" });
+        const q = new URLSearchParams({ url: probeUrl, timeout: "4500" });
         try {
           const res = await fetch(
             `${cfg.api_url}/proxies/${encodeURIComponent(name)}/delay?${q.toString()}`,
             {
               headers,
-              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500),
+              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5500)]) : AbortSignal.timeout(5500),
             }
           );
           if (!res.ok) continue;

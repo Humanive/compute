@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { authenticateBearer, createKey, isProviderAllowed, listKeys, revokeKey } from "../src/auth.js";
 import { gatewayCache, SwrCache } from "../src/cache.js";
 import {
+  classifyProxyCluster,
   classifyProxyRegion,
   colabGrab,
   colabTokenPath,
@@ -3447,6 +3448,28 @@ test("proxy node discovery filters HK/meta, prefers TCP/VLESS, and picks region-
     "🇹🇼台湾",
     "[alt] 🇩🇪 德国 AnyTLS 01",
     "🇺🇸美国纽约-0.01倍率",
+  ]);
+
+  // Same-cluster / same-C-block nodes collapse to 1 representative per sweep
+  assert.equal(classifyProxyCluster("🇺🇸美国凤凰城1号-0.1倍率"), classifyProxyCluster("🇺🇸美国凤凰城专线4-0.1倍率"));
+  assert.equal(classifyProxyCluster("🇯🇵日本1号-0.1倍率"), classifyProxyCluster("🇯🇵日本2号-0.1倍率"));
+  const deduped = selectDiverseProxyNodes(
+    [
+      { name: "🇺🇸美国凤凰城1号-0.1倍率", type: "Vless", delayMs: 220 },
+      { name: "🇺🇸美国凤凰城3号-0.1倍率", type: "Vless", delayMs: 230 },
+      { name: "🇺🇸美国凤凰城专线4-0.1倍率", type: "Vless", delayMs: 240 },
+      { name: "🇯🇵日本1号-0.1倍率", type: "Vless", delayMs: 300 },
+      { name: "🇯🇵日本2号-0.1倍率", type: "Vless", delayMs: 310 },
+      { name: "🇯🇵AWS日本2号", type: "Vless", delayMs: 320 },
+      { name: "🇹🇼台湾", type: "Vless", delayMs: 280 },
+    ],
+    { maxNodes: 10 }
+  );
+  assert.deepEqual(deduped, [
+    "🇺🇸美国凤凰城1号-0.1倍率",
+    "🇹🇼台湾",
+    "🇯🇵日本1号-0.1倍率",
+    "🇯🇵AWS日本2号",
   ]);
 
   // Config parsing supports auto_discover without static nodes
