@@ -2977,12 +2977,15 @@ export async function colabGrab(
           lastAccount = lanes.length === 1 ? lanes[0].acct.name : lanes.map((l) => l.acct.name).join(",");
 
           log(banner);
+          const uniqueRouteLabels = [...new Set(lanes.map((l) => l.laneRoute.label))];
           emitProgress("acquiring", {
             card: spec.canonical,
             account: lastAccount,
-            route: lanes.length === 1 ? lanes[0].laneRoute.label : lanes.map((l) => l.laneRoute.label).join(" | "),
+            route: uniqueRouteLabels.join(" | "),
             attempt: waveBaseAttempt,
             retry: 0,
+            last_http_status: lastHttpStatus,
+            last_error: lastError,
           });
 
           try {
