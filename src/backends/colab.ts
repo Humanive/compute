@@ -123,18 +123,20 @@ export interface ColabRetryPolicy {
 export function resolveColabRetryPolicy({
   fastFallback = false,
   watch = false,
+  multiRoute = false,
   retries,
   backoff,
   timeout,
 }: {
   fastFallback?: boolean;
   watch?: boolean;
+  multiRoute?: boolean;
   retries?: number;
   backoff?: number;
   timeout?: number;
 } = {}): ColabRetryPolicy {
-  const defaultRetries = fastFallback || watch ? 0 : 2;
-  const defaultBackoff = fastFallback || watch ? 1 : 5;
+  const defaultRetries = fastFallback || watch || multiRoute ? 0 : 2;
+  const defaultBackoff = fastFallback || watch || multiRoute ? 1 : 5;
   // Colab's POST /tun/m/assign routinely takes 32-36s before returning 503 or 200.
   const defaultTimeout = fastFallback ? 40 : 45;
 
@@ -2650,6 +2652,7 @@ export async function colabGrab(
   const policy = resolveColabRetryPolicy({
     fastFallback,
     watch: watchPolicy.enabled,
+    multiRoute: (relayHosts && relayHosts.length > 0) || Boolean(proxyRotation),
     retries,
     backoff,
     timeout,
