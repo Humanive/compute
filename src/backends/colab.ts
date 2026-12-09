@@ -386,7 +386,7 @@ function buildColabEnv(
         all_proxy: proxyUrl,
       }
     : {};
-  return {
+  const base: NodeJS.ProcessEnv = {
     ...process.env,
     ...proxyOverride,
     HOME: acctHome,
@@ -397,6 +397,11 @@ function buildColabEnv(
     COLAB_CLI_RETRY_BACKOFF: String(Math.max(0, backoff)),
     COLAB_CLI_REQUEST_TIMEOUT: String(Math.max(5, timeout)),
   };
+  if (proxyUrl) {
+    // Prevent non-interactive bash wrappers (e.g. BASH_ENV=~/.bashrc) from overwriting per-slot proxyUrl
+    delete base.BASH_ENV;
+  }
+  return base;
 }
 
 function cleanColabOutput(text: string): string {
