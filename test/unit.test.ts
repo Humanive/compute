@@ -703,9 +703,12 @@ if (args[0] === "new") {
     return;
   }
   const sessFile = path.join(cfgDir, "sessions.json");
-  fs.writeFileSync(sessFile, JSON.stringify({ sessions: { [sess]: { endpoint: "ep-" + acct, gpu } } }));
-  console.log("Created session " + sess);
-  process.exit(0);
+  setTimeout(() => {
+    fs.writeFileSync(sessFile, JSON.stringify({ sessions: { [sess]: { endpoint: "ep-" + acct, gpu } } }));
+    console.log("Created session " + sess);
+    process.exit(0);
+  }, 200);
+  return;
 }
 
 if (args[0] === "exec") {
@@ -780,7 +783,7 @@ process.exit(1);
         finalState = st;
         break;
       }
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, 20));
     }
 
     assert.equal(sawLiveProgress503, true, "expected to observe live running progress with account, route, and HTTP 503");
