@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createApiClient } from "./api";
 import {
   IconConnect,
@@ -12,17 +12,23 @@ import {
   IconTheme,
   Logo,
 } from "./components/Icons";
-import { DEMO_ME } from "./demo";
 import { LANGS, type MessageKey } from "./i18n";
 import { useI18n } from "./i18n-context";
 import { applyManageMutation, applyResourcesMutation, type ManageCache, type ManageMutation } from "./manageCache";
-import { ConnectPage } from "./pages/ConnectPage";
-import { FeedbackPage } from "./pages/FeedbackPage";
-import { JobsPage } from "./pages/JobsPage";
-import { ManagePage } from "./pages/ManagePage";
 import { ResourcesPage } from "./pages/ResourcesPage";
-import { initSketchLayer } from "./sketch";
 import { store, type ColabAccount, type ComputeListResponse, type FeedbackItem, type HostItem, type KaggleAccount, type Principal, type ResourcesResponse } from "./types";
+
+const ConnectPage = lazy(() => import("./pages/ConnectPage").then((m) => ({ default: m.ConnectPage })));
+const FeedbackPage = lazy(() => import("./pages/FeedbackPage").then((m) => ({ default: m.FeedbackPage })));
+const JobsPage = lazy(() => import("./pages/JobsPage").then((m) => ({ default: m.JobsPage })));
+const ManagePage = lazy(() => import("./pages/ManagePage").then((m) => ({ default: m.ManagePage })));
+
+const DEMO_PRINCIPAL: Principal = {
+  key_id: "k_demo",
+  user: "junjie",
+  role: "admin",
+  allowed_providers: ["*"],
+};
 
 type Theme = "paper" | "dark" | "sketch";
 type Tab = "resources" | "jobs" | "feedback" | "connect" | "manage";
@@ -108,8 +114,19 @@ export function App() {
   const api = useMemo(() => createApiClient(base, key, demo), [base, key, demo]);
   const isAdmin = me?.role === "admin";
 
-  // rough.js sketch layer
-  useEffect(() => initSketchLayer(), []);
+  // rough.js sketch layer (lazy-loaded only when sketch theme is active)
+  useEffect(() => {
+    if (theme !== "sketch") return;
+    let cancelled = false;
+    let cleanup: (() => void) | undefined;
+    void import("./sketch").then((m) => {
+      if (!cancelled) cleanup = m.initSketchLayer();
+    });
+    return () => {
+      cancelled = true;
+      cleanup?.();
+    };
+  }, [theme]);
 
   function setTheme(t: Theme) {
     setThemeState(t);
@@ -249,7 +266,7 @@ export function App() {
   function enterDemo() {
     setDemo(true);
     setBase("demo");
-    setMe(DEMO_ME);
+    setMe(DEMO_PRINCIPAL);
     setInv(null);
     setJobs(null);
     setManageCache(null);
@@ -453,30 +470,32 @@ export function App() {
         {effectiveTab === "resources" && (
           <ResourcesPage api={api} isAdmin={isAdmin} inv={inv} setInv={setInv} onNavigate={navigate} />
         )}
-        {effectiveTab === "jobs" && (
-          <JobsPage api={api} isAdmin={isAdmin} jobs={jobs} setJobs={setJobs} toast={toast} />
-        )}
-        {effectiveTab === "feedback" && (
-          <FeedbackPage
-            api={api}
-            isAdmin={isAdmin}
-            cache={feedbackCache}
-            setCache={setFeedbackCache}
-            toast={toast}
-          />
-        )}
-        {effectiveTab === "connect" && <ConnectPage api={api} me={me} toast={toast} />}
-        {effectiveTab === "manage" && (
-          <ManagePage
-            api={api}
-            me={me}
-            inv={inv}
-            cache={manageCache}
-            setCache={setManageCache}
-            onMutated={handleManageMutated}
-            toast={toast}
-          />
-        )}
+        <Suspense fallback={null}>
+          {effectiveTab === "jobs" && (
+            <JobsPage api={api} isAdmin={isAdmin} jobs={jobs} setJobs={setJobs} toast={toast} />
+          )}
+          {effectiveTab === "feedback" && (
+            <FeedbackPage
+              api={api}
+              isAdmin={isAdmin}
+              cache={feedbackCache}
+              setCache={setFeedbackCache}
+              toast={toast}
+            />
+          )}
+          {effectiveTab === "connect" && <ConnectPage api={api} me={me} toast={toast} />}
+          {effectiveTab === "manage" && (
+            <ManagePage
+              api={api}
+              me={me}
+              inv={inv}
+              cache={manageCache}
+              setCache={setManageCache}
+              onMutated={handleManageMutated}
+              toast={toast}
+            />
+          )}
+        </Suspense>
       </main>
 
       {toastState && (

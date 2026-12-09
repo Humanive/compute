@@ -41,6 +41,7 @@ import {
   submitKaggleCompute,
   uploadCompute,
 } from "./providers.js";
+import { warmColabProxyDiscovery } from "./backends/colab.js";
 import { discoverResources, matchResources } from "./resources.js";
 import type {
   AccountImportInput,
@@ -849,6 +850,7 @@ export function warmGatewayCaches(stateDir: string): void {
     };
     discoverResources(cfg, sysPrincipal, { forceRefresh: true }).catch(() => {});
     listPoolAccounts(cfg, sysPrincipal, { forceRefresh: true }).catch(() => {});
+    warmColabProxyDiscovery(cfg.colab_proxy_rotation).catch(() => {});
   };
   runWarm();
   if (!keepWarmTimer) {

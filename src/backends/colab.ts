@@ -2206,7 +2206,15 @@ export function selectDiverseProxyNodes(
 }
 
 const proxyDiscoveryCache = new Map<string, { nodes: string[]; expiresAt: number }>();
+const proxyDiscoveryInFlight = new Map<string, Promise<string[]>>();
 const PROXY_DISCOVERY_TTL_MS = 5 * 60 * 1000;
+
+export function warmColabProxyDiscovery(cfg: ColabProxyRotationConfig | null | undefined): Promise<string[]> {
+  if (!cfg || (!cfg.auto_discover && (cfg.nodes?.length ?? 0) > 0)) {
+    return Promise.resolve([]);
+  }
+  return discoverMihomoProxyNodes(cfg).catch(() => []);
+}
 
 async function discoverMihomoProxyNodes(
   cfg: ColabProxyRotationConfig,
@@ -2218,71 +2226,83 @@ async function discoverMihomoProxyNodes(
     return cached.nodes;
   }
 
-  const headers: Record<string, string> = {};
-  if (cfg.secret) headers.Authorization = `Bearer ${cfg.secret}`;
+  const inflight = proxyDiscoveryInFlight.get(cacheKey);
+  if (inflight) return inflight;
 
-  let proxiesMap: Record<string, { type?: string; all?: string[] }> = {};
-  try {
-    const res = await fetch(`${cfg.api_url}/proxies`, {
-      headers,
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(5000)]) : AbortSignal.timeout(5000),
-    });
-    if (!res.ok) return [];
-    const body = (await res.json()) as { proxies?: Record<string, { type?: string; all?: string[] }> };
-    proxiesMap = body?.proxies && typeof body.proxies === "object" ? body.proxies : {};
-  } catch {
-    return [];
-  }
+  const run = (async (): Promise<string[]> => {
+    const headers: Record<string, string> = {};
+    if (cfg.secret) headers.Authorization = `Bearer ${cfg.secret}`;
 
-  const groupObj = proxiesMap[cfg.group];
-  if (!groupObj || !Array.isArray(groupObj.all)) return [];
-
-  const candidates = groupObj.all.filter((name) => {
-    const info = proxiesMap[name];
-    if (!info || PROXY_SKIP_TYPES.has(String(info.type || ""))) return false;
-    return !isExcludedProxyNode(name, cfg.exclude_patterns);
-  });
-  if (candidates.length === 0) return [];
-
-  const probeUrl = cfg.probe_url || "https://colab.research.google.com/favicon.ico";
-  const probed: ProbedProxyNode[] = [];
-  const concurrency = 10;
-  let cursor = 0;
-
-  const worker = async () => {
-    while (cursor < candidates.length && !signal?.aborted) {
-      const name = candidates[cursor++];
-      const q = new URLSearchParams({ url: probeUrl, timeout: "3500" });
-      try {
-        const res = await fetch(
-          `${cfg.api_url}/proxies/${encodeURIComponent(name)}/delay?${q.toString()}`,
-          {
-            headers,
-            signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(4500)]) : AbortSignal.timeout(4500),
-          }
-        );
-        if (!res.ok) continue;
-        const data = (await res.json()) as { delay?: unknown };
-        const delayMs = Number(data?.delay);
-        if (Number.isFinite(delayMs) && delayMs > 0) {
-          probed.push({
-            name,
-            type: String(proxiesMap[name]?.type || ""),
-            delayMs,
-          });
-        }
-      } catch {
-        // node timed out or unreachable
-      }
+    let proxiesMap: Record<string, { type?: string; all?: string[] }> = {};
+    try {
+      const res = await fetch(`${cfg.api_url}/proxies`, {
+        headers,
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(4000)]) : AbortSignal.timeout(4000),
+      });
+      if (!res.ok) return [];
+      const body = (await res.json()) as { proxies?: Record<string, { type?: string; all?: string[] }> };
+      proxiesMap = body?.proxies && typeof body.proxies === "object" ? body.proxies : {};
+    } catch {
+      return [];
     }
-  };
 
-  await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, () => worker()));
-  const selected = selectDiverseProxyNodes(probed, { maxNodes: cfg.max_nodes ?? 4 });
-  if (selected.length > 0) {
-    proxyDiscoveryCache.set(cacheKey, { nodes: selected, expiresAt: Date.now() + PROXY_DISCOVERY_TTL_MS });
+    const groupObj = proxiesMap[cfg.group];
+    if (!groupObj || !Array.isArray(groupObj.all)) return [];
+
+    const candidates = groupObj.all.filter((name) => {
+      const info = proxiesMap[name];
+      if (!info || PROXY_SKIP_TYPES.has(String(info.type || ""))) return false;
+      return !isExcludedProxyNode(name, cfg.exclude_patterns);
+    });
+    if (candidates.length === 0) return [];
+
+    const probeUrl = cfg.probe_url || "https://colab.research.google.com/favicon.ico";
+    const probed: ProbedProxyNode[] = [];
+    const concurrency = 24;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < candidates.length && !signal?.aborted) {
+        const name = candidates[cursor++];
+        const q = new URLSearchParams({ url: probeUrl, timeout: "2200" });
+        try {
+          const res = await fetch(
+            `${cfg.api_url}/proxies/${encodeURIComponent(name)}/delay?${q.toString()}`,
+            {
+              headers,
+              signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000),
+            }
+          );
+          if (!res.ok) continue;
+          const data = (await res.json()) as { delay?: unknown };
+          const delayMs = Number(data?.delay);
+          if (Number.isFinite(delayMs) && delayMs > 0) {
+            probed.push({
+              name,
+              type: String(proxiesMap[name]?.type || ""),
+              delayMs,
+            });
+          }
+        } catch {
+          // node timed out or unreachable
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, () => worker()));
+    const selected = selectDiverseProxyNodes(probed, { maxNodes: cfg.max_nodes ?? 4 });
+    if (selected.length > 0) {
+      proxyDiscoveryCache.set(cacheKey, { nodes: selected, expiresAt: Date.now() + PROXY_DISCOVERY_TTL_MS });
+    }
+    return selected;
+  })();
+
+  proxyDiscoveryInFlight.set(cacheKey, run);
+  try {
+    return await run;
+  } finally {
+    proxyDiscoveryInFlight.delete(cacheKey);
   }
-  return selected;
 }
 
 let proxyRotationQueue: Promise<unknown> = Promise.resolve();
@@ -2508,9 +2528,17 @@ export async function colabGrab(
       log(`[acquire] Checking Colab account pool for ${cardSpecs.map((c) => c.canonical).join(", ")}`);
     }
 
-    const accounts = await Promise.all(
-      listColabAccounts(stateDir).map((a) => getColabAccountStatus(stateDir, a, colabBin))
-    );
+    // Run account health checks and mihomo proxy discovery in parallel to eliminate cold-start wait
+    const shouldDiscoverProxies =
+      Boolean(proxyRotation) &&
+      (Boolean(proxyRotation?.auto_discover) || (proxyRotation?.nodes?.filter(Boolean).length ?? 0) === 0) &&
+      Boolean(proxyOps.discoverNodes);
+    const [accounts, discoveredNodes] = await Promise.all([
+      Promise.all(listColabAccounts(stateDir).map((a) => getColabAccountStatus(stateDir, a, colabBin))),
+      shouldDiscoverProxies && proxyRotation && proxyOps.discoverNodes
+        ? proxyOps.discoverNodes(proxyRotation, signal).catch(() => [] as string[])
+        : Promise.resolve([] as string[]),
+    ]);
     if (signal?.aborted) return cancelledResult();
 
     const healthy = accounts
@@ -2568,17 +2596,12 @@ export async function colabGrab(
       if (signal?.aborted) return cancelledResult();
 
       let proxyNodes = proxyRotation?.nodes?.filter(Boolean) ?? [];
-      if (proxyRotation && (proxyRotation.auto_discover || proxyNodes.length === 0) && proxyOps.discoverNodes) {
-        try {
-          const discovered = await proxyOps.discoverNodes(proxyRotation, signal);
-          if (discovered.length > 0) {
-            proxyNodes = discovered;
-            log(
-              `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Discovered ${discovered.length} healthy proxy node(s) in '${proxyRotation.group}': ${discovered.join(", ")}`
-            );
-          }
-        } catch {
-          // fall back to static nodes if configured
+      if (discoveredNodes.length > 0 && proxyRotation) {
+        proxyNodes = discoveredNodes;
+        if (cardIdx === 0) {
+          log(
+            `[${watchPolicy.enabled ? `watch#${watchRound}` : "acquire"}] Discovered ${discoveredNodes.length} healthy proxy node(s) in '${proxyRotation.group}': ${discoveredNodes.join(", ")}`
+          );
         }
       }
       if (signal?.aborted) return cancelledResult();

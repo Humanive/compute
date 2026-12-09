@@ -1,4 +1,3 @@
-import { demoHandle } from "./demo";
 import { getActiveLang, translate } from "./i18n";
 import type { ApiClient } from "./types";
 
@@ -16,6 +15,7 @@ export function createApiClient(base: string, key: string, demo: boolean): ApiCl
     ): Promise<T> {
       const lang = getActiveLang();
       if (demo) {
+        const { demoHandle } = await import("./demo");
         return (await demoHandle(method, path, body, lang)) as T;
       }
       let r: Response;
