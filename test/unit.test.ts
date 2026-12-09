@@ -49,10 +49,13 @@ import {
   cancelAsyncOp,
   checkOwnership,
   completeColabLogin,
+  discoverProviders,
   execCompute,
   getAsyncOpLogs,
   getAsyncOpStatus,
   listActiveCompute,
+  listPoolAccounts,
+  listSshHosts,
   loadComputeConfig,
   loginKaggleAccount,
   pullComputeOutput,
@@ -62,12 +65,16 @@ import {
   removeSshProvider,
   renamePoolAccount,
   resolveSshTarget,
+  searchKaggleDatasets,
+  setPoolAccountPaused,
+  setSshHostPaused,
   startColabLogin,
   submitFeedback,
+  submitKaggleCompute,
   uploadCompute,
   validateArchiveEntries,
 } from "../src/providers.js";
-import { COLAB_CATALOG, KAGGLE_CATALOG, matchResources, parseSshProbeOutput } from "../src/resources.js";
+import { COLAB_CATALOG, discoverResources, KAGGLE_CATALOG, matchResources, parseSshProbeOutput } from "../src/resources.js";
 import { createComputeServer } from "../src/server.js";
 import type { AsyncOpState, Principal, ResourceInventory, SshHostConfig } from "../src/types.js";
 
@@ -3534,5 +3541,452 @@ exit 0
     assert.equal(fs.readFileSync(counterFile, "utf8").trim(), "2");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resource pause/resume for SSH hosts enforces auth, skips discovery/matching, and blocks execution (#28)", async () => {
+  const dir = mkTmpDir();
+  try {
+    const admin: Principal = { key_id: "k-adm", user: "admin", role: "admin", allowed_providers: ["*"] };
+    const alice: Principal = { key_id: "k-alice", user: "alice", role: "user", allowed_providers: ["*"] };
+    const bob: Principal = { key_id: "k-bob", user: "bob", role: "user", allowed_providers: ["*"] };
+
+    // Add alice-owned localhost SSH host and a shared host
+    let cfg = loadComputeConfig(dir);
+    assert.equal(
+      addSshProvider(cfg, { id: "localbox", host: "localhost", owner: "alice", description: "Alice box" }, admin).ok,
+      true
+    );
+    assert.equal(
+      addSshProvider(
+        cfg,
+        { id: "sharedbox", host: "localhost", user_map: { alice: "localhost", bob: "localhost" } },
+        admin
+      ).ok,
+      true
+    );
+
+    cfg = loadComputeConfig(dir);
+    // Non-owner cannot pause alice's host; member cannot pause shared host
+    const denyBob = setSshHostPaused(cfg, { id: "localbox", paused: true }, bob);
+    assert.equal(denyBob.ok, false);
+    assert.equal(denyBob.status, 403);
+    const denyShared = setSshHostPaused(cfg, { id: "sharedbox", paused: true }, alice);
+    assert.equal(denyShared.ok, false);
+    assert.equal(denyShared.status, 403);
+
+    // Invalid paused value -> 400
+    const badVal = setSshHostPaused(cfg, { id: "localbox", paused: "yes" as unknown as boolean }, alice);
+    assert.equal(badVal.ok, false);
+    assert.equal(badVal.status, 400);
+
+    // Owner can pause their own host
+    const pauseRes = setSshHostPaused(cfg, { id: "localbox", paused: true }, alice);
+    assert.equal(pauseRes.ok, true);
+    assert.equal(pauseRes.paused, true);
+
+    cfg = loadComputeConfig(dir);
+    const hostsList = listSshHosts(cfg, alice) as { hosts: Array<{ id: string; paused?: boolean }> };
+    const localHostItem = hostsList.hosts.find((h) => h.id === "localbox");
+    assert.equal(localHostItem?.paused, true);
+
+    // discoverResources & discoverProviders report status='paused' without probing
+    const inv = await discoverResources(cfg, alice);
+    const sshProv = inv.providers.find((p) => p.provider === "ssh:localbox");
+    assert.equal(sshProv?.status, "paused");
+
+    const provs = await discoverProviders(cfg, alice);
+    const sshSummary = provs.find((p) => p.provider === "ssh:localbox");
+    assert.equal(sshSummary?.status, "paused");
+    assert.equal(sshSummary?.paused, true);
+
+    // listActiveCompute omits paused SSH host
+    const active = await listActiveCompute(cfg, alice);
+    assert.equal(active.ssh.some((h) => h.id === "ssh:localbox"), false);
+    assert.equal(active.ssh.some((h) => h.id === "ssh:sharedbox"), true);
+
+    // acquire, exec, upload, pull all reject paused SSH host with 409
+    const acq = await acquireCompute(cfg, { provider: "ssh:localbox" }, alice);
+    assert.equal(acq.ok, false);
+    assert.equal(acq.status, 409);
+
+    const ex = await execCompute(cfg, { provider: "ssh:localbox", command: "echo hi" }, alice);
+    assert.equal(ex.ok, false);
+    assert.equal(ex.status, 409);
+
+    const up = await uploadCompute(
+      cfg,
+      { provider: "ssh:localbox", archive_base64: Buffer.from("abc").toString("base64") },
+      alice
+    );
+    assert.equal(up.ok, false);
+    assert.equal(up.status, 409);
+
+    const pull = await pullComputeOutput(cfg, { provider: "ssh:localbox", remote_path: "/etc/hosts" }, alice);
+    assert.equal(pull.ok, false);
+    assert.equal(pull.status, 409);
+
+    // Unauthorized caller still gets 403 (not 409 state leak)
+    const unauthAcq = await acquireCompute(cfg, { provider: "ssh:localbox" }, bob);
+    assert.equal(unauthAcq.ok, false);
+    assert.equal(unauthAcq.status, 403);
+
+    // Resume restores exec & active listing
+    const resumeRes = setSshHostPaused(cfg, { id: "localbox", paused: false }, admin);
+    assert.equal(resumeRes.ok, true);
+    assert.equal(resumeRes.paused, false);
+
+    cfg = loadComputeConfig(dir);
+    const exAfter = await execCompute(cfg, { provider: "ssh:localbox", command: "echo resumed_ok" }, alice);
+    assert.equal(exAfter.ok, true);
+    assert.equal(exAfter.stdout, "resumed_ok");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resource pause/resume for Colab and Kaggle pool accounts excludes paused accounts from scheduling and migrates on rename/delete (#28)", async () => {
+  const dir = mkTmpDir();
+  try {
+    const admin: Principal = { key_id: "k-adm", user: "admin", role: "admin", allowed_providers: ["*"] };
+    const alice: Principal = { key_id: "k-alice", user: "alice", role: "user", allowed_providers: ["*"] };
+    const bob: Principal = { key_id: "k-bob", user: "bob", role: "user", allowed_providers: ["*"] };
+
+    // Provision 2 Colab accounts: c1 (owned by alice) and c2 (owned by admin)
+    for (const acct of ["c1", "c2"]) {
+      const tokDir = path.join(dir, "accounts", "colab", acct, ".config", "colab-cli");
+      fs.mkdirSync(tokDir, { recursive: true });
+      fs.writeFileSync(path.join(tokDir, "token.json"), JSON.stringify({ access_token: "tok" }), "utf8");
+    }
+    recordOwnership(dir, "account:colab:c1", "alice", { kind: "colab" });
+
+    // Fake colab binary that reports balance + succeeds on `new` and records which account HOME was used
+    const usedColabLog = path.join(dir, "colab-used.txt");
+    const fakeColab = path.join(dir, "fake-colab.sh");
+    fs.writeFileSync(
+      fakeColab,
+      `#!/usr/bin/env bash
+set -e
+ACCT=$(basename "$HOME")
+if [ "$1" = "usage" ]; then
+  if [ "$ACCT" = "c1" ]; then
+    echo "Current balance: 500.00 compute units"
+  else
+    echo "Current balance: 100.00 compute units"
+  fi
+  echo "Active assignments: 0"
+  exit 0
+fi
+if [ "$1" = "new" ]; then
+  echo "$ACCT" >> ${JSON.stringify(usedColabLog)}
+  echo "Created session"
+  exit 0
+fi
+if [ "$1" = "exec" ]; then
+  echo "NVIDIA T4, 15360"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    // Provision 2 Kaggle accounts: k1 (owned by alice) and k2 (owned by admin)
+    for (const [acct, user] of [
+      ["k1", "aliceuser"],
+      ["k2", "adminuser"],
+    ] as const) {
+      const kdir = kaggleAccountDir(dir, acct);
+      fs.writeFileSync(path.join(kdir, "kaggle.json"), JSON.stringify({ username: user, key: "fakekey123" }), "utf8");
+    }
+    recordOwnership(dir, "account:kaggle:k1", "alice", { kind: "kaggle" });
+
+    const usedKaggleLog = path.join(dir, "kaggle-used.txt");
+    const fakeKaggle = path.join(dir, "fake-kaggle.sh");
+    fs.writeFileSync(
+      fakeKaggle,
+      `#!/usr/bin/env bash
+set -e
+ACCT=$(basename "$KAGGLE_CONFIG_DIR")
+if [ "$1" = "kernels" ] && [ "$2" = "list" ]; then
+  echo "ref,title"
+  exit 0
+fi
+if [ "$1" = "kernels" ] && [ "$2" = "push" ]; then
+  echo "$ACCT" >> ${JSON.stringify(usedKaggleLog)}
+  echo "Kernel version 1 successfully pushed."
+  exit 0
+fi
+if [ "$1" = "datasets" ] && [ "$2" = "list" ]; then
+  echo "$ACCT" >> ${JSON.stringify(usedKaggleLog)}
+  echo "ref,title,size,lastUpdated,downloadCount,voteCount,usabilityRating"
+  exit 0
+fi
+exit 0
+`,
+      { mode: 0o755 }
+    );
+
+    fs.writeFileSync(
+      path.join(dir, "providers.json"),
+      JSON.stringify({ colab_enabled: true, kaggle_enabled: true, colab_bin: fakeColab, kaggle_bin: fakeKaggle }),
+      "utf8"
+    );
+    const cfg = loadComputeConfig(dir);
+
+    // Warm cache first via listPoolAccounts
+    const beforeAccts = (await listPoolAccounts(cfg, admin, { forceRefresh: true })) as {
+      colab: Array<{ name: string; paused?: boolean }>;
+      kaggle: Array<{ name: string; paused?: boolean }>;
+    };
+    assert.equal(beforeAccts.colab.every((a) => !a.paused), true);
+    assert.equal(beforeAccts.kaggle.every((a) => !a.paused), true);
+
+    // Auth check: bob cannot pause alice's c1 or admin's c2
+    assert.equal(setPoolAccountPaused(cfg, { kind: "colab", account: "c1", paused: true }, bob).status, 403);
+    assert.equal(setPoolAccountPaused(cfg, { kind: "colab", account: "c2", paused: true }, alice).status, 403);
+
+    // Alice pauses her higher-balance Colab account c1; colabGrab MUST skip c1 and use c2!
+    const p1 = setPoolAccountPaused(cfg, { kind: "colab", account: "c1", paused: true }, alice);
+    assert.equal(p1.ok, true);
+    assert.equal(p1.paused, true);
+
+    // Immediately visible in listPoolAccounts WITHOUT forceRefresh (cache-safe overlay)
+    const midAccts = (await listPoolAccounts(cfg, admin)) as {
+      colab: Array<{ name: string; paused?: boolean }>;
+    };
+    assert.equal(midAccts.colab.find((a) => a.name === "c1")?.paused, true);
+    assert.equal(midAccts.colab.find((a) => a.name === "c2")?.paused, false);
+
+    const grabRes = await colabGrab(dir, {
+      card: "T4",
+      colabBin: fakeColab,
+      retries: 0,
+      backoff: 0,
+      sleepFn: async () => {},
+    });
+    assert.equal(grabRes.ok, true);
+    assert.equal(grabRes.account, "c2");
+    assert.equal(fs.readFileSync(usedColabLog, "utf8").trim(), "c2");
+
+    // Admin pauses c2 as well -> all Colab accounts paused -> discoverResources reports status='paused', matchResources skips Colab, colabGrab returns 409
+    assert.equal(setPoolAccountPaused(cfg, { kind: "colab", account: "c2", paused: true }, admin).ok, true);
+    const invAllColabPaused = await discoverResources(cfg, admin);
+    const colabProv = invAllColabPaused.providers.find((p) => p.provider === "colab");
+    assert.equal(colabProv?.status, "paused");
+    const matchColab = matchResources(invAllColabPaused, { gpu: "T4", mode: "interactive" });
+    assert.equal(matchColab.matches.some((m) => m.provider === "colab"), false);
+
+    const grabPaused = await colabGrab(dir, { card: "T4", colabBin: fakeColab, retries: 0, backoff: 0 });
+    assert.equal(grabPaused.ok, false);
+    assert.equal(grabPaused.status, 409);
+
+    // Renaming a paused account preserves paused state; deleting clears it
+    assert.equal(renamePoolAccount(cfg, { kind: "colab", account: "c1", new_name: "c1_renamed" }, alice).ok, true);
+    const afterRename = (await listPoolAccounts(cfg, admin)) as {
+      colab: Array<{ name: string; paused?: boolean }>;
+    };
+    assert.equal(afterRename.colab.find((a) => a.name === "c1_renamed")?.paused, true);
+    assert.equal(removePoolAccount(cfg, { kind: "colab", account: "c1_renamed" }, alice).ok, true);
+    const pausedDisk = JSON.parse(fs.readFileSync(path.join(dir, "paused.json"), "utf8")) as Record<string, unknown>;
+    assert.equal("colab:c1" in pausedDisk, false);
+    assert.equal("colab:c1_renamed" in pausedDisk, false);
+    assert.equal("colab:c2" in pausedDisk, true);
+
+    // Kaggle: alice pauses k1 -> auto-pick skips k1 and uses k2; explicit account='k1' returns 409
+    assert.equal(setPoolAccountPaused(cfg, { kind: "kaggle", account: "k1", paused: true }, alice).ok, true);
+    const explicitPaused = await submitKaggleCompute(cfg, { command: "echo hi", account: "k1" }, admin);
+    assert.equal(explicitPaused.ok, false);
+    assert.equal(explicitPaused.status, 409);
+
+    const autoSubmit = await submitKaggleCompute(cfg, { command: "echo hi" }, admin);
+    assert.equal(autoSubmit.ok, true);
+    assert.equal(autoSubmit.account, "k2");
+
+    // Admin pauses k2 -> all Kaggle accounts paused -> submit, dataset search, acquire, and match all respect paused
+    assert.equal(setPoolAccountPaused(cfg, { kind: "kaggle", account: "k2", paused: true }, admin).ok, true);
+    const submitAllPaused = await submitKaggleCompute(cfg, { command: "echo hi" }, admin);
+    assert.equal(submitAllPaused.ok, false);
+    assert.equal(submitAllPaused.status, 409);
+
+    const dsPaused = await searchKaggleDatasets(cfg, { search: "mnist" }, admin);
+    assert.equal(dsPaused.ok, false);
+    assert.equal(dsPaused.status, 409);
+
+    const acqKagglePaused = await acquireCompute(cfg, { provider: "kaggle" }, admin);
+    assert.equal(acqKagglePaused.ok, false);
+    assert.equal(acqKagglePaused.status, 409);
+
+    const invKagglePaused = await discoverResources(cfg, admin);
+    const kaggleProv = invKagglePaused.providers.find((p) => p.provider === "kaggle");
+    assert.equal(kaggleProv?.status, "paused");
+    const matchKaggle = matchResources(invKagglePaused, { mode: "batch" });
+    assert.equal(matchKaggle.matches.some((m) => m.provider === "kaggle"), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HTTP REST endpoints PATCH /v1/hosts/:id and PATCH /v1/accounts/:kind/:name pause and resume resources (#28)", async () => {
+  const dir = mkTmpDir();
+  const server = createComputeServer({ stateDir: dir });
+  try {
+    const adminKey = createKey(dir, { user: "admin", role: "admin", allowed_providers: ["*"] });
+    const aliceKey = createKey(dir, { user: "alice", role: "user", allowed_providers: ["*"] });
+    const bobKey = createKey(dir, { user: "bob", role: "user", allowed_providers: ["*"] });
+
+    // Setup SSH host owned by alice + Kaggle account owned by alice
+    addSshProvider(
+      loadComputeConfig(dir),
+      { id: "box1", host: "localhost", owner: "alice", description: "Test box" },
+      { key_id: adminKey.id, user: "admin", role: "admin", allowed_providers: ["*"] }
+    );
+    const kdir = kaggleAccountDir(dir, "acct1");
+    fs.writeFileSync(path.join(kdir, "kaggle.json"), JSON.stringify({ username: "alice", key: "k123" }), "utf8");
+    recordOwnership(dir, "account:kaggle:acct1", "alice", { kind: "kaggle" });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    const { port } = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // Unauthenticated -> 401
+    const unauth = await fetch(`${baseUrl}/v1/hosts/box1`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: true }),
+    });
+    assert.equal(unauth.status, 401);
+
+    // Bob cannot pause Alice's host or account -> 403
+    const bobHost = await fetch(`${baseUrl}/v1/hosts/box1`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${bobKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: true }),
+    });
+    assert.equal(bobHost.status, 403);
+
+    const bobAcct = await fetch(`${baseUrl}/v1/accounts/kaggle/acct1`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${bobKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: true }),
+    });
+    assert.equal(bobAcct.status, 403);
+
+    // Alice pauses her SSH host via PATCH /v1/hosts/box1
+    const pauseHost = await fetch(`${baseUrl}/v1/hosts/box1`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${aliceKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: true }),
+    });
+    assert.equal(pauseHost.status, 200);
+    const pauseHostJson = (await pauseHost.json()) as { ok: boolean; paused: boolean };
+    assert.equal(pauseHostJson.ok, true);
+    assert.equal(pauseHostJson.paused, true);
+
+    const hostsResp = (await (
+      await fetch(`${baseUrl}/v1/hosts`, { headers: { Authorization: `Bearer ${aliceKey.token}` } })
+    ).json()) as { hosts: Array<{ id: string; paused: boolean }> };
+    assert.equal(hostsResp.hosts.find((h) => h.id === "box1")?.paused, true);
+
+    // Alice pauses & resumes her Kaggle account via PATCH /v1/accounts/kaggle/acct1
+    const pauseAcct = await fetch(`${baseUrl}/v1/accounts/kaggle/acct1`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${aliceKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: true }),
+    });
+    assert.equal(pauseAcct.status, 200);
+    const pauseAcctJson = (await pauseAcct.json()) as { ok: boolean; paused: boolean; account: string };
+    assert.equal(pauseAcctJson.ok, true);
+    assert.equal(pauseAcctJson.paused, true);
+    assert.equal(pauseAcctJson.account, "acct1");
+
+    const resumeAcct = await fetch(`${baseUrl}/v1/accounts/kaggle/acct1`, {
+      method: "PATCH",
+      headers: { Authorization: `Bearer ${adminKey.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ paused: false }),
+    });
+    assert.equal(resumeAcct.status, 200);
+    const resumeAcctJson = (await resumeAcct.json()) as { ok: boolean; paused: boolean };
+    assert.equal(resumeAcctJson.ok, true);
+    assert.equal(resumeAcctJson.paused, false);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Web Console manageCache optimistic pause_host and pause_account mutations (#28)", async () => {
+  const ts = await import("typescript");
+  const webRoot = fileURLToPath(new URL("../../web", import.meta.url));
+  const manageCacheSrc = fs.readFileSync(path.join(webRoot, "src/manageCache.ts"), "utf8");
+  const tmpDir = mkTmpDir();
+  try {
+    const js = ts.transpileModule(manageCacheSrc, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    }).outputText;
+    const modFile = path.join(tmpDir, "manageCachePause.mjs");
+    fs.writeFileSync(modFile, js);
+    const mod = (await import(`file://${modFile}`)) as {
+      applyManageMutation: (cache: unknown, mutation: unknown) => {
+        hosts: Array<{ id: string; paused?: boolean }>;
+        colab: Array<{ name: string; paused?: boolean }>;
+        kaggle: Array<{ name: string; paused?: boolean }>;
+      };
+      applyResourcesMutation: (inv: unknown, mutation: unknown) => {
+        providers: Array<{
+          provider: string;
+          type: string;
+          status: string;
+          paused?: boolean;
+          accounts?: Array<{ name: string; paused?: boolean; ok?: boolean }>;
+        }>;
+      };
+    };
+
+    const cache0 = {
+      hosts: [{ id: "h1", provider: "ssh:h1", host: "box1", paused: false }],
+      colab: [{ name: "c1", ok: true, paused: false }],
+      kaggle: [{ name: "k1", ok: true, paused: false }],
+    };
+    const cache1 = mod.applyManageMutation(cache0, { kind: "pause_host", id: "h1", paused: true });
+    assert.equal(cache1.hosts[0].paused, true);
+    const cache2 = mod.applyManageMutation(cache1, {
+      kind: "pause_account",
+      accountKind: "colab",
+      account: "c1",
+      paused: true,
+    });
+    assert.equal(cache2.colab[0].paused, true);
+
+    const inv0 = {
+      ok: true,
+      observed_at: "2026-12-09T00:00:00.000Z",
+      providers: [
+        { provider: "ssh:h1", type: "ssh", status: "ready" },
+        { provider: "colab", type: "colab-pool", status: "ready", accounts: [{ name: "c1", ok: true, paused: false }] },
+      ],
+    };
+    const inv1 = mod.applyResourcesMutation(inv0, { kind: "pause_host", id: "h1", paused: true });
+    assert.equal(inv1.providers[0].status, "paused");
+    assert.equal(inv1.providers[0].paused, true);
+    const inv2 = mod.applyResourcesMutation(inv1, {
+      kind: "pause_account",
+      accountKind: "colab",
+      account: "c1",
+      paused: true,
+    });
+    assert.equal(inv2.providers[1].status, "paused");
+    assert.equal(inv2.providers[1].accounts?.[0].paused, true);
+
+    const inv3 = mod.applyResourcesMutation(inv2, {
+      kind: "pause_account",
+      accountKind: "colab",
+      account: "c1",
+      paused: false,
+    });
+    assert.equal(inv3.providers[1].status, "ready");
+    assert.equal(inv3.providers[1].accounts?.[0].paused, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

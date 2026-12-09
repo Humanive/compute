@@ -60,6 +60,7 @@ export interface SshHostConfig {
   owner?: string;
   workspace_root?: string;
   user_map?: Record<string, SshUserMapEntry>;
+  paused?: boolean;
 }
 
 export interface ColabProxyRotationConfig {
@@ -97,6 +98,7 @@ export interface AddSshProviderInput {
   owner?: string;
   user_map?: Record<string, SshUserMapEntry> | null;
   workspace_root?: string;
+  paused?: boolean;
 }
 
 export interface RemoveSshProviderInput {
@@ -223,6 +225,8 @@ export interface AsyncOpState {
 export interface ColabAccountInfo {
   name: string;
   ok?: boolean;
+  paused?: boolean;
+  paused_at?: string | null;
   balance?: number;
   balance_cu?: number;
   active?: number;
@@ -242,6 +246,8 @@ export interface KaggleAccountInfo {
   name: string;
   username?: string;
   ok?: boolean;
+  paused?: boolean;
+  paused_at?: string | null;
   error?: string | null;
   quota?: string;
   gpu_hours_left?: number | null;
@@ -256,6 +262,7 @@ export interface ProviderSummary {
   provider: string;
   type: "ssh" | "colab-pool" | "kaggle-pool";
   status: string;
+  paused?: boolean;
   host?: string;
   isolation?: SshIsolationMode;
   workdir?: string;
@@ -340,7 +347,8 @@ export interface SshResourceProvider {
   isolation: SshIsolationMode;
   workdir?: string;
   description?: string;
-  status: "ready" | "unreachable";
+  paused?: boolean;
+  status: "ready" | "unreachable" | "paused";
   availability: "observed_live" | "unknown";
   observed_at: string;
   caveat?: string;
@@ -371,7 +379,7 @@ export interface ColabResourceProvider {
   type: "colab-pool";
   mode: "interactive";
   isolation: "per_session_vm";
-  status: "ready" | "no_healthy_accounts" | "unavailable";
+  status: "ready" | "paused" | "no_healthy_accounts" | "unavailable";
   availability: "on_demand_unconfirmed";
   observed_at: string;
   caveat: string;
@@ -401,7 +409,7 @@ export interface KaggleResourceProvider {
   type: "kaggle-pool";
   mode: "batch";
   isolation: "per_job_container";
-  status: "ready" | "no_healthy_accounts" | "unavailable";
+  status: "ready" | "paused" | "no_healthy_accounts" | "unavailable";
   availability: "batch_on_demand";
   observed_at: string;
   caveat: string;

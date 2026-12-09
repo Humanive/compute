@@ -30,9 +30,14 @@ export function ManagePage({
   const kaggle = cache?.kaggle || [];
   const [refreshing, setRefreshing] = useState(false);
   const [removingHostId, setRemovingHostId] = useState<string | null>(null);
+  const [pausingKey, setPausingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [showAdd, setShowAdd] = useState(false);
-  const [reloginTarget, setReloginTarget] = useState<{ kind: "colab" | "kaggle"; account: string } | null>(null);
+  const [reloginTarget, setReloginTarget] = useState<{
+    kind: "colab" | "kaggle";
+    account: string;
+    paused: boolean;
+  } | null>(null);
   const [subTab, setSubTab] = useState<"resources" | "users">("resources");
   const [kindFilter, setKindFilter] = useState<"all" | "ssh" | "colab" | "kaggle">("all");
   const [search, setSearch] = useState("");
@@ -85,18 +90,43 @@ export function ManagePage({
     }
   }
 
+  async function togglePause(kind: "ssh" | "colab" | "kaggle", name: string, paused: boolean) {
+    const key = `${kind}:${name}`;
+    setPausingKey(key);
+    try {
+      if (kind === "ssh") {
+        await api.call("PATCH", "/v1/hosts/" + encodeURIComponent(name), { paused });
+        loadSeqRef.current += 1;
+        toast(t(paused ? "manage.pausedToast" : "manage.resumedToast", { name }));
+        onMutated({ kind: "pause_host", id: name, paused });
+      } else {
+        await api.call("PATCH", `/v1/accounts/${kind}/${encodeURIComponent(name)}`, { paused });
+        loadSeqRef.current += 1;
+        toast(t(paused ? "manage.pausedToast" : "manage.resumedToast", { name }));
+        onMutated({ kind: "pause_account", accountKind: kind, account: name, paused });
+      }
+      await load(false);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e), true);
+    } finally {
+      setPausingKey(null);
+    }
+  }
+
   const live = (provider: string) => inv?.providers.find((p) => p.provider === provider);
 
   const rows = [
     ...hosts.map((x) => {
       const p = live(x.provider);
       const ownerLabel = x.members?.length ? t("manage.shared", { members: x.members.join(", ") }) : x.owner || "—";
+      const paused = Boolean(x.paused);
       return {
         key: "ssh:" + x.id,
         k: "ssh" as const,
         name: x.id,
         detail: `${x.host}${x.description ? ` · ${x.description}` : ""}`,
-        ok: p ? p.status === "ready" : null,
+        paused,
+        ok: paused ? null : p ? p.status === "ready" : null,
         err: p?.error,
         owner: ownerLabel,
         extra: "",
@@ -109,6 +139,7 @@ export function ManagePage({
       k: "colab" as const,
       name: x.name,
       detail: `${x.balance_cu ?? x.balance ?? "-"} CU${x.eligible_gpus?.length ? " · " + x.eligible_gpus.join(" / ") : ""}`,
+      paused: Boolean(x.paused),
       ok: x.ok !== false,
       err: x.error,
       owner: x.owner || t("role.admin"),
@@ -128,6 +159,7 @@ export function ManagePage({
         k: "kaggle" as const,
         name: x.name,
         detail: parts.join(" · "),
+        paused: Boolean(x.paused),
         ok: x.ok !== false,
         err: x.error,
         owner: x.owner || t("role.admin"),
@@ -259,9 +291,9 @@ export function ManagePage({
                   </thead>
                   <tbody>
                     {filteredRows.map((r) => (
-                    <tr key={r.key}>
+                    <tr key={r.key} className={r.paused ? "row-paused" : undefined}>
                       <td>
-                        <span className={`g ${G[r.k]}`} /> {LABEL[r.k]}
+                        <span className={`g ${r.paused ? "g-off" : G[r.k]}`} /> {LABEL[r.k]}
                       </td>
                       <td>
                         <b className="nm">{r.name}</b>
@@ -270,7 +302,9 @@ export function ManagePage({
                         {r.detail}
                       </td>
                       <td>
-                        {r.ok === null ? (
+                        {r.paused ? (
+                          <span className="pill p-paused">{t("common.paused")}</span>
+                        ) : r.ok === null ? (
                           <span className="hint">—</span>
                         ) : r.ok ? (
                           <span className="pill p-ok">{t("common.normal")}</span>
@@ -285,25 +319,45 @@ export function ManagePage({
                         {r.extra ? ` · ${r.extra}` : ""}
                       </td>
                       <td className="right">
-                        {r.canManage && r.rmId && (
-                          <button
-                            className="btn sm danger"
-                            type="button"
-                            disabled={removingHostId === r.rmId}
-                            onClick={() => void removeHost(r.rmId!)}
-                          >
-                            {removingHostId === r.rmId && <span className="spin" />}
-                            {t("manage.remove")}
-                          </button>
-                        )}
-                        {r.canManage && (r.k === "colab" || r.k === "kaggle") && (
-                          <button
-                            className="btn sm ghost"
-                            type="button"
-                            onClick={() => setReloginTarget({ kind: r.k as "colab" | "kaggle", account: r.name })}
-                          >
-                            {t("manage.manageBtn")}
-                          </button>
+                        {r.canManage && (
+                          <span className="row-acts">
+                            <button
+                              className="btn sm ghost"
+                              type="button"
+                              disabled={pausingKey === r.key || removingHostId === r.rmId}
+                              onClick={() => void togglePause(r.k, r.name, !r.paused)}
+                            >
+                              {pausingKey === r.key && <span className="spin" />}
+                              {r.paused ? t("manage.resumeBtn") : t("manage.pauseBtn")}
+                            </button>
+                            {r.rmId && (
+                              <button
+                                className="btn sm danger"
+                                type="button"
+                                disabled={removingHostId === r.rmId || pausingKey === r.key}
+                                onClick={() => void removeHost(r.rmId!)}
+                              >
+                                {removingHostId === r.rmId && <span className="spin" />}
+                                {t("manage.remove")}
+                              </button>
+                            )}
+                            {(r.k === "colab" || r.k === "kaggle") && (
+                              <button
+                                className="btn sm ghost"
+                                type="button"
+                                disabled={pausingKey === r.key}
+                                onClick={() =>
+                                  setReloginTarget({
+                                    kind: r.k as "colab" | "kaggle",
+                                    account: r.name,
+                                    paused: r.paused,
+                                  })
+                                }
+                              >
+                                {t("manage.manageBtn")}
+                              </button>
+                            )}
+                          </span>
                         )}
                       </td>
                     </tr>
@@ -313,16 +367,18 @@ export function ManagePage({
             </div>
             <div className="m-list">
               {filteredRows.map((r) => (
-                <div className="m-item" key={r.key}>
+                <div className="m-item" data-paused={r.paused ? "true" : undefined} key={r.key}>
                   <div className="m-top">
                     <div className="m-title">
-                      <span className={`g ${G[r.k]}`} />
+                      <span className={`g ${r.paused ? "g-off" : G[r.k]}`} />
                       <span className="dim" style={{ fontWeight: 500, fontSize: 13 }}>
                         {LABEL[r.k]}
                       </span>
                       <span>{r.name}</span>
                     </div>
-                    {r.ok === null ? (
+                    {r.paused ? (
+                      <span className="pill p-paused">{t("common.paused")}</span>
+                    ) : r.ok === null ? (
                       <span className="hint">—</span>
                     ) : r.ok ? (
                       <span className="pill p-ok">{t("common.normal")}</span>
@@ -338,28 +394,46 @@ export function ManagePage({
                       <span>{r.owner}</span>
                       {r.extra && <span>{r.extra}</span>}
                     </div>
-                    <div>
-                      {r.canManage && r.rmId && (
-                        <button
-                          className="btn sm danger"
-                          type="button"
-                          disabled={removingHostId === r.rmId}
-                          onClick={() => void removeHost(r.rmId!)}
-                        >
-                          {removingHostId === r.rmId && <span className="spin" />}
-                          {t("manage.remove")}
-                        </button>
-                      )}
-                      {r.canManage && (r.k === "colab" || r.k === "kaggle") && (
+                    {r.canManage && (
+                      <div className="row-acts">
                         <button
                           className="btn sm ghost"
                           type="button"
-                          onClick={() => setReloginTarget({ kind: r.k as "colab" | "kaggle", account: r.name })}
+                          disabled={pausingKey === r.key || removingHostId === r.rmId}
+                          onClick={() => void togglePause(r.k, r.name, !r.paused)}
                         >
-                          {t("manage.manageBtn")}
+                          {pausingKey === r.key && <span className="spin" />}
+                          {r.paused ? t("manage.resumeBtn") : t("manage.pauseBtn")}
                         </button>
-                      )}
-                    </div>
+                        {r.rmId && (
+                          <button
+                            className="btn sm danger"
+                            type="button"
+                            disabled={removingHostId === r.rmId || pausingKey === r.key}
+                            onClick={() => void removeHost(r.rmId!)}
+                          >
+                            {removingHostId === r.rmId && <span className="spin" />}
+                            {t("manage.remove")}
+                          </button>
+                        )}
+                        {(r.k === "colab" || r.k === "kaggle") && (
+                          <button
+                            className="btn sm ghost"
+                            type="button"
+                            disabled={pausingKey === r.key}
+                            onClick={() =>
+                              setReloginTarget({
+                                kind: r.k as "colab" | "kaggle",
+                                account: r.name,
+                                paused: r.paused,
+                              })
+                            }
+                          >
+                            {t("manage.manageBtn")}
+                          </button>
+                        )}
+                      </div>
+                    )}
                   </div>
                 </div>
               ))}
@@ -403,7 +477,7 @@ function AddModal({
 }: {
   api: ApiClient;
   me: Principal;
-  relogin: { kind: "colab" | "kaggle"; account: string } | null;
+  relogin: { kind: "colab" | "kaggle"; account: string; paused: boolean } | null;
   onClose: () => void;
   onDone: (msg: string, mutation: ManageMutation) => void;
   toast: (msg: string, bad?: boolean) => void;
@@ -448,6 +522,27 @@ function AddModal({
         accountKind: relogin.kind,
         account: relogin.account,
         newName: next,
+      });
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleTogglePause() {
+    if (!relogin) return;
+    const nextPaused = !relogin.paused;
+    setBusy(true);
+    try {
+      await api.call("PATCH", `/v1/accounts/${relogin.kind}/${encodeURIComponent(relogin.account)}`, {
+        paused: nextPaused,
+      });
+      onDone(t(nextPaused ? "manage.pausedToast" : "manage.resumedToast", { name: relogin.account }), {
+        kind: "pause_account",
+        accountKind: relogin.kind,
+        account: relogin.account,
+        paused: nextPaused,
       });
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), true);
@@ -638,6 +733,27 @@ function AddModal({
         <div className="body form">
         {relogin && (
           <div className="form" style={{ paddingBottom: 14, borderBottom: "1px var(--sep) var(--rule-2)" }}>
+            <div className="f">
+              <span>{t("manage.statusLabel")}</span>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <span className={`pill ${relogin.paused ? "p-paused" : "p-ok"}`}>
+                    {relogin.paused ? t("common.paused") : t("common.normal")}
+                  </span>
+                  <span className="hint">
+                    {relogin.paused ? t("manage.pausedHint") : t("manage.activeHint")}
+                  </span>
+                </div>
+                <button
+                  className="btn ghost sm"
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleTogglePause()}
+                >
+                  {relogin.paused ? t("manage.resumeBtn") : t("manage.pauseBtn")}
+                </button>
+              </div>
+            </div>
             <label className="f">
               {t("manage.renameLabel")}
               <div style={{ display: "flex", gap: 8 }}>

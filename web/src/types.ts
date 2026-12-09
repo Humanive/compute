@@ -28,6 +28,8 @@ export interface SshDevice {
 export interface ColabAccount {
   name: string;
   ok?: boolean;
+  paused?: boolean;
+  paused_at?: string | null;
   balance_cu?: number | null;
   balance?: number | null;
   active?: number;
@@ -41,6 +43,8 @@ export interface KaggleAccount {
   name: string;
   username?: string;
   ok?: boolean;
+  paused?: boolean;
+  paused_at?: string | null;
   gpu_hours_left?: number | null;
   gpu_hours_total?: number | null;
   tpu_hours_left?: number | null;
@@ -58,6 +62,7 @@ export interface ProviderInventory {
   provider: string;
   type: "ssh" | "colab-pool" | "kaggle-pool" | string;
   status: string;
+  paused?: boolean;
   description?: string;
   error?: string;
   cpu_cores?: number;
@@ -113,6 +118,7 @@ export interface HostItem {
   owner?: string;
   members?: string[];
   description?: string;
+  paused?: boolean;
   can_manage?: boolean;
 }
 

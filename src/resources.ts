@@ -166,6 +166,23 @@ export async function discoverResources(
     const resolved = resolveSshTarget(entry, principal);
     if (!resolved.ok) return null;
 
+    if (entry.paused) {
+      return {
+        provider: `ssh:${entry.id}`,
+        type: "ssh",
+        mode: "interactive",
+        host: resolved.host,
+        isolation: resolved.isolation,
+        ...(resolved.workdir ? { workdir: resolved.workdir } : {}),
+        ...(entry.description ? { description: entry.description } : {}),
+        paused: true,
+        status: "paused",
+        availability: "unknown",
+        observed_at: observedAt,
+        caveat: "This SSH resource is paused and excluded from scheduling and execution until resumed.",
+      };
+    }
+
     const probeRes = await gatewayCache.getOrFetch(
       `ssh:${cfg.state_dir}:res:${resolved.host}`,
       async () => ({
@@ -230,7 +247,8 @@ export async function discoverResources(
       .filter((it) => principal.role === "admin" || it.owner === principal.user);
 
     const accounts = doc.accounts;
-    const healthyAccounts = accounts.filter((a) => a.ok !== false && !a.error);
+    const healthyAccounts = accounts.filter((a) => !a.paused && a.ok !== false && !a.error);
+    const allPaused = accounts.length > 0 && accounts.every((a) => Boolean(a.paused));
     const hasPaidBalance = healthyAccounts.some((a) => Number(a.balance_cu ?? a.balance ?? 0) > 0);
     const hasAnyHealthy = healthyAccounts.length > 0;
     const eligibleGpuSet = new Set<string>();
@@ -262,7 +280,7 @@ export async function discoverResources(
       type: "colab-pool",
       mode: "interactive",
       isolation: "per_session_vm",
-      status: hasAnyHealthy ? "ready" : "no_healthy_accounts",
+      status: hasAnyHealthy ? "ready" : allPaused ? "paused" : "no_healthy_accounts",
       availability: "on_demand_unconfirmed",
       observed_at: ts,
       caveat:
@@ -299,7 +317,8 @@ export async function discoverResources(
         quota: parts.length > 0 ? parts.join(", ") : "unconfirmed (weekly GPU/TPU quota unavailable)",
       };
     });
-    const hasHealthy = accounts.some((a) => a.ok !== false && !a.error);
+    const hasHealthy = accounts.some((a) => !a.paused && a.ok !== false && !a.error);
+    const allPaused = accounts.length > 0 && accounts.every((a) => Boolean(a.paused));
 
     const catalog: KaggleCatalogEntry[] = KAGGLE_CATALOG.map((item) => ({
       ...item,
@@ -312,7 +331,7 @@ export async function discoverResources(
       type: "kaggle-pool",
       mode: "batch",
       isolation: "per_job_container",
-      status: hasHealthy ? "ready" : "no_healthy_accounts",
+      status: hasHealthy ? "ready" : allPaused ? "paused" : "no_healthy_accounts",
       availability: "batch_on_demand",
       observed_at: ts,
       caveat:

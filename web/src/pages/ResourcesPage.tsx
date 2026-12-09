@@ -159,7 +159,7 @@ export function ResourcesPage({
       {!showLoading &&
         !error &&
         visible.map((p) => {
-          if (p.type === "ssh") return <SshBlock key={p.provider} p={p} />;
+          if (p.type === "ssh") return <SshBlock key={p.provider} p={p} onNavigate={onNavigate} />;
           if (p.type === "colab-pool") return <ColabBlock key={p.provider} p={p} isAdmin={isAdmin} onNavigate={onNavigate} />;
           return <KaggleBlock key={p.provider} p={p} isAdmin={isAdmin} onNavigate={onNavigate} />;
         })}
@@ -167,9 +167,10 @@ export function ResourcesPage({
   );
 }
 
-function SshBlock({ p }: { p: ProviderInventory }) {
+function SshBlock({ p, onNavigate }: { p: ProviderInventory; onNavigate: (tab: string) => void }) {
   const { t } = useI18n();
-  const ok = p.status === "ready";
+  const paused = p.status === "paused" || Boolean(p.paused);
+  const ok = !paused && p.status === "ready";
   const devs = p.devices || [];
   return (
     <div className="block">
@@ -179,7 +180,9 @@ function SshBlock({ p }: { p: ProviderInventory }) {
           {p.provider.replace(/^ssh:/, "")}
           {p.description && <span className="sub">{p.description}</span>}
         </h3>
-        {ok && p.cpu_cores ? (
+        {paused ? (
+          <span className="pill p-paused">{t("common.paused")}</span>
+        ) : ok && p.cpu_cores ? (
           <span className="kv">
             <span>{t("resources.cpuCores", { n: p.cpu_cores })}</span>
             <span>
@@ -188,7 +191,17 @@ function SshBlock({ p }: { p: ProviderInventory }) {
           </span>
         ) : null}
       </header>
-      {!ok ? (
+      {paused ? (
+        <div className="body">
+          <div className="note">
+            {t("resources.pausedNote")}
+            {t("resources.emptySep")}
+            <button className="link" type="button" onClick={() => onNavigate("manage")}>
+              {t("resources.goManage")}
+            </button>
+          </div>
+        </div>
+      ) : !ok ? (
         <div className="body">
           <div className="err">{t("resources.unreachable", { error: p.error || "unreachable" })}</div>
         </div>
@@ -319,7 +332,9 @@ function ColabBlock({
   const [showHours, setShowHours] = useState(false);
   const [selectedAcct, setSelectedAcct] = useState<string>("__all__");
   const accts = p.accounts || [];
-  const totalCu = accts.reduce((sum, a) => sum + Math.max(0, Number(a.balance_cu ?? a.balance ?? 0)), 0);
+  const totalCu = accts
+    .filter((a) => !a.paused)
+    .reduce((sum, a) => sum + Math.max(0, Number(a.balance_cu ?? a.balance ?? 0)), 0);
   const activeCu =
     selectedAcct === "__all__"
       ? totalCu
@@ -350,10 +365,11 @@ function ColabBlock({
     <div className="block">
       <header>
         <h3>
-          <span className="g g-ondemand" />
+          <span className={`g ${p.status === "paused" ? "g-off" : "g-ondemand"}`} />
           Colab
         </h3>
         <div className="acts" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {p.status === "paused" && <span className="pill p-paused">{t("common.paused")}</span>}
           {accts.length > 0 && (
             <button
               className="btn ghost sm"
@@ -400,7 +416,7 @@ function ColabBlock({
                   const cu = a.balance_cu ?? a.balance;
                   const sess = sessBy[a.name] || [];
                   return (
-                    <tr key={a.name}>
+                    <tr key={a.name} className={a.paused ? "row-paused" : undefined}>
                       <td className="acct">{a.name}</td>
                       <td className="big">
                         {cu != null ? (
@@ -422,13 +438,18 @@ function ColabBlock({
                       </td>
                       <td className="dim">{(a.eligible_gpus || []).join(" · ")}</td>
                       <td className="right">
+                        {a.paused && (
+                          <span className="pill p-paused" style={{ marginLeft: 4 }}>
+                            {t("common.paused")}
+                          </span>
+                        )}
                         {sess.length > 0 ? (
                           sess.map((s) => (
                             <span key={s.session} className="pill p-run" style={{ marginLeft: 4 }}>
                               {s.session} · {s.card || ""}
                             </span>
                           ))
-                        ) : a.ok === false ? (
+                        ) : !a.paused && a.ok === false ? (
                           <span className="pill p-bad" title={a.error || ""}>
                             {t("common.error")}
                           </span>
@@ -445,15 +466,17 @@ function ColabBlock({
               const cu = a.balance_cu ?? a.balance;
               const sess = sessBy[a.name] || [];
               return (
-                <div className="m-item" key={a.name}>
+                <div className="m-item" data-paused={a.paused ? "true" : undefined} key={a.name}>
                   <div className="m-top">
                     <div className="m-title">
                       <span>{a.name}</span>
-                      {a.ok === false && (
+                      {a.paused ? (
+                        <span className="pill p-paused">{t("common.paused")}</span>
+                      ) : a.ok === false ? (
                         <span className="pill p-bad" title={a.error || ""}>
                           {t("common.error")}
                         </span>
-                      )}
+                      ) : null}
                     </div>
                     {cu != null ? (
                       <button
@@ -586,10 +609,13 @@ function KaggleBlock({
     <div className="block">
       <header>
         <h3>
-          <span className="g g-batch" />
+          <span className={`g ${p.status === "paused" ? "g-off" : "g-batch"}`} />
           Kaggle
         </h3>
-        <span className="sub">{t("resources.accountCount", { n: accts.length })}</span>
+        <div className="acts" style={{ display: "flex", alignItems: "center", gap: 10 }}>
+          {p.status === "paused" && <span className="pill p-paused">{t("common.paused")}</span>}
+          <span className="sub">{t("resources.accountCount", { n: accts.length })}</span>
+        </div>
       </header>
       {accts.length === 0 ? (
         <div className="body">
@@ -624,7 +650,7 @@ function KaggleBlock({
                   const gPct = gh ? Math.max(0, Math.min(100, (gh.left / gh.total) * 100)) : 0;
                   const tPct = th ? Math.max(0, Math.min(100, (th.left / th.total) * 100)) : 0;
                   return (
-                    <tr key={a.name}>
+                    <tr key={a.name} className={a.paused ? "row-paused" : undefined}>
                       <td className="acct">
                         {a.name}
                         {a.username && (
@@ -666,7 +692,9 @@ function KaggleBlock({
                         )}
                       </td>
                       <td className="right">
-                        {jobsBy[a.name] ? (
+                        {a.paused ? (
+                          <span className="pill p-paused">{t("common.paused")}</span>
+                        ) : jobsBy[a.name] ? (
                           <span className="pill p-run">{t("resources.jobCount", { n: jobsBy[a.name] })}</span>
                         ) : a.ok === false ? (
                           <span className="pill p-bad" title={a.error || ""}>
@@ -689,13 +717,15 @@ function KaggleBlock({
               const gPct = gh ? Math.max(0, Math.min(100, (gh.left / gh.total) * 100)) : 0;
               const tPct = th ? Math.max(0, Math.min(100, (th.left / th.total) * 100)) : 0;
               return (
-                <div className="m-item" key={a.name}>
+                <div className="m-item" data-paused={a.paused ? "true" : undefined} key={a.name}>
                   <div className="m-top">
                     <div className="m-title">
                       <span>{a.name}</span>
                       {a.username && <span className="hint mono">{a.username}</span>}
                     </div>
-                    {jobsBy[a.name] ? (
+                    {a.paused ? (
+                      <span className="pill p-paused">{t("common.paused")}</span>
+                    ) : jobsBy[a.name] ? (
                       <span className="pill p-run">{t("resources.jobCount", { n: jobsBy[a.name] })}</span>
                     ) : a.ok === false ? (
                       <span className="pill p-bad" title={a.error || ""}>

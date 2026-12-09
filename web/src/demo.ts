@@ -1,5 +1,5 @@
 import { translate, type Lang } from "./i18n";
-import type { FeedbackItem, HostItem, KeyItem, Principal } from "./types";
+import type { ColabAccount, FeedbackItem, HostItem, KaggleAccount, KeyItem, Principal } from "./types";
 
 const now = () => new Date().toISOString();
 
@@ -31,7 +31,25 @@ const dev = (
 });
 
 let hosts: HostItem[] = [
-  { id: "gpu-box", provider: "ssh:gpu-box", host: "my-gpu-server", isolation: "single_owner", owner: "demo", description: "4×RTX 3090" },
+  { id: "gpu-box", provider: "ssh:gpu-box", host: "my-gpu-server", isolation: "single_owner", owner: "demo", description: "4×RTX 3090", paused: false, can_manage: true },
+];
+let colabAccounts: ColabAccount[] = [
+  { name: "ultra2", ok: true, paused: false, balance_cu: 2500.0, active: 1, eligible_gpus: ["T4", "L4", "A100"], owner: "junjie", can_manage: true },
+  { name: "ultra", ok: true, paused: false, balance_cu: 2499.6, active: 0, eligible_gpus: ["T4", "L4", "A100"], owner: "junjie", can_manage: true },
+];
+let kaggleAccounts: KaggleAccount[] = [
+  {
+    name: "main",
+    username: "demo-user",
+    ok: true,
+    paused: false,
+    gpu_hours_left: 24,
+    gpu_hours_total: 30,
+    tpu_hours_left: 20,
+    tpu_hours_total: 20,
+    owner: "junjie",
+    can_manage: true,
+  },
 ];
 let sessions = [{ session: "work1", account: "ultra2", card: "T4", owner: "demo" }];
 let kjobs = [{ job_id: "demo-user/compute-eval-7f3a", card: "t4x2", status: "running", owner: "demo" }];
@@ -60,61 +78,72 @@ let feedbacks: FeedbackItem[] = [
 ];
 
 function inventory() {
+  const sshProviders = hosts.map((h) =>
+    h.paused
+      ? {
+          provider: h.provider,
+          type: "ssh",
+          mode: "interactive",
+          host: h.host,
+          isolation: h.isolation || "single_owner",
+          description: h.description,
+          paused: true,
+          status: "paused",
+          availability: "unknown",
+          observed_at: now(),
+        }
+      : {
+          provider: h.provider,
+          type: "ssh",
+          mode: "interactive",
+          host: h.host,
+          isolation: h.isolation || "single_owner",
+          description: h.description,
+          status: "ready",
+          availability: "observed_live",
+          observed_at: now(),
+          cpu_cores: 80,
+          ram_total_mb: 441 * 1024,
+          ram_available_mb: 318 * 1024,
+          devices: [
+            dev(0, "NVIDIA GeForce RTX 3090", 24576, 120, 0, [], "unoccupied_observed"),
+            dev(1, "NVIDIA GeForce RTX 3090", 24576, 18420, 88, [{ pid: 50110, process: "python train.py", used_memory_mb: 18200 }], "busy"),
+            dev(2, "NVIDIA GeForce RTX 3090", 24576, 110, 0, [], "unoccupied_observed"),
+            dev(3, "NVIDIA GeForce RTX 3090", 24576, 6120, 0, [{ pid: 41200, process: "ollama", used_memory_mb: 5980 }], "partially_occupied"),
+          ],
+        }
+  );
+  const colabAccts = colabAccounts.map((a) => ({
+    ...a,
+    active: sessions.filter((s) => s.account === a.name).length,
+  }));
+  const colabReady = colabAccts.some((a) => !a.paused && a.ok !== false);
+  const colabAllPaused = colabAccts.length > 0 && colabAccts.every((a) => Boolean(a.paused));
+  const kaggleReady = kaggleAccounts.some((a) => !a.paused && a.ok !== false);
+  const kaggleAllPaused = kaggleAccounts.length > 0 && kaggleAccounts.every((a) => Boolean(a.paused));
   return {
     ok: true,
     observed_at: now(),
     providers: [
-      {
-        provider: "ssh:gpu-box",
-        type: "ssh",
-        mode: "interactive",
-        host: "my-gpu-server",
-        isolation: "single_owner",
-        description: "4×RTX 3090",
-        status: "ready",
-        availability: "observed_live",
-        observed_at: now(),
-        cpu_cores: 80,
-        ram_total_mb: 441 * 1024,
-        ram_available_mb: 318 * 1024,
-        devices: [
-          dev(0, "NVIDIA GeForce RTX 3090", 24576, 120, 0, [], "unoccupied_observed"),
-          dev(1, "NVIDIA GeForce RTX 3090", 24576, 18420, 88, [{ pid: 50110, process: "python train.py", used_memory_mb: 18200 }], "busy"),
-          dev(2, "NVIDIA GeForce RTX 3090", 24576, 110, 0, [], "unoccupied_observed"),
-          dev(3, "NVIDIA GeForce RTX 3090", 24576, 6120, 0, [{ pid: 41200, process: "ollama", used_memory_mb: 5980 }], "partially_occupied"),
-        ],
-      },
+      ...sshProviders,
       {
         provider: "colab",
         type: "colab-pool",
         mode: "interactive",
-        status: "ready",
+        status: colabReady ? "ready" : colabAllPaused ? "paused" : "no_healthy_accounts",
         availability: "on_demand_unconfirmed",
         observed_at: now(),
-        accounts: [
-          { name: "ultra2", ok: true, balance_cu: 2500.0, active: sessions.length, eligible_gpus: ["T4", "L4", "A100"] },
-          { name: "ultra", ok: true, balance_cu: 2499.6, active: 0, eligible_gpus: ["T4", "L4", "A100"] },
-        ],
+        accounts: colabAccts,
         active_sessions: sessions,
       },
       {
         provider: "kaggle",
         type: "kaggle-pool",
         mode: "batch",
-        status: "ready",
+        status: kaggleReady ? "ready" : kaggleAllPaused ? "paused" : "no_healthy_accounts",
         availability: "batch_on_demand",
         observed_at: now(),
-        accounts: [
-          {
-            name: "main",
-            username: "demo-user",
-            ok: true,
-            gpu_hours_left: 24,
-            gpu_hours_total: 30,
-            tpu_hours_left: 20,
-            tpu_hours_total: 20,
-          },
-        ],
+        accounts: kaggleAccounts,
         active_jobs: kjobs,
       },
     ],
@@ -224,13 +253,47 @@ export async function demoHandle(
     });
     return { ok: true };
   }
+  if (p.startsWith("/v1/hosts/") && method === "PATCH") {
+    const id = decodeURIComponent(p.split("/").pop() || "");
+    const paused = Boolean(body?.paused);
+    hosts = hosts.map((h) => (h.id === id ? { ...h, paused } : h));
+    return { ok: true, id, provider: "ssh:" + id, paused };
+  }
   if (p.startsWith("/v1/hosts/") && method === "DELETE") {
     const id = decodeURIComponent(p.split("/").pop() || "");
     hosts = hosts.filter((h) => h.id !== id);
     return { ok: true, removed: id };
   }
   if (p === "/v1/accounts") {
-    return { ok: true, colab: inventory().providers[1].accounts, kaggle: inventory().providers[2].accounts };
+    return {
+      ok: true,
+      colab: colabAccounts.map((a) => ({ ...a, active: sessions.filter((s) => s.account === a.name).length })),
+      kaggle: kaggleAccounts,
+    };
+  }
+  const acctPatch = p.match(/^\/v1\/accounts\/(colab|kaggle)\/([^/]+)$/);
+  if (acctPatch && method === "PATCH") {
+    const kind = acctPatch[1] as "colab" | "kaggle";
+    const account = decodeURIComponent(acctPatch[2]);
+    const nextName = typeof body?.new_name === "string" && body.new_name.trim() ? body.new_name.trim() : account;
+    const hasPaused = typeof body?.paused === "boolean";
+    if (kind === "colab") {
+      colabAccounts = colabAccounts.map((a) =>
+        a.name === account ? { ...a, name: nextName, ...(hasPaused ? { paused: Boolean(body?.paused) } : {}) } : a
+      );
+    } else {
+      kaggleAccounts = kaggleAccounts.map((a) =>
+        a.name === account ? { ...a, name: nextName, ...(hasPaused ? { paused: Boolean(body?.paused) } : {}) } : a
+      );
+    }
+    return { ok: true, kind, account: nextName, ...(hasPaused ? { paused: Boolean(body?.paused) } : {}) };
+  }
+  if (acctPatch && method === "DELETE") {
+    const kind = acctPatch[1] as "colab" | "kaggle";
+    const account = decodeURIComponent(acctPatch[2]);
+    if (kind === "colab") colabAccounts = colabAccounts.filter((a) => a.name !== account);
+    else kaggleAccounts = kaggleAccounts.filter((a) => a.name !== account);
+    return { ok: true, kind, removed: account };
   }
   if (p.endsWith("/colab/login/start")) {
     return { ok: true, account: body?.account, state: "demo-state", auth_url: "https://accounts.google.com/o/oauth2/auth?demo=1" };

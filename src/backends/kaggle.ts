@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { gatewayCache } from "../cache.js";
+import { isPoolAccountPaused, loadPausedAccounts, pausedAccountKey } from "../paused.js";
 import type {
   ActionResponse,
   CmdResult,
@@ -748,9 +749,18 @@ export async function kaggleDoctor(
   { kaggleBin = "", forceRefresh = false } = {}
 ): Promise<{ accounts: KaggleAccountInfo[] }> {
   const names = listKaggleAccounts(stateDir);
-  const accounts = await Promise.all(
+  const pausedMap = loadPausedAccounts(stateDir);
+  const rawAccounts = await Promise.all(
     names.map((name) => checkKaggleAccountHealth(stateDir, name, { kaggleBin, forceRefresh }))
   );
+  const accounts: KaggleAccountInfo[] = rawAccounts.map((acct) => {
+    const pausedRec = pausedMap[pausedAccountKey("kaggle", acct.name)];
+    return {
+      ...acct,
+      paused: Boolean(pausedRec),
+      ...(pausedRec ? { paused_at: pausedRec.paused_at } : {}),
+    };
+  });
   return { accounts };
 }
 
@@ -843,6 +853,9 @@ function resolveKaggleAccountList(
     if (!configured.includes(acct)) {
       return { ok: false, status: 404, error: `Kaggle account '${acct}' not found` };
     }
+    if (isPoolAccountPaused(stateDir, "kaggle", acct)) {
+      return { ok: false, status: 409, error: `Kaggle account '${acct}' is paused. Resume it before use.` };
+    }
     return { ok: true, accounts: [acct] };
   }
   if (configured.length === 0) {
@@ -852,7 +865,16 @@ function resolveKaggleAccountList(
       error: "No Kaggle accounts configured. Run `compute account login kaggle <name>`.",
     };
   }
-  return { ok: true, accounts: configured };
+  const pausedMap = loadPausedAccounts(stateDir);
+  const active = configured.filter((a) => !pausedMap[pausedAccountKey("kaggle", a)]);
+  if (active.length === 0) {
+    return {
+      ok: false,
+      status: 409,
+      error: "All configured Kaggle accounts are paused. Resume an account before using Kaggle.",
+    };
+  }
+  return { ok: true, accounts: active };
 }
 
 export function parseCsvRows(csvText: string): string[][] {

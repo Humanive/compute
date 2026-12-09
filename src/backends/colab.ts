@@ -19,6 +19,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { gatewayCache } from "../cache.js";
+import { loadPausedAccounts, pausedAccountKey } from "../paused.js";
 import type {
   ActionResponse,
   AsyncOpProgress,
@@ -236,7 +237,7 @@ export function isRetryableColabFailure(httpStatus: number | null, error = ""): 
     return false;
   }
   if (
-    /invalid_grant|token.*expired|unauthorized|forbidden|authentication required|re-authenticate|no healthy colab accounts|unknown colab card/i.test(
+    /invalid_grant|token.*expired|unauthorized|forbidden|authentication required|re-authenticate|no healthy colab accounts|all configured colab accounts are paused|unknown colab card/i.test(
       error
     )
   ) {
@@ -1178,7 +1179,8 @@ export async function colabDoctor(
   { colabBin = "", relayHosts = [] as string[], forceRefresh = false } = {}
 ): Promise<{ accounts: ColabAccountInfo[]; routes: ColabRouteInfo[] }> {
   const names = listColabAccounts(stateDir);
-  const [accounts, relayRoutes] = await Promise.all([
+  const pausedMap = loadPausedAccounts(stateDir);
+  const [rawAccounts, relayRoutes] = await Promise.all([
     Promise.all(names.map((name) => getColabAccountStatus(stateDir, name, colabBin, { forceRefresh }))),
     Promise.all(
       relayHosts.map(async (host): Promise<ColabRouteInfo> => {
@@ -1213,6 +1215,15 @@ export async function colabDoctor(
       })
     ),
   ]);
+
+  const accounts: ColabAccountInfo[] = rawAccounts.map((acct) => {
+    const pausedRec = pausedMap[pausedAccountKey("colab", acct.name)];
+    return {
+      ...acct,
+      paused: Boolean(pausedRec),
+      ...(pausedRec ? { paused_at: pausedRec.paused_at } : {}),
+    };
+  });
 
   const routes: ColabRouteInfo[] = [
     { name: "local", type: "local", ok: true, detail: "ready" },
@@ -2528,13 +2539,29 @@ export async function colabGrab(
       log(`[acquire] Checking Colab account pool for ${cardSpecs.map((c) => c.canonical).join(", ")}`);
     }
 
+    // Exclude paused accounts from scheduling/acquisition
+    const allAccountNames = listColabAccounts(stateDir);
+    const pausedMap = loadPausedAccounts(stateDir);
+    const activeAccountNames = allAccountNames.filter((a) => !pausedMap[pausedAccountKey("colab", a)]);
+    if (allAccountNames.length > 0 && activeAccountNames.length === 0) {
+      lastError = "All configured Colab accounts are paused. Resume an account before acquiring.";
+      log(`[acquire] Failed: ${lastError}`);
+      emitProgress("failed", { account: null, route: null, last_error: lastError });
+      return {
+        ok: false,
+        status: 409,
+        error: lastError,
+        ...(watchPolicy.enabled ? { watch: true, watch_rounds: watchRound } : {}),
+      };
+    }
+
     // Run account health checks and mihomo proxy discovery in parallel to eliminate cold-start wait
     const shouldDiscoverProxies =
       Boolean(proxyRotation) &&
       (Boolean(proxyRotation?.auto_discover) || (proxyRotation?.nodes?.filter(Boolean).length ?? 0) === 0) &&
       Boolean(proxyOps.discoverNodes);
     const [accounts, discoveredNodes] = await Promise.all([
-      Promise.all(listColabAccounts(stateDir).map((a) => getColabAccountStatus(stateDir, a, colabBin))),
+      Promise.all(activeAccountNames.map((a) => getColabAccountStatus(stateDir, a, colabBin))),
       shouldDiscoverProxies && proxyRotation && proxyOps.discoverNodes
         ? proxyOps.discoverNodes(proxyRotation, signal).catch(() => [] as string[])
         : Promise.resolve([] as string[]),

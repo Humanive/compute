@@ -51,12 +51,16 @@ Kaggle Scripts & Datasets:
 Hosts (SSH GPU servers):
   compute host ls [--json]
   compute host add <id> <ssh_host> [--owner user] [--desc "..."] [--workspace-root /path]
+  compute host pause <id>
+  compute host resume <id>
   compute host rm <id>
 
 Accounts (Colab & Kaggle pools):
   compute account ls [--json]
   compute account login colab <name> [--state <st> --code <code>]
   compute account login kaggle <name> [--file <kaggle.json>] [--username <user>] [--no-check]
+  compute account pause <colab|kaggle> <name>
+  compute account resume <colab|kaggle> <name>
   compute account import <colab|kaggle> <name> [--file <path>]
 
 Gateway & Auth:
@@ -708,6 +712,11 @@ function formatResourcesTable(data: ResourceInventory): string {
       continue;
     }
     if (p.type === "ssh") {
+      if (p.status === "paused") {
+        lines.push(`  host=${p.host} | PAUSED`);
+        if (p.caveat) lines.push(`  note: ${p.caveat}`);
+        continue;
+      }
       lines.push(
         `  host=${p.hostname || p.host} cpu=${p.cpu_cores ?? 0} ram=${Math.round((p.ram_available_mb || 0) / 1024)}/${Math.round((p.ram_total_mb || 0) / 1024)} GiB`
       );
@@ -726,7 +735,7 @@ function formatResourcesTable(data: ResourceInventory): string {
       if (p.caveat) lines.push(`  note: ${p.caveat}`);
     } else if (p.type === "colab-pool") {
       const accts = (p.accounts || [])
-        .map((a) => `${a.name}(${a.balance_cu ?? a.balance ?? "?"} CU${a.error ? ", err" : ""})`)
+        .map((a) => `${a.name}(${a.balance_cu ?? a.balance ?? "?"} CU${a.paused ? ", paused" : ""}${a.error ? ", err" : ""})`)
         .join(", ");
       lines.push(`  accounts: ${accts || "none"}`);
       lines.push(`  active_sessions: ${(p.active_sessions || []).length}`);
@@ -743,7 +752,7 @@ function formatResourcesTable(data: ResourceInventory): string {
       if (p.caveat) lines.push(`  note: ${p.caveat}`);
     } else if (p.type === "kaggle-pool") {
       const accts = (p.accounts || [])
-        .map((a) => `${a.name}(${a.username || "?"}${a.error ? ", err" : ""})`)
+        .map((a) => `${a.name}(${a.username || "?"}${a.paused ? ", paused" : ""}${a.error ? ", err" : ""})`)
         .join(", ");
       lines.push(`  accounts: ${accts || "none"}`);
       lines.push(`  active_jobs: ${(p.active_jobs || []).length}`);
@@ -764,8 +773,8 @@ function formatResourcesTable(data: ResourceInventory): string {
 }
 
 function formatAccountsTable(data: {
-  colab?: Array<{ name?: string; balance_cu?: number; balance?: number; active?: number; eligible_gpus?: string[]; error?: string | null }>;
-  kaggle?: Array<{ name?: string; username?: string; ok?: boolean; error?: string | null }>;
+  colab?: Array<{ name?: string; paused?: boolean; balance_cu?: number; balance?: number; active?: number; eligible_gpus?: string[]; error?: string | null }>;
+  kaggle?: Array<{ name?: string; username?: string; paused?: boolean; ok?: boolean; error?: string | null }>;
 }): string {
   const lines: string[] = [];
   lines.push("[colab]");
@@ -777,8 +786,9 @@ function formatAccountsTable(data: {
       const cu = a.balance_cu ?? a.balance;
       const cuStr = typeof cu === "number" ? `${cu.toFixed(2)} CU` : "-";
       const gpus = Array.isArray(a.eligible_gpus) && a.eligible_gpus.length ? a.eligible_gpus.join(",") : "-";
+      const pausedTag = a.paused ? " | PAUSED" : "";
       const err = a.error ? ` | err=${a.error}` : "";
-      lines.push(`  ${a.name || "?"} | ${cuStr} | active=${a.active ?? 0} | gpus=${gpus}${err}`);
+      lines.push(`  ${a.name || "?"} | ${cuStr} | active=${a.active ?? 0} | gpus=${gpus}${pausedTag}${err}`);
     }
   }
   lines.push("");
@@ -788,7 +798,11 @@ function formatAccountsTable(data: {
     lines.push("  (no Kaggle accounts)");
   } else {
     for (const a of kaggle) {
-      const st = a.ok === false || a.error ? `ERR (${a.error || "unhealthy"})` : "OK";
+      const st = a.paused
+        ? "PAUSED"
+        : a.ok === false || a.error
+          ? `ERR (${a.error || "unhealthy"})`
+          : "OK";
       lines.push(`  ${a.name || "?"} | user=${a.username || "-"} | ${st}`);
     }
   }
@@ -796,14 +810,14 @@ function formatAccountsTable(data: {
 }
 
 function formatHostsTable(data: {
-  hosts?: Array<{ id: string; host: string; isolation?: string; owner?: string; description?: string }>;
+  hosts?: Array<{ id: string; host: string; isolation?: string; owner?: string; description?: string; paused?: boolean }>;
 }): string {
   const hosts = data.hosts || [];
   if (hosts.length === 0) return "(no SSH hosts configured)";
   return hosts
     .map(
       (h) =>
-        `ssh:${h.id} -> ${h.host} | isolation=${h.isolation || "?"}${h.owner ? ` | owner=${h.owner}` : ""}${h.description ? ` | ${h.description}` : ""}`
+        `ssh:${h.id} -> ${h.host} | isolation=${h.isolation || "?"}${h.paused ? " | PAUSED" : ""}${h.owner ? ` | owner=${h.owner}` : ""}${h.description ? ` | ${h.description}` : ""}`
     )
     .join("\n");
 }
@@ -1638,7 +1652,7 @@ async function main(): Promise<void> {
     case "hosts": {
       const sub = pos[0] || "ls";
       if (sub === "ls" || sub === "list") {
-        const data = await req<{ hosts?: Array<{ id: string; host: string; isolation?: string; owner?: string; description?: string }> }>("GET", "/v1/hosts");
+        const data = await req<{ hosts?: Array<{ id: string; host: string; isolation?: string; owner?: string; description?: string; paused?: boolean }> }>("GET", "/v1/hosts");
         out = flags.json ? data : formatHostsTable(data);
         break;
       }
@@ -1659,27 +1673,44 @@ async function main(): Promise<void> {
         out = await req("POST", "/v1/hosts", body);
         break;
       }
+      if (sub === "pause" || sub === "resume") {
+        const id = pos[1];
+        if (!id) throw new Error(`Usage: compute host ${sub} <id>`);
+        out = await req("PATCH", `/v1/hosts/${encodeURIComponent(id)}`, { paused: sub === "pause" });
+        break;
+      }
       if (sub === "rm" || sub === "remove") {
         const id = pos[1];
         if (!id) throw new Error("Usage: compute host rm <id>");
         out = await req("DELETE", `/v1/hosts/${encodeURIComponent(id)}`);
         break;
       }
-      throw new Error("Usage: compute host <ls|add|rm> ...");
+      throw new Error("Usage: compute host <ls|add|pause|resume|rm> ...");
     }
     case "account":
     case "accounts": {
       const sub = pos[0] || "ls";
       if (sub === "ls" || sub === "list") {
         const data = await req<{
-          colab?: Array<{ name?: string; balance_cu?: number; balance?: number; active?: number; eligible_gpus?: string[]; error?: string | null }>;
-          kaggle?: Array<{ name?: string; username?: string; ok?: boolean; error?: string | null }>;
+          colab?: Array<{ name?: string; paused?: boolean; balance_cu?: number; balance?: number; active?: number; eligible_gpus?: string[]; error?: string | null }>;
+          kaggle?: Array<{ name?: string; username?: string; paused?: boolean; ok?: boolean; error?: string | null }>;
         }>("GET", flags.refresh ? "/v1/accounts?refresh=1" : "/v1/accounts");
         out = flags.json ? data : formatAccountsTable(data);
         break;
       }
       if (sub === "login" || sub === "add") {
         out = await runAccountLogin(pos[1], pos[2], flags);
+        break;
+      }
+      if (sub === "pause" || sub === "resume") {
+        const kind = pos[1];
+        const account = pos[2];
+        if ((kind !== "colab" && kind !== "kaggle") || !account) {
+          throw new Error(`Usage: compute account ${sub} <colab|kaggle> <name>`);
+        }
+        out = await req("PATCH", `/v1/accounts/${kind}/${encodeURIComponent(account)}`, {
+          paused: sub === "pause",
+        });
         break;
       }
       if (sub === "import") {
@@ -1695,7 +1726,7 @@ async function main(): Promise<void> {
         });
         break;
       }
-      throw new Error("Usage: compute account <ls|login|import> ...");
+      throw new Error("Usage: compute account <ls|login|pause|resume|import> ...");
     }
     // Backward-compatible alias for `host` + `account login`
     case "provider": {

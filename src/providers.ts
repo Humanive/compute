@@ -18,6 +18,13 @@ import { promisify } from "node:util";
 import { isProviderAllowed } from "./auth.js";
 import { gatewayCache } from "./cache.js";
 import {
+  clearPausedAccount,
+  loadPausedAccounts,
+  pausedAccountKey,
+  renamePausedAccount,
+  setPoolAccountPausedState,
+} from "./paused.js";
+import {
   colabDoctor,
   colabExec,
   colabGrab,
@@ -43,6 +50,7 @@ import {
   kagglePull,
   kaggleStatus,
   kaggleSubmit,
+  listKaggleAccounts,
   normalizeSafeRelativePath,
   saveKaggleCredentials,
   validateKaggleDatasetRef,
@@ -447,7 +455,7 @@ function canManagePoolAccount(
 
 export function addSshProvider(
   cfg: ComputeConfig,
-  { id, host, description = "", owner = "", user_map = null, workspace_root = "" }: AddSshProviderInput,
+  { id, host, description = "", owner = "", user_map = null, workspace_root = "", paused }: AddSshProviderInput,
   principal: Principal | null | undefined
 ): ActionResponse {
   if (!principal) {
@@ -486,6 +494,8 @@ export function addSshProvider(
     }
   }
 
+  const existingPaused = existing && typeof existing !== "string" ? Boolean(existing.paused) : false;
+  const effectivePaused = typeof paused === "boolean" ? paused : existingPaused;
   const effectiveOwner = isAdmin ? owner || principal.user : principal.user;
   const entry: SshHostConfig = {
     id,
@@ -494,6 +504,7 @@ export function addSshProvider(
     ...(description ? { description } : {}),
     ...(isAdmin && workspace_root ? { workspace_root } : {}),
     ...(isAdmin && user_map && typeof user_map === "object" ? { user_map } : {}),
+    ...(effectivePaused ? { paused: true } : {}),
   };
 
   const filtered = hosts.filter((h) => (typeof h === "string" ? h : h?.id) !== id);
@@ -539,6 +550,55 @@ export function removeSshProvider(
   fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, p);
   return { ok: true, removed: `ssh:${id}` };
+}
+
+export function setSshHostPaused(
+  cfg: ComputeConfig,
+  { id, paused }: { id: string; paused: boolean },
+  principal: Principal | null | undefined
+): ActionResponse {
+  if (!principal) {
+    return { ok: false, status: 401, error: "Authentication required" };
+  }
+  if (typeof paused !== "boolean") {
+    return { ok: false, status: 400, error: "paused must be a boolean" };
+  }
+  const p = cfg.config_path;
+  if (!fs.existsSync(p)) return { ok: false, status: 404, error: `Config file ${p} does not exist` };
+  let fileCfg: ProvidersFileShape = {};
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(p, "utf8"));
+    if (parsed && typeof parsed === "object") fileCfg = parsed as ProvidersFileShape;
+  } catch {
+    return { ok: false, status: 500, error: "Invalid providers.json" };
+  }
+  const hosts = Array.isArray(fileCfg.ssh_hosts) ? fileCfg.ssh_hosts : [];
+  const idx = hosts.findIndex((h) => (typeof h === "string" ? h : h?.id) === id);
+  if (idx === -1) {
+    return { ok: false, status: 404, error: `SSH provider '${id}' not found in providers.json` };
+  }
+  const target = hosts[idx];
+  const tObj: SshHostConfig = typeof target === "string" ? { id: target, host: target } : { ...target };
+  if (principal.role !== "admin") {
+    if (typeof target === "string" || tObj.owner !== principal.user || tObj.user_map) {
+      return { ok: false, status: 403, error: `Only the owner or an admin can pause or resume SSH host '${id}'` };
+    }
+  }
+  if (paused) {
+    tObj.paused = true;
+  } else {
+    delete tObj.paused;
+  }
+  const nextHosts = hosts.slice();
+  nextHosts[idx] = tObj;
+  fileCfg.ssh_hosts = nextHosts;
+
+  const tmp = `${p}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(fileCfg, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, p);
+  gatewayCache.delete(`ssh:${cfg.state_dir}:res:${tObj.host}`);
+  gatewayCache.delete(`ssh:${cfg.state_dir}:prov:${tObj.host}`);
+  return { ok: true, id, provider: `ssh:${id}`, paused };
 }
 
 // --- Account Login, Import & Listing (ownership-scoped for members, full for admins) ---
@@ -662,6 +722,7 @@ export function renamePoolAccount(
     delete ownerMap[oldKey];
     saveOwnership(cfg.state_dir, ownerMap);
   }
+  renamePausedAccount(cfg.state_dir, kind, account, nextName);
   const accountCacheKey = (name: string) =>
     kind === "colab" ? `colab:${cfg.state_dir}:status:${name}` : `kaggle:${cfg.state_dir}:health:${name}`;
   gatewayCache.delete(accountCacheKey(account));
@@ -694,10 +755,42 @@ export function removePoolAccount(
     delete ownerMap[ownKey];
     saveOwnership(cfg.state_dir, ownerMap);
   }
+  clearPausedAccount(cfg.state_dir, kind, account);
   gatewayCache.delete(
     kind === "colab" ? `colab:${cfg.state_dir}:status:${account}` : `kaggle:${cfg.state_dir}:health:${account}`
   );
   return { ok: true, kind, removed: account };
+}
+
+export function setPoolAccountPaused(
+  cfg: ComputeConfig,
+  { kind, account, paused }: { kind: "colab" | "kaggle"; account: string; paused: boolean },
+  principal: Principal | null | undefined
+): ActionResponse {
+  if (!principal) return { ok: false, status: 401, error: "Authentication required" };
+  if (kind !== "colab" && kind !== "kaggle") {
+    return { ok: false, status: 400, error: `Unsupported account kind '${String(kind)}'` };
+  }
+  if (typeof paused !== "boolean") {
+    return { ok: false, status: 400, error: "paused must be a boolean" };
+  }
+  if (!isProviderAllowed(principal, kind)) {
+    return { ok: false, status: 403, error: `Key for '${principal.user}' is not authorized to use '${kind}'.` };
+  }
+  const targetDir = path.join(cfg.state_dir, "accounts", kind, account);
+  if (!fs.existsSync(targetDir)) {
+    return { ok: false, status: 404, error: `${kind} account '${account}' not found` };
+  }
+  const perm = canManagePoolAccount(cfg.state_dir, kind, account, principal);
+  if (!perm.allowed) return { ok: false, status: perm.status, error: perm.error };
+  const rec = setPoolAccountPausedState(cfg.state_dir, kind, account, paused, principal.user);
+  return {
+    ok: true,
+    kind,
+    account,
+    paused,
+    ...(rec?.paused_at ? { paused_at: rec.paused_at } : {}),
+  };
 }
 
 export function importPoolAccount(
@@ -768,6 +861,7 @@ export function listSshHosts(cfg: ComputeConfig, principal: Principal): ActionRe
       ...(entry.owner ? { owner: entry.owner } : {}),
       ...(entry.user_map ? { members: Object.keys(entry.user_map) } : {}),
       ...(entry.description ? { description: entry.description } : {}),
+      paused: Boolean(entry.paused),
       can_manage: isAdmin || (entry.owner === principal.user && !entry.user_map),
     });
   }
@@ -1339,6 +1433,20 @@ export async function discoverProviders(
     const resolved = resolveSshTarget(entry, principal);
     if (!resolved.ok) return null;
 
+    if (entry.paused) {
+      return {
+        provider: `ssh:${entry.id}`,
+        type: "ssh",
+        host: resolved.host,
+        isolation: resolved.isolation,
+        ...(resolved.workdir ? { workdir: resolved.workdir } : {}),
+        ...(entry.owner ? { owner: entry.owner } : {}),
+        ...(entry.description ? { description: entry.description } : {}),
+        paused: true,
+        status: "paused",
+      };
+    }
+
     const probeRes = await gatewayCache.getOrFetch(
       `ssh:${cfg.state_dir}:prov:${resolved.host}`,
       () =>
@@ -1369,26 +1477,34 @@ export async function discoverProviders(
           colabBin: cfg.colab_bin,
           relayHosts: cfg.colab_relay_hosts,
           forceRefresh,
-        }).then((doc) => ({
-          provider: "colab",
-          type: "colab-pool" as const,
-          status: doc.accounts.some((a) => a.ok !== false && !a.error) ? "ready" : "no_healthy_accounts",
-          accounts: doc.accounts,
-          routes: doc.routes,
-          error: null,
-        }))
+        }).then((doc) => {
+          const hasHealthy = doc.accounts.some((a) => !a.paused && a.ok !== false && !a.error);
+          const allPaused = doc.accounts.length > 0 && doc.accounts.every((a) => Boolean(a.paused));
+          return {
+            provider: "colab",
+            type: "colab-pool" as const,
+            status: hasHealthy ? "ready" : allPaused ? "paused" : "no_healthy_accounts",
+            accounts: doc.accounts,
+            routes: doc.routes,
+            error: null,
+          };
+        })
       : Promise.resolve(null);
 
   const kaggleTask: Promise<ProviderSummary | null> =
     cfg.kaggle_enabled && isProviderAllowed(principal, "kaggle")
-      ? kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin, forceRefresh }).then((doc) => ({
-          provider: "kaggle",
-          type: "kaggle-pool" as const,
-          status: doc.accounts.some((a) => a.ok !== false && !a.error) ? "ready" : "no_healthy_accounts",
-          accounts: doc.accounts,
-          accelerators: ["T4x2", "TPUv5e8", "CPU"],
-          error: null,
-        }))
+      ? kaggleDoctor(cfg.state_dir, { kaggleBin: cfg.kaggle_bin, forceRefresh }).then((doc) => {
+          const hasHealthy = doc.accounts.some((a) => !a.paused && a.ok !== false && !a.error);
+          const allPaused = doc.accounts.length > 0 && doc.accounts.every((a) => Boolean(a.paused));
+          return {
+            provider: "kaggle",
+            type: "kaggle-pool" as const,
+            status: hasHealthy ? "ready" : allPaused ? "paused" : "no_healthy_accounts",
+            accounts: doc.accounts,
+            accelerators: ["T4x2", "TPUv5e8", "CPU"],
+            error: null,
+          };
+        })
       : Promise.resolve(null);
 
   const [sshRes, colabRes, kaggleRes] = await Promise.all([
@@ -1411,6 +1527,7 @@ export async function listActiveCompute(
   const out: ActiveComputeList = { ssh: [], colab: [], kaggle: [], async_ops: [] };
 
   for (const entry of cfg.ssh_hosts) {
+    if (entry.paused) continue;
     const resolved = resolveSshTarget(entry, principal);
     if (resolved.ok) {
       out.ssh.push({
@@ -1586,6 +1703,9 @@ export async function acquireCompute(
     if (!match) return { ok: false, status: 404, error: `Unknown SSH compute provider '${provider}'` };
     const resolved = resolveSshTarget(match, principal);
     if (!resolved.ok) return resolved;
+    if (match.paused) {
+      return { ok: false, status: 409, error: `SSH provider '${provider}' is paused. Resume it before use.` };
+    }
     return {
       ok: true,
       provider,
@@ -1598,6 +1718,18 @@ export async function acquireCompute(
 
   if (provider === "kaggle") {
     if (!cfg.kaggle_enabled) return { ok: false, status: 400, error: "Kaggle provider is disabled" };
+    const configuredKaggle = listKaggleAccounts(cfg.state_dir);
+    if (configuredKaggle.length > 0) {
+      const pausedMap = loadPausedAccounts(cfg.state_dir);
+      const activeKaggle = configuredKaggle.filter((a) => !pausedMap[pausedAccountKey("kaggle", a)]);
+      if (activeKaggle.length === 0) {
+        return {
+          ok: false,
+          status: 409,
+          error: "All configured Kaggle accounts are paused. Resume an account before using Kaggle.",
+        };
+      }
+    }
     return {
       ok: true,
       provider: "kaggle",
@@ -1918,6 +2050,9 @@ export async function execCompute(
     }
     const resolved = resolveSshTarget(match, principal);
     if (!resolved.ok) return resolved;
+    if (match.paused) {
+      return { ok: false, status: 409, error: `SSH provider 'ssh:${id}' is paused. Resume it before use.` };
+    }
 
     const wrappedCmd = wrapWithWorkdir(command, resolved.workdir);
     if (async_mode) {
@@ -2325,6 +2460,9 @@ export async function pullComputeOutput(
     }
     const resolved = resolveSshTarget(match, principal);
     if (!resolved.ok) return resolved;
+    if (match.paused) {
+      return { ok: false, status: 409, error: `SSH provider 'ssh:${id}' is paused. Resume it before use.` };
+    }
 
     const rawRemote = String(remote_path || file || "").trim();
     const previewFile = remote_path && file ? String(file).trim() : null;
@@ -2547,6 +2685,9 @@ export async function uploadCompute(
     if (!match) return { ok: false, status: 404, error: `SSH host '${id ?? ""}' is not in authorized ssh_hosts` };
     const resolved = resolveSshTarget(match, principal);
     if (!resolved.ok) return resolved;
+    if (match.paused) {
+      return { ok: false, status: 409, error: `SSH provider 'ssh:${id}' is paused. Resume it before use.` };
+    }
 
     const destDir = remote_dir
       ? resolved.workdir && !remote_dir.startsWith("/")

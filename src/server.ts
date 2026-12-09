@@ -36,6 +36,8 @@ import {
   renamePoolAccount,
   resolveKaggleDatasetArtifact,
   searchKaggleDatasets,
+  setPoolAccountPaused,
+  setSshHostPaused,
   startColabLogin,
   submitFeedback,
   submitKaggleCompute,
@@ -662,6 +664,8 @@ async function dispatchAction(
       return addSshProvider(cfg, args as unknown as AddSshProviderInput, principal);
     case "compute_provider_remove":
       return removeSshProvider(cfg, args as unknown as RemoveSshProviderInput, principal);
+    case "compute_host_pause":
+      return setSshHostPaused(cfg, args as unknown as { id: string; paused: boolean }, principal);
     case "compute_hosts_list":
       return listSshHosts(cfg, principal);
     case "compute_accounts_list":
@@ -670,6 +674,12 @@ async function dispatchAction(
       return renamePoolAccount(
         cfg,
         args as unknown as { kind: "colab" | "kaggle"; account: string; new_name: string },
+        principal
+      );
+    case "compute_account_pause":
+      return setPoolAccountPaused(
+        cfg,
+        args as unknown as { kind: "colab" | "kaggle"; account: string; paused: boolean },
         principal
       );
     case "compute_account_remove":
@@ -1243,6 +1253,22 @@ export function createComputeServer({
         return;
       }
 
+      const hostPatchMatch =
+        req.method === "PATCH" &&
+        (pathname.match(/^\/v1\/hosts\/([^/]+)$/) || pathname.match(/^\/v1\/providers\/ssh\/([^/]+)$/));
+      if (hostPatchMatch) {
+        const id = decodeURIComponent(hostPatchMatch[1]);
+        const body = await readJsonBody(req);
+        const result = await dispatchAction(
+          stateDir,
+          "compute_host_pause",
+          { id, paused: body.paused },
+          principal
+        );
+        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
+        return;
+      }
+
       const rmMatch =
         req.method === "DELETE" &&
         (pathname.match(/^\/v1\/hosts\/([^/]+)$/) || pathname.match(/^\/v1\/providers\/ssh\/([^/]+)$/));
@@ -1264,13 +1290,41 @@ export function createComputeServer({
         const kind = acctMatch[1] as "colab" | "kaggle";
         const account = decodeURIComponent(acctMatch[2]);
         const body = await readJsonBody(req);
-        const result = await dispatchAction(
+        const hasNewName = typeof body.new_name === "string" && body.new_name.trim().length > 0;
+        const hasPaused = body.paused !== undefined;
+        if (hasPaused && !hasNewName) {
+          const result = await dispatchAction(
+            stateDir,
+            "compute_account_pause",
+            { kind, account, paused: body.paused },
+            principal
+          );
+          sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
+          return;
+        }
+        const renameRes = await dispatchAction(
           stateDir,
           "compute_account_rename",
           { kind, account, new_name: String(body.new_name || "") },
           principal
         );
-        sendJson(res, result.ok === false ? httpStatusOf(result) : 200, result, startedAt);
+        if (renameRes.ok === false || !hasPaused) {
+          sendJson(res, renameRes.ok === false ? httpStatusOf(renameRes) : 200, renameRes, startedAt);
+          return;
+        }
+        const nextName = typeof renameRes.account === "string" ? renameRes.account : account;
+        const pauseRes = await dispatchAction(
+          stateDir,
+          "compute_account_pause",
+          { kind, account: nextName, paused: body.paused },
+          principal
+        );
+        sendJson(
+          res,
+          pauseRes.ok === false ? httpStatusOf(pauseRes) : 200,
+          pauseRes.ok === false ? pauseRes : { ...renameRes, paused: pauseRes.paused },
+          startedAt
+        );
         return;
       }
 
