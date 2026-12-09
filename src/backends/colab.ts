@@ -2080,7 +2080,11 @@ function recordRouteResult(
 export interface ColabProxyOps {
   getCurrentNode: (cfg: ColabProxyRotationConfig) => Promise<string | null>;
   setNode: (cfg: ColabProxyRotationConfig, node: string) => Promise<boolean>;
-  discoverNodes?: (cfg: ColabProxyRotationConfig, signal?: AbortSignal) => Promise<string[]>;
+  discoverNodes?: (
+    cfg: ColabProxyRotationConfig,
+    signal?: AbortSignal,
+    stats?: ColabRouteStatsStore | null
+  ) => Promise<string[]>;
 }
 
 const PROXY_SKIP_TYPES = new Set([
@@ -2157,22 +2161,61 @@ export interface ProbedProxyNode {
 
 /**
  * Pick up to `maxNodes` healthy proxy nodes maximizing distinct regions while preferring
- * reliable TCP protocols (VLESS/Trojan/SS/VMess) and lower Colab-reachability latency.
+export function scoreProxyNode(
+  nodeName: string,
+  stats?: ColabRouteStatsStore | null,
+  nowMs = Date.now()
+): number {
+  if (!stats?.routes) return 0;
+  const suffix = `::proxy:${nodeName}`;
+  let score = 0;
+  let maxOkAt = 0;
+  let maxRecentFails = 0;
+  for (const [key, st] of Object.entries(stats.routes)) {
+    if (!key.endsWith(suffix) || !st) continue;
+    score += Math.min(15, (st.ok_count ?? 0) * 3);
+    if ((st.last_ok_at ?? 0) > maxOkAt) maxOkAt = st.last_ok_at ?? 0;
+    const lastFail = st.last_fail_at ?? 0;
+    if (lastFail > 0 && nowMs - lastFail < ROUTE_FAIL_COOLDOWN_MS) {
+      maxRecentFails = Math.max(maxRecentFails, st.consecutive_fails ?? 0);
+    }
+  }
+  if (maxOkAt > 0 && nowMs - maxOkAt < ROUTE_OK_FRESH_MS) {
+    score += 2;
+  }
+  score -= Math.min(4, maxRecentFails);
+  return score;
+}
+
+/**
+ * Select a region-diverse set of up to `maxNodes` proxy nodes:
+ * - Untried nodes start at score 0; winners earn positive score (+3 per hit + recency bonus);
+ *   recently failing nodes drop negative (-1 per consecutive fail within 30m) so untried nodes
+ *   automatically get rotated in ahead of failing ones.
+ * - Within each region, rank by (dynamicScore DESC, preferred TCP/AnyTLS, lowest latency),
+ *   then round-robin across regions (highest-scoring region first).
  */
 export function selectDiverseProxyNodes(
   probed: ProbedProxyNode[],
-  { maxNodes = 4 }: { maxNodes?: number } = {}
+  { maxNodes = 4, stats = null, nowMs = Date.now() }: { maxNodes?: number; stats?: ColabRouteStatsStore | null; nowMs?: number } = {}
 ): string[] {
-  const limit = Math.max(1, Math.min(12, Math.round(maxNodes)));
+  const limit = Math.max(1, Math.min(16, Math.round(maxNodes)));
+  const scoreMap = new Map<string, number>();
+  for (const n of probed) {
+    scoreMap.set(n.name, scoreProxyNode(n.name, stats, nowMs));
+  }
   const sorted = [...probed]
     .filter((n) => Number.isFinite(n.delayMs) && n.delayMs > 0)
     .sort((a, b) => {
+      const sa = scoreMap.get(a.name) ?? 0;
+      const sb = scoreMap.get(b.name) ?? 0;
+      if (sa !== sb) return sb - sa;
       const ta = PROXY_PREFERRED_TYPES.has(a.type) ? 0 : 1;
       const tb = PROXY_PREFERRED_TYPES.has(b.type) ? 0 : 1;
       return ta - tb || a.delayMs - b.delayMs || a.name.localeCompare(b.name);
     });
 
-  // Group by region preserving per-region quality order
+  // Group by region preserving per-region score & quality order
   const byRegion = new Map<string, ProbedProxyNode[]>();
   for (const item of sorted) {
     const reg = classifyProxyRegion(item.name);
@@ -2181,8 +2224,11 @@ export function selectDiverseProxyNodes(
     else byRegion.set(reg, [item]);
   }
 
-  // Round-robin across regions (fastest region first) so we probe US + JP + TW + ... before 2nd US
+  // Round-robin across regions (highest-scoring region first) so winners lead and every region gets fair turns
   const regionQueues = [...byRegion.values()].sort((a, b) => {
+    const sa = scoreMap.get(a[0].name) ?? 0;
+    const sb = scoreMap.get(b[0].name) ?? 0;
+    if (sa !== sb) return sb - sa;
     const ta = PROXY_PREFERRED_TYPES.has(a[0].type) ? 0 : 1;
     const tb = PROXY_PREFERRED_TYPES.has(b[0].type) ? 0 : 1;
     return ta - tb || a[0].delayMs - b[0].delayMs;
@@ -2205,8 +2251,8 @@ export function selectDiverseProxyNodes(
   return picked;
 }
 
-const proxyDiscoveryCache = new Map<string, { nodes: string[]; expiresAt: number }>();
-const proxyDiscoveryInFlight = new Map<string, Promise<string[]>>();
+const proxyProbedCache = new Map<string, { probed: ProbedProxyNode[]; expiresAt: number }>();
+const proxyDiscoveryInFlight = new Map<string, Promise<ProbedProxyNode[]>>();
 const PROXY_DISCOVERY_TTL_MS = 5 * 60 * 1000;
 
 export function warmColabProxyDiscovery(cfg: ColabProxyRotationConfig | null | undefined): Promise<string[]> {
@@ -2216,20 +2262,20 @@ export function warmColabProxyDiscovery(cfg: ColabProxyRotationConfig | null | u
   return discoverMihomoProxyNodes(cfg).catch(() => []);
 }
 
-async function discoverMihomoProxyNodes(
+async function probeMihomoProxyNodes(
   cfg: ColabProxyRotationConfig,
   signal?: AbortSignal
-): Promise<string[]> {
-  const cacheKey = `${cfg.api_url}::${cfg.group}::${cfg.max_nodes ?? 4}::${cfg.probe_url ?? ""}`;
-  const cached = proxyDiscoveryCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now() && cached.nodes.length > 0) {
-    return cached.nodes;
+): Promise<ProbedProxyNode[]> {
+  const cacheKey = `${cfg.api_url}::${cfg.group}::${cfg.probe_url ?? ""}`;
+  const cached = proxyProbedCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now() && cached.probed.length > 0) {
+    return cached.probed;
   }
 
   const inflight = proxyDiscoveryInFlight.get(cacheKey);
   if (inflight) return inflight;
 
-  const run = (async (): Promise<string[]> => {
+  const run = (async (): Promise<ProbedProxyNode[]> => {
     const headers: Record<string, string> = {};
     if (cfg.secret) headers.Authorization = `Bearer ${cfg.secret}`;
 
@@ -2290,11 +2336,10 @@ async function discoverMihomoProxyNodes(
     };
 
     await Promise.all(Array.from({ length: Math.min(concurrency, candidates.length) }, () => worker()));
-    const selected = selectDiverseProxyNodes(probed, { maxNodes: cfg.max_nodes ?? 4 });
-    if (selected.length > 0) {
-      proxyDiscoveryCache.set(cacheKey, { nodes: selected, expiresAt: Date.now() + PROXY_DISCOVERY_TTL_MS });
+    if (probed.length > 0) {
+      proxyProbedCache.set(cacheKey, { probed, expiresAt: Date.now() + PROXY_DISCOVERY_TTL_MS });
     }
-    return selected;
+    return probed;
   })();
 
   proxyDiscoveryInFlight.set(cacheKey, run);
@@ -2303,6 +2348,15 @@ async function discoverMihomoProxyNodes(
   } finally {
     proxyDiscoveryInFlight.delete(cacheKey);
   }
+}
+
+async function discoverMihomoProxyNodes(
+  cfg: ColabProxyRotationConfig,
+  signal?: AbortSignal,
+  stats?: ColabRouteStatsStore | null
+): Promise<string[]> {
+  const probed = await probeMihomoProxyNodes(cfg, signal);
+  return selectDiverseProxyNodes(probed, { maxNodes: cfg.max_nodes ?? 4, stats });
 }
 
 let proxyRotationQueue: Promise<unknown> = Promise.resolve();
@@ -2528,7 +2582,8 @@ export async function colabGrab(
       log(`[acquire] Checking Colab account pool for ${cardSpecs.map((c) => c.canonical).join(", ")}`);
     }
 
-    // Run account health checks and mihomo proxy discovery in parallel to eliminate cold-start wait
+    // Run account health checks and score-aware mihomo proxy discovery in parallel
+    const initialRouteStats = loadColabRouteStats(stateDir);
     const shouldDiscoverProxies =
       Boolean(proxyRotation) &&
       (Boolean(proxyRotation?.auto_discover) || (proxyRotation?.nodes?.filter(Boolean).length ?? 0) === 0) &&
@@ -2536,7 +2591,7 @@ export async function colabGrab(
     const [accounts, discoveredNodes] = await Promise.all([
       Promise.all(listColabAccounts(stateDir).map((a) => getColabAccountStatus(stateDir, a, colabBin))),
       shouldDiscoverProxies && proxyRotation && proxyOps.discoverNodes
-        ? proxyOps.discoverNodes(proxyRotation, signal).catch(() => [] as string[])
+        ? proxyOps.discoverNodes(proxyRotation, signal, initialRouteStats).catch(() => [] as string[])
         : Promise.resolve([] as string[]),
     ]);
     if (signal?.aborted) return cancelledResult();
